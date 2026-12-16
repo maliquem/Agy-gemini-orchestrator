@@ -94,9 +94,12 @@ async function runServe(opts) {
     console.log(`Auth         : DISABLED (loopback test mode only)`);
   }
   console.log(`Default exec : ${config.defaultExecutor} (max ${config.maxIterations} rounds)`);
-  console.log(
-    `Exec backend : ${executor.hasConversationService() ? `Antigravity UI (ConversationService @ ${config.lsAddress})` : 'agy CLI fallback'} [mode=${config.executionBackend}]`,
-  );
+  const backendLabel = executor.hasConversationService()
+    ? `Antigravity UI (ConversationService @ ${config.lsAddress})`
+    : config.executionBackend === 'conversation'
+      ? 'ConversationService unavailable (missing ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN)'
+      : 'agy CLI fallback';
+  console.log(`Exec backend : ${backendLabel} [mode=${config.executionBackend}]`);
   console.log(`Allowed repos (${config.allowedRepos.length}):`);
   for (const r of config.allowedRepos) console.log(`  - ${r}`);
 

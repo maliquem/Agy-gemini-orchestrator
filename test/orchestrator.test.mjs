@@ -7,9 +7,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 
-import { loadConfig } from '../src/config.mjs';
+import { discoverAntigravityProjectMap, loadConfig, resolveProjectIdForRepo } from '../src/config.mjs';
 import { OrchestratorStore, writeJsonAtomic } from '../src/store.mjs';
-import { LoopExecutor } from '../src/executor.mjs';
+import { LoopExecutor, readTranscriptProgress } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import { listRepoFiles, readRepoFile, resolveAllowedRepo, resolveSafeFile, searchRepoCode } from '../src/workspace.mjs';
 
@@ -610,14 +610,25 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     if (req.url === '/product.v1.ConversationService/CreateConversation') {
       createdReqs.push(body);
       const id = `conv_ui_${seq++}`;
-      const isSlow = String(body.prompt?.[0]?.text || '').includes('STAY_RUNNING');
-      convStates.set(id, { id, polls: 0, isSlow });
+      const promptText = String(body.prompt?.[0]?.text || '');
+      const isSlow = promptText.includes('STAY_RUNNING');
+      const isCancel = promptText.includes('CANCEL_IN_IDE');
+      const isNotFound = promptText.includes('DELETE_CONVERSATION');
+      convStates.set(id, { id, polls: 0, isSlow, isCancel, isNotFound });
 
       const logDir = path.join(brainDir, id, '.system_generated', 'logs');
       fs.mkdirSync(logDir, { recursive: true });
       fs.writeFileSync(
         path.join(logDir, 'transcript.jsonl'),
-        JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'edit_file' }] }) + '\n',
+        JSON.stringify({ type: 'GENERIC', content: 'huge output skipped' }) +
+          '\n' +
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'Calling edit_file now',
+            tool_calls: [{ name: 'edit_file' }],
+          }) +
+          '\n',
         'utf8',
       );
 
@@ -629,6 +640,17 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     if (req.url === '/product.v1.ConversationService/GetConversation') {
       const rec = convStates.get(body.conversationId);
       rec.polls += 1;
+      if (rec.isNotFound) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found', message: 'deleted' }));
+        return;
+      }
+      if (rec.isCancel) {
+        const rs = rec.polls === 1 ? 'RUN_STATE_CANCELLING' : 'RUN_STATE_IDLE';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: rec.id, state: { runState: rs } }));
+        return;
+      }
       if (!rec.isSlow && rec.polls >= 2) {
         // Simulate Antigravity editing repo & writing final transcript reply
         fs.writeFileSync(path.join(repo, 'app.js'), `export function add(a, b) {\n  return a + b; // conv ${rec.id}\n}\n`, 'utf8');
@@ -723,6 +745,52 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     const stopped = await executor.waitForCycle(slow.id, 3);
     assert.equal(stopped.status, 'stopped');
     assert.equal(executor.isRunning(slow.id), false);
+
+    // 3b. Cancelling inside Antigravity tab marks round stopped (NOT completed)
+    const cancelled = store.createCycle({
+      title: 'Cancelled in IDE',
+      repo,
+      plan: 'CANCEL_IN_IDE',
+      executorModel: 'gemini-4-neon-high',
+    });
+    executor.startImplementation(cancelled.id);
+    const cancelledDone = await executor.waitForCycle(cancelled.id, 3);
+    assert.equal(cancelledDone.status, 'stopped');
+    assert.ok(cancelledDone.rounds[0].error?.includes('Cancelled inside Antigravity'));
+    // Also verify readTranscriptProgress preserved content alongside tool_calls
+    const prog = readTranscriptProgress(brainDir, cancelledDone.conversationId);
+    assert.equal(prog.finalResponse, 'Calling edit_file now');
+    assert.equal(prog.hasFinalPlanner, false);
+
+    // 3c. Fatal 404 from GetConversation fails immediately and releases repo lock
+    const missing = store.createCycle({
+      title: 'Deleted tab',
+      repo,
+      plan: 'DELETE_CONVERSATION',
+      executorModel: 'gemini-4-neon-high',
+    });
+    executor.startImplementation(missing.id);
+    const missingDone = await executor.waitForCycle(missing.id, 3);
+    assert.equal(missingDone.status, 'failed');
+    assert.equal(executor.getRepoLockOwner(repo), null);
+
+    // 3d. discoverAntigravityProjectMap parses BOM + gitFolder.folderUri & strict conversation mode fails without LS
+    const fakeHome = path.join(tmp, 'home');
+    const projDir = path.join(fakeHome, '.gemini', 'config', 'projects');
+    fs.mkdirSync(projDir, { recursive: true });
+    const repoUri = new URL(`file:///${repo.replace(/\\/g, '/').replace(/^\/?/, '')}`).href;
+    fs.writeFileSync(
+      path.join(projDir, 'p1.json'),
+      '\uFEFF' + JSON.stringify({ id: 'proj_real_99', name: 'Demo', projectResources: { resources: [{ gitFolder: { folderUri: repoUri } }] } }),
+      'utf8',
+    );
+    const discovered = discoverAntigravityProjectMap(fakeHome);
+    assert.equal(resolveProjectIdForRepo(repo, discovered), 'proj_real_99');
+
+    const strictCfg = loadConfig({ allowedRepos: [repo], executionBackend: 'conversation', lsAddress: '', csrfToken: '' });
+    const strictExec = new LoopExecutor({ store: new OrchestratorStore(path.join(tmp, 'strict-data')), config: strictCfg });
+    const sc = strictExec.store.createCycle({ title: 'Strict', repo, plan: 'Test', executorModel: 'gemini-4-neon-high' });
+    assert.throws(() => strictExec.startImplementation(sc.id), /requires ANTIGRAVITY_LS_ADDRESS/);
 
     // 4. Auto-fallback to CLI when ConversationService becomes unreachable
     await new Promise((r) => mockLs.close(r));

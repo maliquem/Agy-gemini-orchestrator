@@ -72,9 +72,11 @@ export function readTranscriptProgress(brainDir, conversationId) {
     const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
     const steps = [];
     let finalResponse = '';
+    let lastText = '';
     let usage = null;
     let hasFinalPlanner = false;
     for (const line of lines) {
+      if (!line.includes('"PLANNER_RESPONSE"')) continue;
       let obj;
       try {
         obj = JSON.parse(line);
@@ -82,14 +84,19 @@ export function readTranscriptProgress(brainDir, conversationId) {
         continue;
       }
       if (obj?.type === 'PLANNER_RESPONSE') {
-        if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+        const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+        if (hasTools) {
           for (const tc of obj.tool_calls) {
             const name = tc?.name || tc?.tool_name || 'tool';
             steps.push(`${name} (${obj.status || 'DONE'})`);
           }
-        } else if (typeof obj.content === 'string' && obj.content.trim()) {
-          finalResponse = obj.content.trim();
-          hasFinalPlanner = true;
+        }
+        if (typeof obj.content === 'string' && obj.content.trim()) {
+          lastText = obj.content.trim();
+          if (!hasTools) {
+            finalResponse = lastText;
+            hasFinalPlanner = true;
+          }
         }
         if (obj.input_tokens != null || obj.output_tokens != null) {
           usage = {
@@ -100,7 +107,7 @@ export function readTranscriptProgress(brainDir, conversationId) {
         }
       }
     }
-    return { steps, finalResponse, usage, hasFinalPlanner };
+    return { steps, finalResponse: finalResponse || lastText, usage, hasFinalPlanner };
   } catch {
     return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
   }
@@ -222,7 +229,9 @@ export class LoopExecutor extends EventEmitter {
     });
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+      const err = new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+      err.status = res.status;
+      throw err;
     }
     return text ? JSON.parse(text) : {};
   }
@@ -239,7 +248,10 @@ export class LoopExecutor extends EventEmitter {
       finalizing: false,
       conversationId: null,
       sawRunning: false,
+      sawCancelling: false,
       startedAtMs: Date.now(),
+      pollStartedAtMs: 0,
+      consecutivePollErrors: 0,
       lastStepCount: 0,
       pollTimer: null,
       inFlightPoll: false,
@@ -313,6 +325,10 @@ export class LoopExecutor extends EventEmitter {
         if (runState.stopped || runState.finalizing) return;
 
         runState.conversationId = convId;
+        runState.pollStartedAtMs = Date.now();
+        if (created?.conversation?.state?.runState === 'RUN_STATE_RUNNING') {
+          runState.sawRunning = true;
+        }
         this.store.setConversationId(cycle.id, convId);
         this.store.pushLiveStep(
           cycle.id,
@@ -326,11 +342,12 @@ export class LoopExecutor extends EventEmitter {
           if (runState.finalizing || runState.stopped || runState.inFlightPoll) return;
           runState.inFlightPoll = true;
           try {
-            if (Date.now() - runState.startedAtMs > timeoutMs) {
+            if (Date.now() - runState.pollStartedAtMs > timeoutMs) {
               await finalize({ status: 'failed', error: `Timed out after ${this.config.printTimeoutSec || 600}s.` });
               return;
             }
             const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
+            runState.consecutivePollErrors = 0;
             const st = conv?.state || conv?.conversation?.state || {};
             const rs = String(st.runState || '');
             const progress = readTranscriptProgress(this.config.brainDir, convId);
@@ -342,23 +359,41 @@ export class LoopExecutor extends EventEmitter {
               runState.lastStepCount = progress.steps.length;
             }
 
-            if (rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_CANCELLING') {
+            if (rs === 'RUN_STATE_RUNNING') {
               runState.sawRunning = true;
               return;
             }
+            if (rs === 'RUN_STATE_CANCELLING') {
+              runState.sawRunning = true;
+              runState.sawCancelling = true;
+              return;
+            }
 
-            const elapsed = Date.now() - runState.startedAtMs;
+            const elapsed = Date.now() - runState.pollStartedAtMs;
             const settledIdle =
               rs === 'RUN_STATE_IDLE' &&
               (runState.sawRunning || progress.hasFinalPlanner || elapsed >= Math.max(6000, (this.config.pollIntervalMs || 2000) * 3));
 
             if (settledIdle) {
+              if (runState.sawCancelling && !progress.hasFinalPlanner) {
+                this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled', { forceFlush: true });
+                await finalize({
+                  status: 'stopped',
+                  response: progress.finalResponse,
+                  usage: progress.usage,
+                  error: 'Cancelled inside Antigravity session.',
+                });
+                return;
+              }
               const summary = progress.finalResponse || String(st.summary || '').trim() || 'Antigravity session completed.';
               this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
               await finalize({ status: 'completed', response: summary, usage: progress.usage });
             }
           } catch (err) {
-            if (Date.now() - runState.startedAtMs > timeoutMs) {
+            runState.consecutivePollErrors += 1;
+            const httpStatus = Number(err?.status) || 0;
+            const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
+            if (fatalHttp || runState.consecutivePollErrors >= 5 || Date.now() - runState.pollStartedAtMs > timeoutMs) {
               await finalize({ status: 'failed', error: err?.message || String(err) });
             }
           } finally {

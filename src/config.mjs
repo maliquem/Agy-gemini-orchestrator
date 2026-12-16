@@ -67,9 +67,15 @@ export function discoverAntigravityProjectMap(homeDir = os.homedir()) {
         if (!uri || typeof uri !== 'string') continue;
         const p = folderUriToPath(uri);
         if (!p || !fs.existsSync(p)) continue;
+        const entry = { id, name: projName || path.basename(p), folderPath: p };
         const key = process.platform === 'win32' ? p.toLowerCase() : p;
-        if (!map.has(key)) {
-          map.set(key, { id, name: projName || path.basename(p), folderPath: p });
+        if (!map.has(key)) map.set(key, entry);
+        try {
+          const real = fs.realpathSync(p);
+          const realKey = process.platform === 'win32' ? real.toLowerCase() : real;
+          if (!map.has(realKey)) map.set(realKey, { ...entry, folderPath: real });
+        } catch {
+          // keep resolved path entry
         }
       }
     } catch {
@@ -81,7 +87,15 @@ export function discoverAntigravityProjectMap(homeDir = os.homedir()) {
 
 export function discoverAntigravityProjects(homeDir = os.homedir()) {
   const map = discoverAntigravityProjectMap(homeDir);
-  return [...map.values()].map((x) => x.folderPath).sort();
+  const seen = new Set();
+  const out = [];
+  for (const x of map.values()) {
+    const k = process.platform === 'win32' ? x.folderPath.toLowerCase() : x.folderPath;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(x.folderPath);
+  }
+  return out.sort();
 }
 
 export function resolveProjectIdForRepo(repoPath, projectMap = null) {
