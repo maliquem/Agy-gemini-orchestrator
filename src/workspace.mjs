@@ -60,8 +60,13 @@ export function resolveAllowedRepo(repoInput, allowedRepos) {
     throw new Error(`Specify "repo". Allowed: ${allowedRepos.map((r) => path.basename(r)).join(', ')}`);
   }
 
-  // Match by exact path or unique basename
-  const realAllowed = allowedRepos.map((r) => ({ orig: r, real: fs.realpathSync(r) }));
+  // Match by exact path or unique basename (ignore missing/moved repos safely)
+  const realAllowed = allowedRepos
+    .filter((r) => fs.existsSync(r))
+    .map((r) => ({ orig: r, real: fs.realpathSync(r) }));
+  if (realAllowed.length === 0) {
+    throw new Error('None of the configured allowedRepos currently exist on disk.');
+  }
   const targetNorm = normForCompare(raw);
   const exact = realAllowed.find(
     (x) => normForCompare(x.orig) === targetNorm || normForCompare(x.real) === targetNorm,
@@ -187,9 +192,15 @@ export function readRepoFile(repoRoot, relPath, startLine = 1, endLine = null) {
 
   const allLines = buf.toString('utf8').split(/\r?\n/);
   const totalLines = allLines.length;
-  const start = Math.max(1, Number(startLine) || 1);
+  const start = startLine == null ? 1 : Number(startLine);
+  if (!Number.isInteger(start) || start < 1) {
+    throw new Error(`Invalid start_line "${startLine}". Expected positive integer.`);
+  }
   const requestedEnd = endLine == null ? start + MAX_READ_LINES - 1 : Number(endLine);
-  const end = Math.min(totalLines, Math.max(start, Math.min(requestedEnd, start + MAX_READ_LINES - 1)));
+  if (!Number.isInteger(requestedEnd) || requestedEnd < start) {
+    throw new Error(`Invalid end_line "${endLine}". Expected integer >= start_line.`);
+  }
+  const end = Math.min(totalLines, Math.min(requestedEnd, start + MAX_READ_LINES - 1));
 
   let outLines = [];
   let bytes = 0;
@@ -242,17 +253,41 @@ export async function searchRepoCode(repoRoot, query, maxMatches = 60) {
         '!*.pem',
         '--glob',
         '!*.key',
+        '--glob',
+        '!*.p12',
+        '--glob',
+        '!*.pfx',
+        '--glob',
+        '!credentials.json',
+        '--glob',
+        '!*service*account*.json',
+        '--glob',
+        '!id_rsa*',
+        '--glob',
+        '!id_ed25519*',
+        '--glob',
+        '!cookie.txt',
+        '--glob',
+        '!session_state.json',
         '--',
         q,
         realRoot,
       ],
       { cwd: realRoot, windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 },
     );
-    const lines = stdout.split(/\r?\n/).filter(Boolean);
-    const matches = lines.slice(0, limit).map((line) => {
-      const rel = line.startsWith(realRoot) ? line.slice(realRoot.length + 1) : line;
-      return redactSecrets(rel.replace(/\\/g, '/'));
-    });
+    const lines = stdout
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const rel = line.startsWith(realRoot) ? line.slice(realRoot.length + 1) : line;
+        return rel.replace(/\\/g, '/');
+      })
+      .filter((relLine) => {
+        const colonIdx = relLine.indexOf(':');
+        const relFile = colonIdx > 0 ? relLine.slice(0, colonIdx) : relLine;
+        return !SECRET_FILE_RE.test(relFile);
+      });
+    const matches = lines.slice(0, limit).map((line) => redactSecrets(line));
     return { query: q, count: matches.length, truncated: lines.length > limit, matches };
   } catch (err) {
     if (err?.code === 1) {
@@ -292,9 +327,46 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false } = {}) {
   }
   const status = (await runGit(realRoot, ['status', '--short'])) || '';
   const diffArgs = stagedOnly ? ['diff', '--cached'] : ['diff'];
-  const diffStat = (await runGit(realRoot, [...diffArgs, '--stat'])) || '';
+  let diffStat = (await runGit(realRoot, [...diffArgs, '--stat'])) || '';
   let diff = (await runGit(realRoot, diffArgs)) || '';
   let truncated = false;
+
+  // Include bounded preview of untracked new files when inspecting working tree
+  if (!stagedOnly && status) {
+    const untracked = status
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('?? '))
+      .map((l) => l.slice(3).trim().replace(/^"|"$/g, ''))
+      .filter((rel) => rel && !rel.endsWith('/') && !SECRET_FILE_RE.test(rel));
+
+    const untrackedNotes = [];
+    for (const rel of untracked.slice(0, 12)) {
+      const full = path.resolve(realRoot, rel);
+      if (!isInsideRoot(full, realRoot) || !fs.existsSync(full)) continue;
+      try {
+        const st = fs.statSync(full);
+        if (!st.isFile() || st.size > 64 * 1024) continue;
+        const buf = fs.readFileSync(full);
+        if (buf.subarray(0, 2048).includes(0)) continue;
+        const text = buf.toString('utf8');
+        const lines = text.split(/\r?\n/);
+        untrackedNotes.push(` ${rel} (new file, ${lines.length} lines)`);
+        const header = `\ndiff --git a/${rel} b/${rel}\nnew file\n--- /dev/null\n+++ b/${rel}\n`;
+        const body = lines.slice(0, 80).map((l) => `+${l}`).join('\n');
+        if (Buffer.byteLength(diff, 'utf8') + Buffer.byteLength(header + body, 'utf8') <= MAX_DIFF_BYTES) {
+          diff += header + body + (lines.length > 80 ? '\n+... [new file truncated]' : '') + '\n';
+        } else {
+          truncated = true;
+        }
+      } catch {
+        // skip unreadable untracked file
+      }
+    }
+    if (untrackedNotes.length) {
+      diffStat = [diffStat.trim(), ...untrackedNotes].filter(Boolean).join('\n');
+    }
+  }
+
   if (Buffer.byteLength(diff, 'utf8') > MAX_DIFF_BYTES) {
     diff = diff.slice(0, MAX_DIFF_BYTES) + '\n... [diff truncated at 24 KB]';
     truncated = true;

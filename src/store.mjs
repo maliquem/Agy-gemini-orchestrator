@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getActivityLogPath, getOrchestratorDataDir } from './config.mjs';
+import { getActivityLogPath, getOrchestratorDataDir, stripBom } from './config.mjs';
 import { redactSecrets } from './workspace.mjs';
 
 const MAX_CYCLES = 30;
 const MAX_LIVE_STEPS = 14;
+const LIVE_STEP_FLUSH_MS = 400;
+export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed']);
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -39,7 +41,7 @@ export function writeJsonAtomic(filePath, data) {
 function readJsonSafe(filePath, fallback) {
   try {
     if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return JSON.parse(stripBom(fs.readFileSync(filePath, 'utf8')));
   } catch {
     return fallback;
   }
@@ -70,16 +72,30 @@ export class OrchestratorStore {
     this.dataDir = path.resolve(dataDir);
     this.statePath = path.join(this.dataDir, 'state.json');
     this.controlPath = path.join(this.dataDir, 'control.json');
+    this.controlsDir = path.join(this.dataDir, 'controls');
     this.serverPath = path.join(this.dataDir, 'server.json');
     this.cyclesDir = path.join(this.dataDir, 'cycles');
+    this._stateMtimeMs = 0;
+    this._stateSize = -1;
+    this._lastStepFlushAt = 0;
     ensureDir(this.cyclesDir);
+    ensureDir(this.controlsDir);
     this.state = this._loadState();
   }
 
   _loadState() {
-    const raw = readJsonSafe(this.statePath, null);
-    if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
-      return raw;
+    try {
+      if (fs.existsSync(this.statePath)) {
+        const st = fs.statSync(this.statePath);
+        const raw = JSON.parse(stripBom(fs.readFileSync(this.statePath, 'utf8')));
+        if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
+          this._stateMtimeMs = st.mtimeMs;
+          this._stateSize = st.size;
+          return raw;
+        }
+      }
+    } catch {
+      // fall back to fresh state if file missing/unreadable
     }
     return {
       version: 1,
@@ -88,12 +104,43 @@ export class OrchestratorStore {
     };
   }
 
+  reloadIfChanged() {
+    try {
+      if (!fs.existsSync(this.statePath)) return;
+      const st = fs.statSync(this.statePath);
+      if (st.mtimeMs === this._stateMtimeMs && st.size === this._stateSize) return;
+      const raw = JSON.parse(stripBom(fs.readFileSync(this.statePath, 'utf8')));
+      if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
+        this.state = raw;
+        this._stateMtimeMs = st.mtimeMs;
+        this._stateSize = st.size;
+      }
+    } catch {
+      // keep current in-memory state on transient read failure
+    }
+  }
+
   _persist() {
     this.state.updatedAt = new Date().toISOString();
     if (this.state.cycles.length > MAX_CYCLES) {
+      const removed = this.state.cycles.slice(MAX_CYCLES);
       this.state.cycles = this.state.cycles.slice(0, MAX_CYCLES);
+      for (const old of removed) {
+        try {
+          fs.rmSync(path.join(this.cyclesDir, `${old.id}.md`), { force: true });
+        } catch {
+          // ignore
+        }
+      }
     }
     writeJsonAtomic(this.statePath, this.state);
+    try {
+      const st = fs.statSync(this.statePath);
+      this._stateMtimeMs = st.mtimeMs;
+      this._stateSize = st.size;
+    } catch {
+      // ignore
+    }
   }
 
   writeServerInfo(info) {
@@ -118,13 +165,44 @@ export class OrchestratorStore {
     }
   }
 
-  getCycle(cycleId) {
+  enqueueControlCommand({ cycleId = '', action }) {
+    ensureDir(this.controlsDir);
+    const fname = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}.json`;
+    writeJsonAtomic(path.join(this.controlsDir, fname), {
+      cycleId: String(cycleId || ''),
+      action: String(action || '').trim().toLowerCase(),
+      ts: new Date().toISOString(),
+    });
+  }
+
+  getCycle(cycleId, { fresh = false } = {}) {
+    if (fresh) this.reloadIfChanged();
     return this.state.cycles.find((c) => c.id === cycleId) || null;
   }
 
-  listCycles(limit = 15) {
+  listCycles(limit = 15, { fresh = false } = {}) {
+    if (fresh) this.reloadIfChanged();
     const n = Math.max(1, Math.min(MAX_CYCLES, Number(limit) || 15));
     return this.state.cycles.slice(0, n);
+  }
+
+  clearTerminalCycles() {
+    const kept = [];
+    const removed = [];
+    for (const c of this.state.cycles) {
+      if (TERMINAL_STATUSES.has(c.status)) removed.push(c);
+      else kept.push(c);
+    }
+    this.state.cycles = kept;
+    for (const old of removed) {
+      try {
+        fs.rmSync(path.join(this.cyclesDir, `${old.id}.md`), { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    this._persist();
+    return { removed: removed.length, remaining: kept.length };
   }
 
   createCycle({ title, repo, plan, acceptanceCriteria = [], executorModel, maxIterations = 3, carbonNotes = '' }) {
@@ -187,6 +265,7 @@ export class OrchestratorStore {
     cycle.status = 'executing';
     cycle.updatedAt = round.startedAt;
     cycle.rounds.push(round);
+    this._lastStepFlushAt = Date.now();
     this._persist();
     appendToolkitActivity({
       action: 'executor_start',
@@ -198,7 +277,7 @@ export class OrchestratorStore {
     return round;
   }
 
-  pushLiveStep(cycleId, iteration, text) {
+  pushLiveStep(cycleId, iteration, text, { forceFlush = false } = {}) {
     const cycle = this.getCycle(cycleId);
     if (!cycle) return;
     const round = cycle.rounds.find((r) => r.iteration === iteration);
@@ -211,13 +290,19 @@ export class OrchestratorStore {
       round.liveSteps = round.liveSteps.slice(-MAX_LIVE_STEPS);
     }
     cycle.updatedAt = new Date().toISOString();
-    this._persist();
+    const now = Date.now();
+    if (forceFlush || round.liveSteps.length === 1 || now - this._lastStepFlushAt >= LIVE_STEP_FLUSH_MS) {
+      this._lastStepFlushAt = now;
+      this._persist();
+    }
   }
 
   setConversationId(cycleId, conversationId) {
     const cycle = this.getCycle(cycleId);
     if (!cycle || !conversationId) return;
-    cycle.conversationId = String(conversationId);
+    const next = String(conversationId);
+    if (cycle.conversationId === next) return;
+    cycle.conversationId = next;
     cycle.updatedAt = new Date().toISOString();
     this._persist();
   }
@@ -262,6 +347,9 @@ export class OrchestratorStore {
   recordReview(cycleId, { verdict, summary = '', feedback = '' }) {
     const cycle = this.getCycle(cycleId);
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
+    if (!['awaiting_review', 'failed'].includes(cycle.status)) {
+      throw new Error(`Cannot submit review when cycle status is "${cycle.status}".`);
+    }
     const latest = cycle.rounds[cycle.rounds.length - 1];
     if (!latest) throw new Error('Cannot review a cycle before any execution round.');
 
@@ -311,10 +399,47 @@ export class OrchestratorStore {
   }
 
   drainControlCommands() {
-    const raw = readJsonSafe(this.controlPath, null);
-    if (!raw || !Array.isArray(raw.commands) || raw.commands.length === 0) return [];
-    const commands = raw.commands;
-    writeJsonAtomic(this.controlPath, { updatedAt: new Date().toISOString(), commands: [] });
+    const commands = [];
+
+    // 1. Atomic per-command files in controls/ (race-free)
+    if (fs.existsSync(this.controlsDir)) {
+      const files = fs
+        .readdirSync(this.controlsDir)
+        .filter((f) => f.endsWith('.json'))
+        .sort();
+      for (const f of files) {
+        const full = path.join(this.controlsDir, f);
+        try {
+          const parsed = JSON.parse(stripBom(fs.readFileSync(full, 'utf8')));
+          fs.rmSync(full, { force: true });
+          if (parsed && typeof parsed === 'object' && parsed.action) {
+            commands.push(parsed);
+          }
+        } catch {
+          try {
+            fs.rmSync(full, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // 2. Legacy single-file control.json fallback (drain via atomic rename-consume)
+    if (fs.existsSync(this.controlPath)) {
+      const claimPath = `${this.controlPath}.${process.pid}.${Date.now()}.drain`;
+      try {
+        fs.renameSync(this.controlPath, claimPath);
+        const raw = readJsonSafe(claimPath, null);
+        fs.rmSync(claimPath, { force: true });
+        if (raw && Array.isArray(raw.commands)) {
+          commands.push(...raw.commands);
+        }
+      } catch {
+        // ignore transient lock or already-drained file
+      }
+    }
+
     return commands;
   }
 

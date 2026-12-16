@@ -99,6 +99,10 @@ export class LoopExecutor extends EventEmitter {
     return this.activeRuns.has(cycleId);
   }
 
+  getRepoLockOwner(repo) {
+    return this.repoLocks.get(this._repoKey(repo)) || null;
+  }
+
   startImplementation(cycleId) {
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
@@ -159,12 +163,23 @@ export class LoopExecutor extends EventEmitter {
 
     this.repoLocks.set(rKey, cycle.id);
 
-    const child = spawn(exe, finalArgs, {
-      cwd: cycle.repo,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env },
-    });
+    let child;
+    try {
+      child = spawn(exe, finalArgs, {
+        cwd: cycle.repo,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env },
+      });
+    } catch (spawnErr) {
+      if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
+      this.store.finishRound(cycle.id, round.iteration, {
+        status: 'failed',
+        error: spawnErr?.message || String(spawnErr),
+      });
+      this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: 'failed' });
+      throw spawnErr;
+    }
 
     const runState = {
       child,
@@ -274,6 +289,13 @@ export class LoopExecutor extends EventEmitter {
         if (this.pausedCycles.has(cycle.id) && status === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
+      } catch (err) {
+        status = 'failed';
+        try {
+          this.store.setCycleStatus(cycle.id, 'failed');
+        } catch {
+          // non-fatal
+        }
       } finally {
         this.activeRuns.delete(cycle.id);
         if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
@@ -282,10 +304,10 @@ export class LoopExecutor extends EventEmitter {
     };
 
     child.on('error', (err) => {
-      finalize(1, err);
+      void finalize(1, err);
     });
     child.on('close', (code) => {
-      finalize(code ?? 1, null);
+      void finalize(code ?? 1, null);
     });
 
     return { started: true, cycleId: cycle.id, iteration: round.iteration, model: round.model };
@@ -293,6 +315,10 @@ export class LoopExecutor extends EventEmitter {
 
   applyControl(cycleId, action) {
     const norm = String(action || '').trim().toLowerCase();
+    if (norm === 'clear') {
+      const res = this.store.clearTerminalCycles();
+      return { ok: true, action: 'clear', ...res };
+    }
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) return { ok: false, error: `Cycle not found: ${cycleId}` };
 
@@ -315,12 +341,19 @@ export class LoopExecutor extends EventEmitter {
       this.pausedCycles.delete(cycleId);
       const latest = cycle.rounds[cycle.rounds.length - 1];
       if (!this.activeRuns.has(cycleId) && cycle.status === 'paused') {
-        if (latest?.review?.verdict === 'changes_requested' && cycle.iteration < cycle.maxIterations) {
+        if (latest?.review?.verdict === 'changes_requested') {
+          if (cycle.iteration >= cycle.maxIterations) {
+            return { ok: false, error: `Reached max_iterations (${cycle.maxIterations}); start a new cycle to continue.` };
+          }
           this.store.setCycleStatus(cycleId, 'changes_requested');
           const launched = this.startFix(cycleId, latest.review);
           return { ok: true, cycleId, action: 'resume', resumedExecution: launched.started };
         }
-        this.store.setCycleStatus(cycleId, latest ? 'awaiting_review' : 'planned');
+        if (latest?.status === 'failed') {
+          this.store.setCycleStatus(cycleId, 'failed');
+        } else {
+          this.store.setCycleStatus(cycleId, latest ? 'awaiting_review' : 'planned');
+        }
       }
       appendToolkitActivity({
         action: 'loop_resumed',

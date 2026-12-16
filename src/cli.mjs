@@ -109,7 +109,7 @@ async function runStdio(opts) {
   const config = loadConfig(opts);
   const store = new OrchestratorStore(getOrchestratorDataDir());
   const executor = new LoopExecutor({ store, config });
-  const mcp = createMcpDispatcher({ config, store, executor });
+  const mcp = createMcpDispatcher({ config, store, executor, readOnly: true });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', async (line) => {

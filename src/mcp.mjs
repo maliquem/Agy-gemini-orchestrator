@@ -232,13 +232,13 @@ function summarizeCycleForPoll(cycle, running) {
   };
 }
 
-export function createMcpDispatcher({ config, store, executor }) {
+export function createMcpDispatcher({ config, store, executor, readOnly = false }) {
   async function callTool(name, args = {}) {
     try {
       switch (name) {
         case 'orchestrator_guide': {
           const repos = await listAllowedReposInfo(config.allowedRepos);
-          const recent = store.listCycles(5).map((c) => ({
+          const recent = store.listCycles(5, { fresh: readOnly }).map((c) => ({
             cycle_id: c.id,
             title: c.title,
             repo: c.repoName,
@@ -286,6 +286,9 @@ export function createMcpDispatcher({ config, store, executor }) {
         }
 
         case 'start_cycle': {
+          if (readOnly) {
+            return errText('start_cycle is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
+          }
           const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
           const executorModel = resolveExecutorModel(args.executor || config.defaultExecutor);
           const maxIterations = Math.max(
@@ -294,6 +297,13 @@ export function createMcpDispatcher({ config, store, executor }) {
           );
           const plan = String(args.plan || '').trim();
           if (!plan) return errText('plan is required.');
+
+          if (args.auto_start !== false) {
+            const busyOwner = executor.getRepoLockOwner(repo);
+            if (busyOwner) {
+              return errText(`Repository is busy with active cycle ${busyOwner}.`);
+            }
+          }
 
           const cycle = store.createCycle({
             title: args.title,
@@ -325,14 +335,20 @@ export function createMcpDispatcher({ config, store, executor }) {
         case 'poll_cycle': {
           const cycleId = String(args.cycle_id || '').trim();
           if (!cycleId) return errText('cycle_id is required.');
-          const existing = store.getCycle(cycleId);
+          const existing = store.getCycle(cycleId, { fresh: readOnly });
           if (!existing) return errText(`Cycle not found: ${cycleId}`);
+          if (readOnly) {
+            return okJson(summarizeCycleForPoll(existing, existing.status === 'executing'));
+          }
           const waitSec = args.wait_seconds === undefined ? 20 : Number(args.wait_seconds);
           const updated = await executor.waitForCycle(cycleId, waitSec);
           return okJson(summarizeCycleForPoll(updated, executor.isRunning(cycleId)));
         }
 
         case 'submit_review': {
+          if (readOnly) {
+            return errText('submit_review is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
+          }
           const cycleId = String(args.cycle_id || '').trim();
           if (!cycleId) return errText('cycle_id is required.');
           if (executor.isRunning(cycleId)) {
@@ -367,17 +383,25 @@ export function createMcpDispatcher({ config, store, executor }) {
         }
 
         case 'control_cycle': {
+          if (readOnly) {
+            const action = String(args.action || '').trim().toLowerCase();
+            if (!['pause', 'resume', 'stop'].includes(action)) {
+              return errText(`Unknown control action: ${args.action}`);
+            }
+            store.enqueueControlCommand({ cycleId: args.cycle_id, action });
+            return okJson({ ok: true, queued: true, cycleId: args.cycle_id, action });
+          }
           const res = executor.applyControl(args.cycle_id, args.action);
           return res.ok ? okJson(res) : errText(res.error);
         }
 
         case 'list_cycles': {
           if (args.cycle_id) {
-            const c = store.getCycle(String(args.cycle_id));
+            const c = store.getCycle(String(args.cycle_id), { fresh: readOnly });
             if (!c) return errText(`Cycle not found: ${args.cycle_id}`);
             return okJson(c);
           }
-          const cycles = store.listCycles(args.limit || 10).map((c) => {
+          const cycles = store.listCycles(args.limit || 10, { fresh: readOnly }).map((c) => {
             const latest = c.rounds[c.rounds.length - 1] || null;
             return {
               cycle_id: c.id,
@@ -403,7 +427,7 @@ export function createMcpDispatcher({ config, store, executor }) {
   }
 
   async function handleJsonRpc(msg) {
-    if (!msg || typeof msg !== 'object') {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     }
     const { id, method, params } = msg;

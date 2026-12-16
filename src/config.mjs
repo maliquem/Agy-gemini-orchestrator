@@ -17,6 +17,10 @@ export const MODEL_ALIASES = Object.freeze({
 
 export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES));
 
+export function stripBom(text) {
+  return String(text ?? '').replace(/^\uFEFF/, '');
+}
+
 export function getToolkitDataDir() {
   if (process.env.AGY_TOOLKIT_DATA_DIR) return path.resolve(process.env.AGY_TOOLKIT_DATA_DIR);
   return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-toolkit');
@@ -54,7 +58,7 @@ export function discoverAntigravityProjects(homeDir = os.homedir()) {
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith('.json')) continue;
     try {
-      const data = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      const data = JSON.parse(stripBom(fs.readFileSync(path.join(dir, name), 'utf8')));
       const resources = data?.projectResources?.resources;
       if (!Array.isArray(resources)) continue;
       for (const res of resources) {
@@ -88,12 +92,26 @@ export function folderUriToPath(rawUri) {
   }
 }
 
+function dedupeExistingPaths(paths) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of paths) {
+    const resolved = path.resolve(raw);
+    if (!fs.existsSync(resolved)) continue;
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(resolved);
+  }
+  return out;
+}
+
 export function loadConfig(overrides = {}) {
   const cfgPath = getConfigPath();
   let fileCfg = {};
   if (fs.existsSync(cfgPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         fileCfg = parsed;
       }
@@ -107,17 +125,32 @@ export function loadConfig(overrides = {}) {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  let allowedRepos = overrides.allowedRepos || (envRepos.length ? envRepos : fileCfg.allowedRepos);
+  const explicitRepos = Array.isArray(overrides.allowedRepos) && overrides.allowedRepos.length > 0;
+  let allowedRepos = explicitRepos ? overrides.allowedRepos : (envRepos.length ? envRepos : fileCfg.allowedRepos);
   if (!Array.isArray(allowedRepos) || allowedRepos.length === 0) {
     allowedRepos = discoverAntigravityProjects();
   }
-  allowedRepos = [...new Set(allowedRepos.map((r) => path.resolve(r)).filter((r) => fs.existsSync(r)))];
+  const deduped = dedupeExistingPaths(allowedRepos);
+  if (explicitRepos && deduped.length === 0) {
+    throw new Error(`None of the specified --repos paths exist: ${overrides.allowedRepos.join(', ')}`);
+  }
+  allowedRepos = deduped;
 
   const host = String(overrides.host || process.env.AGY_ORCHESTRATOR_HOST || fileCfg.host || '127.0.0.1');
-  const port = Number(overrides.port ?? process.env.AGY_ORCHESTRATOR_PORT ?? fileCfg.port ?? 4877);
+  const rawPort = overrides.port ?? process.env.AGY_ORCHESTRATOR_PORT ?? fileCfg.port ?? 4877;
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port "${rawPort}". Expected integer 0-65535.`);
+  }
+
   const publicUrl = String(overrides.publicUrl || process.env.AGY_ORCHESTRATOR_PUBLIC_URL || fileCfg.publicUrl || '').replace(/\/+$/, '');
   const defaultExecutor = resolveExecutorModel(overrides.defaultExecutor || fileCfg.defaultExecutor || 'neon');
-  const maxIterations = Math.max(1, Math.min(5, Number(overrides.maxIterations ?? fileCfg.maxIterations ?? 3) || 3));
+  const rawMaxIter = overrides.maxIterations ?? fileCfg.maxIterations ?? 3;
+  const maxIterNum = Number(rawMaxIter);
+  if (!Number.isInteger(maxIterNum) || maxIterNum < 1 || maxIterNum > 5) {
+    throw new Error(`Invalid maxIterations "${rawMaxIter}". Expected integer 1-5.`);
+  }
+  const maxIterations = maxIterNum;
   const rawAgyBin = overrides.agyBin ?? process.env.AGY_BIN ?? fileCfg.agyBin ?? 'agy';
   const agyBin = Array.isArray(rawAgyBin) ? rawAgyBin.map(String) : String(rawAgyBin);
   const agyMode = String(overrides.agyMode || fileCfg.agyMode || 'accept-edits');

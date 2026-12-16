@@ -382,3 +382,203 @@ test('4. control.json stop command terminates a long-running execution cleanly',
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test('5. guards: submit_review blocked on stopped/paused/approved, max_iterations resume guard, repo lock, untracked diff, secrets, PKCE fail, refresh, atomic controls', async () => {
+  const tmp = makeTempDir('orch-guards-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'credentials.json'), '{"key":"leaked_cred_999"}\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'new_file.js'), 'export const created = true;\n', 'utf8');
+  const mockAgy = writeMockAgyScript(tmp);
+
+  // Invalid config flags rejected
+  assert.throws(() => loadConfig({ allowedRepos: [repo], port: 'abc' }), /Invalid port/);
+  assert.throws(() => loadConfig({ allowedRepos: [path.join(tmp, 'missing-dir')] }), /None of the specified/);
+  // Invalid end_line rejected
+  assert.throws(() => readRepoFile(repo, 'app.js', 1, 'abc'), /Invalid end_line/);
+  // credentials.json blocked in search_code
+  const secretSearch = await searchRepoCode(repo, 'leaked_cred_999');
+  assert.equal(secretSearch.count, 0);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: false,
+    agyBin: [process.execPath, mockAgy],
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, oauth, mcp } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Invalid JSON on /oauth/register returns 400 (not 500) and non-HTTP scheme rejected
+    const badJson = await fetch(`${base}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad json',
+    });
+    assert.equal(badJson.status, 400);
+    const badScheme = await fetch(`${base}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['ftp://localhost/cb'] }),
+    });
+    assert.equal(badScheme.status, 400);
+
+    // 2. PKCE mismatch rejected; valid PKCE + refresh_token rotation works
+    const reg = oauth.registerClient({ redirect_uris: ['https://gemini.google.com/cb'] });
+    const verifier = 'v_' + crypto.randomBytes(24).toString('hex');
+    const challenge = sha256Base64url(verifier);
+    const page = oauth.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: reg.client_id,
+        redirect_uri: 'https://gemini.google.com/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    const csrf = page.html.match(/name="csrf"\s+value="([^"]+)"/)[1];
+    const authRes = oauth.handleAuthorizePost(
+      new URLSearchParams({
+        csrf,
+        client_id: reg.client_id,
+        redirect_uri: 'https://gemini.google.com/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        response_type: 'code',
+        pairing_code: oauth.pairingCode,
+      }),
+    );
+    const code = new URL(authRes.redirect).searchParams.get('code');
+    const wrongPkce = oauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: reg.client_id,
+        redirect_uri: 'https://gemini.google.com/cb',
+        code,
+        code_verifier: 'wrong_verifier',
+      }),
+    );
+    assert.equal(wrongPkce.status, 400);
+
+    // Mint fresh code and rotate refresh_token
+    const page2 = oauth.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: reg.client_id,
+        redirect_uri: 'https://gemini.google.com/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    const csrf2 = page2.html.match(/name="csrf"\s+value="([^"]+)"/)[1];
+    const code2 = new URL(
+      oauth.handleAuthorizePost(
+        new URLSearchParams({
+          csrf: csrf2,
+          client_id: reg.client_id,
+          redirect_uri: 'https://gemini.google.com/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          response_type: 'code',
+          pairing_code: oauth.pairingCode,
+        }),
+      ).redirect,
+    ).searchParams.get('code');
+    const tok1 = oauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: reg.client_id,
+        redirect_uri: 'https://gemini.google.com/cb',
+        code: code2,
+        code_verifier: verifier,
+      }),
+    );
+    assert.equal(tok1.status, 200);
+    const refreshed = oauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: reg.client_id,
+        refresh_token: tok1.json.refresh_token,
+      }),
+    );
+    assert.equal(refreshed.status, 200);
+    assert.notEqual(refreshed.json.refresh_token, tok1.json.refresh_token);
+
+    // 3. Untracked new_file.js appears in git_diff
+    const gd = await mcp.callTool('git_diff', { repo: 'repo' });
+    assert.ok(gd.structuredContent.diff.includes('export const created = true;'));
+    assert.ok(!gd.structuredContent.diff.includes('leaked_cred_999'));
+
+    // 4. JSON-RPC array rejected with -32600
+    const arrReply = await mcp.handleJsonRpc([{ jsonrpc: '2.0', id: 1, method: 'ping' }]);
+    assert.equal(arrReply.error.code, -32600);
+
+    // 5. max_iterations=1: changes_requested pauses cycle; resume fails cleanly; submit_review on paused fails
+    const c1 = await mcp.callTool('start_cycle', {
+      title: 'Single round cap',
+      repo: 'repo',
+      plan: 'Fix bug',
+      max_iterations: 1,
+    });
+    const cid = c1.structuredContent.cycle_id;
+    const p1 = await mcp.callTool('poll_cycle', { cycle_id: cid, wait_seconds: 10 });
+    assert.equal(p1.structuredContent.status, 'awaiting_review');
+
+    const r1 = await mcp.callTool('submit_review', {
+      cycle_id: cid,
+      verdict: 'changes_requested',
+      summary: 'Need another pass',
+    });
+    assert.equal(r1.structuredContent.status, 'paused');
+    assert.equal(r1.structuredContent.fix_dispatched, false);
+
+    // Resume at max_iterations must fail and NOT corrupt status to awaiting_review
+    const resAtCap = executor.applyControl(cid, 'resume');
+    assert.equal(resAtCap.ok, false);
+    assert.equal(store.getCycle(cid).status, 'paused');
+
+    // submit_review on paused cycle is rejected
+    const revOnPaused = await mcp.callTool('submit_review', {
+      cycle_id: cid,
+      verdict: 'changes_requested',
+      summary: 'Late review',
+    });
+    assert.equal(revOnPaused.isError, true);
+
+    // 6. Repo busy lock checked BEFORE creating orphan cycle
+    const slow = await mcp.callTool('start_cycle', { title: 'Slow', repo: 'repo', plan: 'SLEEP_LONG' });
+    const countBefore = store.listCycles(30).length;
+    const busy = await mcp.callTool('start_cycle', { title: 'Orphan', repo: 'repo', plan: 'Other' });
+    assert.equal(busy.isError, true);
+    assert.equal(store.listCycles(30).length, countBefore);
+
+    // 7. Atomic controls/ queue delivers stop + clear without losing commands and preserves non-terminal cycles
+    store.enqueueControlCommand({ cycleId: slow.structuredContent.cycle_id, action: 'stop' });
+    store.enqueueControlCommand({ action: 'clear' });
+    const cmds = store.drainControlCommands();
+    assert.equal(cmds.length, 2);
+    for (const c of cmds) executor.applyControl(c.cycleId, c.action);
+    await executor.waitForCycle(slow.structuredContent.cycle_id, 5);
+
+    // Stopped cycle cleared on next clear, paused cycle kept!
+    const cleared = executor.applyControl('', 'clear');
+    assert.ok(cleared.ok);
+    assert.ok(store.getCycle(cid), 'paused non-terminal cycle must remain');
+    assert.equal(store.getCycle(slow.structuredContent.cycle_id), null, 'stopped terminal cycle must be cleared');
+
+    // 8. Separate read-only store (stdio) reloads fresh state from disk
+    const stdioStore = new OrchestratorStore(dataDir);
+    assert.ok(stdioStore.getCycle(cid, { fresh: true }));
+  } finally {
+    executor.shutdown();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});

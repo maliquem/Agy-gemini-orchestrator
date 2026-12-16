@@ -43,7 +43,6 @@ function sendHtml(res, status, html) {
 
 export function createOrchestratorHttpServer({ config, store, executor }) {
   const mcp = createMcpDispatcher({ config, store, executor });
-  const sessions = new Map();
 
   const getBaseUrl = (req) => {
     if (config.publicUrl) return config.publicUrl;
@@ -83,7 +82,12 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
       }
       if (req.method === 'POST' && pathname === '/oauth/register') {
         const raw = await readBody(req);
-        const body = raw ? JSON.parse(raw) : {};
+        let body;
+        try {
+          body = raw ? JSON.parse(raw) : {};
+        } catch {
+          return sendJson(res, 400, { error: 'invalid_request', error_description: 'Invalid JSON body.' });
+        }
         try {
           const client = oauth.registerClient(body);
           return sendJson(res, 201, client);
@@ -108,9 +112,17 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
       if (req.method === 'POST' && pathname === '/oauth/token') {
         const raw = await readBody(req);
         const ct = String(req.headers['content-type'] || '').toLowerCase();
-        const params = ct.includes('application/json')
-          ? new URLSearchParams(Object.entries(JSON.parse(raw || '{}')).map(([k, v]) => [k, String(v)]))
-          : new URLSearchParams(raw);
+        let params;
+        if (ct.includes('application/json')) {
+          try {
+            const parsed = JSON.parse(raw || '{}');
+            params = new URLSearchParams(Object.entries(parsed || {}).map(([k, v]) => [k, String(v)]));
+          } catch {
+            return sendJson(res, 400, { error: 'invalid_request', error_description: 'Invalid JSON body.' });
+          }
+        } else {
+          params = new URLSearchParams(raw);
+        }
         const out = oauth.exchangeToken(params);
         return sendJson(res, out.status, out.json);
       }
@@ -131,8 +143,6 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
         }
 
         if (req.method === 'DELETE') {
-          const sid = String(req.headers['mcp-session-id'] || '');
-          if (sid) sessions.delete(sid);
           res.writeHead(204);
           return res.end();
         }
@@ -161,9 +171,7 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
 
         const extraHeaders = {};
         if (msg?.method === 'initialize') {
-          const sid = `mcp_${crypto.randomBytes(12).toString('hex')}`;
-          sessions.set(sid, { createdAt: Date.now() });
-          extraHeaders['Mcp-Session-Id'] = sid;
+          extraHeaders['Mcp-Session-Id'] = `mcp_${crypto.randomBytes(12).toString('hex')}`;
         }
 
         const reply = await mcp.handleJsonRpc(msg);

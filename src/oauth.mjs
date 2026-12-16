@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic } from './store.mjs';
+import { stripBom } from './config.mjs';
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const TOKEN_TTL_SEC = 24 * 3600;
@@ -61,13 +62,27 @@ export class OAuth2Server {
   _loadSaved() {
     try {
       if (!fs.existsSync(this.authStatePath)) return {};
-      return JSON.parse(fs.readFileSync(this.authStatePath, 'utf8')) || {};
+      return JSON.parse(stripBom(fs.readFileSync(this.authStatePath, 'utf8'))) || {};
     } catch {
       return {};
     }
   }
 
+  _pruneExpired() {
+    const now = Date.now();
+    for (const [k, v] of this.refreshTokens.entries()) {
+      if (!v || v.expiresAt < now) this.refreshTokens.delete(k);
+    }
+    for (const [k, v] of this.authCodes.entries()) {
+      if (!v || v.expiresAt < now) this.authCodes.delete(k);
+    }
+    for (const [k, exp] of this.csrfTokens.entries()) {
+      if (exp < now) this.csrfTokens.delete(k);
+    }
+  }
+
   _persist() {
+    this._pruneExpired();
     writeJsonAtomic(this.authStatePath, {
       secret: this.secret,
       clients: Object.fromEntries(this.clients.entries()),
@@ -106,7 +121,10 @@ export class OAuth2Server {
     }
     for (const uri of redirectUris) {
       const parsed = new URL(uri);
-      if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+      const isHttps = parsed.protocol === 'https:';
+      const isLoopbackHttp =
+        parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+      if (!isHttps && !isLoopbackHttp) {
         throw new Error(`Invalid redirect_uri: ${uri}`);
       }
     }
