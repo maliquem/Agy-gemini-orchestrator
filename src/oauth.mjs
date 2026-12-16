@@ -5,11 +5,43 @@ import { writeJsonAtomic } from './store.mjs';
 import { stripBom } from './config.mjs';
 
 const CODE_TTL_MS = 5 * 60 * 1000;
-const TOKEN_TTL_SEC = 24 * 3600;
-const REFRESH_TTL_MS = 30 * 24 * 3600 * 1000;
+const DEFAULT_TOKEN_TTL_SEC = 30 * 24 * 3600;
+const REFRESH_TTL_MS = 90 * 24 * 3600 * 1000;
+const DEFAULT_REFRESH_GRACE_MS = 60 * 1000;
 const MAX_CLIENTS = 50;
+const MAX_REFRESH_TOKENS = 200;
 const MAX_FAILED_PAIRING_ATTEMPTS = 10;
-const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{32,256}$/;
+
+function parseBasicClientId(authHeader) {
+  const raw = String(authHeader || '').trim();
+  if (!/^basic(?:\s|$)/i.test(raw)) {
+    return { ok: true, clientId: '' };
+  }
+  const b64 = raw.slice(5).trim();
+  if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    return { ok: false };
+  }
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.toString('base64') !== b64) {
+    return { ok: false };
+  }
+  let decoded;
+  try {
+    decoded = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    return { ok: false };
+  }
+  const colon = decoded.indexOf(':');
+  if (colon < 0) {
+    return { ok: false };
+  }
+  try {
+    return { ok: true, clientId: decodeURIComponent(decoded.slice(0, colon)) };
+  } catch {
+    return { ok: false };
+  }
+}
 
 function base64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -47,10 +79,24 @@ function generatePairingCode() {
 }
 
 export class OAuth2Server {
-  constructor({ dataDir, getBaseUrl, onPairingCodeRotated = null }) {
+  constructor({
+    dataDir,
+    getBaseUrl,
+    onPairingCodeRotated = null,
+    tokenTtlSec = DEFAULT_TOKEN_TTL_SEC,
+    refreshGraceMs = DEFAULT_REFRESH_GRACE_MS,
+  }) {
     this.dataDir = path.resolve(dataDir);
     this.getBaseUrl = getBaseUrl;
     this.onPairingCodeRotated = onPairingCodeRotated;
+    this.tokenTtlSec =
+      typeof tokenTtlSec === 'number' && Number.isFinite(tokenTtlSec) && tokenTtlSec >= 1
+        ? Math.floor(tokenTtlSec)
+        : DEFAULT_TOKEN_TTL_SEC;
+    this.refreshGraceMs =
+      typeof refreshGraceMs === 'number' && Number.isFinite(refreshGraceMs) && refreshGraceMs >= 0
+        ? Math.floor(refreshGraceMs)
+        : DEFAULT_REFRESH_GRACE_MS;
     this.authStatePath = path.join(this.dataDir, 'oauth.json');
     this.pairingCode = generatePairingCode();
     this.failedPairingAttempts = 0;
@@ -73,10 +119,18 @@ export class OAuth2Server {
     }
   }
 
-  _pruneExpired() {
-    const now = Date.now();
+  _pruneExpired(now = Date.now()) {
+    let removed = false;
     for (const [k, v] of this.refreshTokens.entries()) {
-      if (!v || v.expiresAt < now) this.refreshTokens.delete(k);
+      if (
+        !v ||
+        typeof v.expiresAt !== 'number' ||
+        v.expiresAt < now ||
+        (v.rotatedRefreshToken && (typeof v.graceExpiresAt !== 'number' || v.graceExpiresAt < now))
+      ) {
+        this.refreshTokens.delete(k);
+        removed = true;
+      }
     }
     for (const [k, v] of this.authCodes.entries()) {
       if (!v || v.expiresAt < now) this.authCodes.delete(k);
@@ -84,10 +138,27 @@ export class OAuth2Server {
     for (const [k, exp] of this.csrfTokens.entries()) {
       if (exp < now) this.csrfTokens.delete(k);
     }
+    return removed;
   }
 
-  _persist() {
-    this._pruneExpired();
+  _enforceRefreshCap() {
+    if (this.refreshTokens.size <= MAX_REFRESH_TOKENS) return;
+    for (const [k, v] of this.refreshTokens.entries()) {
+      if (this.refreshTokens.size <= MAX_REFRESH_TOKENS) return;
+      if (v?.rotatedRefreshToken) {
+        this.refreshTokens.delete(k);
+      }
+    }
+    while (this.refreshTokens.size > MAX_REFRESH_TOKENS) {
+      const oldestKey = this.refreshTokens.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.refreshTokens.delete(oldestKey);
+    }
+  }
+
+  _persist(now = Date.now()) {
+    this._pruneExpired(now);
+    this._enforceRefreshCap();
     writeJsonAtomic(
       this.authStatePath,
       {
@@ -117,7 +188,7 @@ export class OAuth2Server {
       registration_endpoint: `${base}/oauth/register`,
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
-      token_endpoint_auth_methods_supported: ['none'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       code_challenge_methods_supported: ['S256'],
       scopes_supported: ['mcp'],
     };
@@ -265,17 +336,37 @@ export class OAuth2Server {
     return { status: 302, redirect: dest.toString() };
   }
 
-  exchangeToken(params) {
+  exchangeToken(params, { authHeader = '' } = {}) {
+    const basic = parseBasicClientId(authHeader);
+    if (!basic.ok) {
+      return {
+        status: 400,
+        json: { error: 'invalid_client', error_description: 'Malformed Basic authorization header.' },
+      };
+    }
+    const bodyClientId = String(params.get('client_id') || '');
+    const basicClientId = basic.clientId;
+    if (bodyClientId && basicClientId && bodyClientId !== basicClientId) {
+      return {
+        status: 400,
+        json: {
+          error: 'invalid_client',
+          error_description: 'Mismatched client_id between Authorization header and body.',
+        },
+      };
+    }
+
     const grantType = String(params.get('grant_type') || '');
-    const clientId = String(params.get('client_id') || '');
+    const clientId = bodyClientId || basicClientId;
 
     if (grantType === 'authorization_code') {
+      const now = Date.now();
       const code = String(params.get('code') || '');
       const redirectUri = String(params.get('redirect_uri') || '');
       const codeVerifier = String(params.get('code_verifier') || '');
       const rec = this.authCodes.get(code);
       this.authCodes.delete(code);
-      if (!rec || rec.expiresAt < Date.now()) {
+      if (!rec || rec.expiresAt < now) {
         return { status: 400, json: { error: 'invalid_grant', error_description: 'Expired or unknown code.' } };
       }
       if (rec.clientId !== clientId || rec.redirectUri !== redirectUri) {
@@ -288,36 +379,88 @@ export class OAuth2Server {
       if (!timingSafeEqualStr(computed, rec.codeChallenge)) {
         return { status: 400, json: { error: 'invalid_grant', error_description: 'PKCE verification failed.' } };
       }
-      return { status: 200, json: this._mintTokens(clientId) };
+      return { status: 200, json: this._mintTokens(clientId, now) };
     }
 
     if (grantType === 'refresh_token') {
+      const now = Date.now();
+      const pruned = this._pruneExpired(now);
       const rt = String(params.get('refresh_token') || '');
-      const rec = this.refreshTokens.get(rt);
-      if (!rec || rec.expiresAt < Date.now() || (clientId && rec.clientId !== clientId)) {
-        this.refreshTokens.delete(rt);
-        this._persist();
+      const rec = rt ? this.refreshTokens.get(rt) : null;
+      if (!rt || !rec || typeof rec.expiresAt !== 'number' || rec.expiresAt < now) {
+        const deleted = rt ? this.refreshTokens.delete(rt) : false;
+        if (deleted || pruned) {
+          this._persist(now);
+        }
         return { status: 400, json: { error: 'invalid_grant', error_description: 'Invalid refresh token.' } };
       }
-      this.refreshTokens.delete(rt);
-      return { status: 200, json: this._mintTokens(rec.clientId) };
+      if (clientId && rec.clientId !== clientId) {
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'Invalid refresh token.' } };
+      }
+
+      if (rec.rotatedRefreshToken) {
+        const activeNext = this.refreshTokens.get(rec.rotatedRefreshToken);
+        const inGrace = typeof rec.graceExpiresAt === 'number' && now <= rec.graceExpiresAt;
+        if (
+          inGrace &&
+          activeNext &&
+          !activeNext.rotatedRefreshToken &&
+          typeof activeNext.expiresAt === 'number' &&
+          activeNext.expiresAt >= now &&
+          activeNext.clientId === rec.clientId
+        ) {
+          return {
+            status: 200,
+            json: {
+              access_token: this._signAccessToken(rec.clientId, now),
+              token_type: 'Bearer',
+              expires_in: this.tokenTtlSec,
+              refresh_token: rec.rotatedRefreshToken,
+              scope: 'mcp',
+            },
+          };
+        }
+        this.refreshTokens.delete(rt);
+        this._persist(now);
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'Refresh token already rotated.' } };
+      }
+
+      const minted = this._mintTokens(rec.clientId, now, { skipPersist: true });
+      if (this.refreshGraceMs > 0) {
+        this.refreshTokens.set(rt, {
+          clientId: rec.clientId,
+          expiresAt: rec.expiresAt,
+          rotatedRefreshToken: minted.refresh_token,
+          graceExpiresAt: Math.min(rec.expiresAt, now + this.refreshGraceMs),
+        });
+      } else {
+        this.refreshTokens.delete(rt);
+      }
+      this._persist(now);
+      return { status: 200, json: minted };
     }
 
     return { status: 400, json: { error: 'unsupported_grant_type' } };
   }
 
-  _mintTokens(clientId) {
-    const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SEC;
+  _signAccessToken(clientId, now = Date.now()) {
+    const exp = Math.floor(now / 1000) + this.tokenTtlSec;
     const payload = base64url(JSON.stringify({ sub: clientId, exp, scope: 'mcp' }));
     const sig = base64url(crypto.createHmac('sha256', this.secret).update(payload).digest());
-    const accessToken = `agy1.${payload}.${sig}`;
+    return `agy1.${payload}.${sig}`;
+  }
+
+  _mintTokens(clientId, now = Date.now(), { skipPersist = false } = {}) {
+    const accessToken = this._signAccessToken(clientId, now);
     const refreshToken = `agyr_${base64url(crypto.randomBytes(24))}`;
-    this.refreshTokens.set(refreshToken, { clientId, expiresAt: Date.now() + REFRESH_TTL_MS });
-    this._persist();
+    this.refreshTokens.set(refreshToken, { clientId, expiresAt: now + REFRESH_TTL_MS });
+    if (!skipPersist) {
+      this._persist(now);
+    }
     return {
       access_token: accessToken,
       token_type: 'Bearer',
-      expires_in: TOKEN_TTL_SEC,
+      expires_in: this.tokenTtlSec,
       refresh_token: refreshToken,
       scope: 'mcp',
     };

@@ -44,6 +44,7 @@ import {
   readTranscriptProgress,
 } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
+import { OAuth2Server } from '../src/oauth.mjs';
 import {
   getAnaliseSnapshot,
   getGitSnapshot,
@@ -2498,6 +2499,345 @@ test('15. parent conversation waits for active child subagents before settledIdl
     process.env.AGY_ORCHESTRATOR_CONFIG = prevCfgEnv;
     process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = prevAutoEnv;
     await new Promise((resolve) => mockLs.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('16. OAuth 30d TTL, concurrent refresh_token grace window, Basic client_id auth, and post-restart Mcp-Session-Id rehydration', async () => {
+  const tmp = makeTempDir('orch-oauth-hardening-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const graceDataDir = path.join(tmp, 'grace-data');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(graceDataDir, { recursive: true });
+  initGitRepo(repo);
+
+  const makeServer = () => {
+    const config = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: false,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config });
+    const httpObj = createOrchestratorHttpServer({ config, store, executor });
+    return { ...httpObj, executor };
+  };
+
+  const s1 = makeServer();
+  let s2 = null;
+  await new Promise((r) => s1.server.listen(0, '127.0.0.1', r));
+  const base1 = `http://127.0.0.1:${s1.server.address().port}`;
+
+  const issueAuthCode = (oauthInstance, clientId, redirectUri, verifier) => {
+    const challenge = sha256Base64url(verifier);
+    const page = oauthInstance.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    const csrf = page.html.match(/name="csrf"\s+value="([^"]+)"/)[1];
+    const approved = oauthInstance.handleAuthorizePost(
+      new URLSearchParams({
+        csrf,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        response_type: 'code',
+        pairing_code: oauthInstance.pairingCode,
+      }),
+    );
+    assert.equal(approved.status, 302);
+    return new URL(approved.redirect).searchParams.get('code');
+  };
+
+  try {
+    // 1. Metadata advertises client_secret_basic and client_secret_post alongside none
+    const meta = await (await fetch(`${base1}/.well-known/oauth-authorization-server`)).json();
+    assert.deepEqual(meta.token_endpoint_auth_methods_supported, ['none', 'client_secret_post', 'client_secret_basic']);
+
+    // 2. Register client & exchange authorization_code using Authorization: Basic (no client_id in body)
+    const redirectUri = 'https://gemini.google.com/oauth/cb';
+    const reg = s1.oauth.registerClient({ client_name: 'Basic Auth Client', redirect_uris: [redirectUri] });
+    const verifier = 'a'.repeat(32); // exact 32-char PKCE boundary
+    const code1 = issueAuthCode(s1.oauth, reg.client_id, redirectUri, verifier);
+    const basicHeader = `Basic ${Buffer.from(`${encodeURIComponent(reg.client_id)}:unused_secret`, 'utf8').toString('base64')}`;
+
+    // Mismatched Basic vs body client_id -> 400 invalid_client (must not consume auth code)
+    const mismatchRes = await fetch(`${base1}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: basicHeader,
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: 'cli_other_mismatch',
+        redirect_uri: redirectUri,
+        code: code1,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(mismatchRes.status, 400);
+    assert.equal((await mismatchRes.json()).error, 'invalid_client');
+
+    // Malformed Basic header (no colon) -> 400 invalid_client
+    const malformedBasicRes = await fetch(`${base1}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${Buffer.from('no_colon_here', 'utf8').toString('base64')}`,
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        redirect_uri: redirectUri,
+        code: code1,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(malformedBasicRes.status, 400);
+    assert.equal((await malformedBasicRes.json()).error, 'invalid_client');
+
+    // Valid Basic auth token exchange -> 30-day default TTL
+    const tokRes = await fetch(`${base1}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: basicHeader,
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        redirect_uri: redirectUri,
+        code: code1,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokRes.status, 200);
+    const tok1 = await tokRes.json();
+    assert.equal(tok1.expires_in, 30 * 24 * 3600);
+    assert.ok(tok1.access_token.startsWith('agy1.'));
+    assert.ok(tok1.refresh_token.startsWith('agyr_'));
+
+    // 3. Wrong client_id on refresh_token returns 400 WITHOUT invalidating the valid refresh token
+    const badClientRefresh = await fetch(`${base1}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: 'cli_attacker_wrong_id',
+        refresh_token: tok1.refresh_token,
+      }),
+    });
+    assert.equal(badClientRefresh.status, 400);
+    assert.equal((await badClientRefresh.json()).error, 'invalid_grant');
+
+    // 4. Two concurrent refreshes via Basic auth within grace window converge on the exact same new refresh_token
+    const [refResA, refResB] = await Promise.all([
+      fetch(`${base1}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basicHeader },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tok1.refresh_token }),
+      }),
+      fetch(`${base1}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basicHeader },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tok1.refresh_token }),
+      }),
+    ]);
+    assert.equal(refResA.status, 200);
+    assert.equal(refResB.status, 200);
+    const refA = await refResA.json();
+    const refB = await refResB.json();
+    assert.notEqual(refA.refresh_token, tok1.refresh_token);
+    assert.equal(refA.refresh_token, refB.refresh_token);
+    assert.equal(refA.expires_in, 30 * 24 * 3600);
+    assert.equal(refB.expires_in, 30 * 24 * 3600);
+
+    // Both access tokens work against /mcp
+    const pingA = await fetch(`${base1}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${refA.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' }),
+    });
+    assert.equal(pingA.status, 200);
+    const pingB = await fetch(`${base1}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${refB.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }),
+    });
+    assert.equal(pingB.status, 200);
+
+    // 5. Grace window expiry + custom tokenTtlSec + PKCE 31-char rejection + MAX_REFRESH_TOKENS cap
+    const fastOauth = new OAuth2Server({
+      dataDir: graceDataDir,
+      getBaseUrl: () => 'http://127.0.0.1:4877',
+      tokenTtlSec: 1234,
+      refreshGraceMs: 40,
+    });
+    const cFast = fastOauth.registerClient({ redirect_uris: [redirectUri] });
+    const short31 = 'b'.repeat(31);
+    const badCode31 = issueAuthCode(fastOauth, cFast.client_id, redirectUri, short31);
+    const res31 = fastOauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: cFast.client_id,
+        redirect_uri: redirectUri,
+        code: badCode31,
+        code_verifier: short31,
+      }),
+    );
+    assert.equal(res31.status, 400);
+
+    const fastCode = issueAuthCode(fastOauth, cFast.client_id, redirectUri, verifier);
+    const fastTok = fastOauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: cFast.client_id,
+        redirect_uri: redirectUri,
+        code: fastCode,
+        code_verifier: verifier,
+      }),
+    );
+    assert.equal(fastTok.status, 200);
+    assert.equal(fastTok.json.expires_in, 1234);
+
+    const firstRot = fastOauth.exchangeToken(
+      new URLSearchParams({ grant_type: 'refresh_token', client_id: cFast.client_id, refresh_token: fastTok.json.refresh_token }),
+    );
+    assert.equal(firstRot.status, 200);
+    const withinGrace = fastOauth.exchangeToken(
+      new URLSearchParams({ grant_type: 'refresh_token', client_id: cFast.client_id, refresh_token: fastTok.json.refresh_token }),
+    );
+    assert.equal(withinGrace.status, 200);
+    assert.equal(withinGrace.json.refresh_token, firstRot.json.refresh_token);
+
+    // Wait past refreshGraceMs=40ms -> reuse of old refresh token must fail with 400 invalid_grant
+    await new Promise((r) => setTimeout(r, 75));
+    const afterGrace = fastOauth.exchangeToken(
+      new URLSearchParams({ grant_type: 'refresh_token', client_id: cFast.client_id, refresh_token: fastTok.json.refresh_token }),
+    );
+    assert.equal(afterGrace.status, 400);
+    assert.equal(afterGrace.json.error, 'invalid_grant');
+
+    // Cap enforcement: MAX_REFRESH_TOKENS = 200 evicts rotated entries before older active ones
+    const capDataDir = path.join(tmp, 'cap-data');
+    fs.mkdirSync(capDataDir, { recursive: true });
+    const capOauth = new OAuth2Server({
+      dataDir: capDataDir,
+      getBaseUrl: () => 'http://127.0.0.1:4878',
+      tokenTtlSec: 0.5, // sub-second TTL must fall back to default 30d
+      refreshGraceMs: 60_000,
+    });
+    const cCap = capOauth.registerClient({ redirect_uris: [redirectUri] });
+    const olderTok = capOauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: cCap.client_id,
+        redirect_uri: redirectUri,
+        code: issueAuthCode(capOauth, cCap.client_id, redirectUri, verifier),
+        code_verifier: verifier,
+      }),
+    );
+    assert.equal(olderTok.status, 200);
+    assert.equal(olderTok.json.expires_in, 30 * 24 * 3600);
+    const olderActiveRt = olderTok.json.refresh_token;
+
+    const rotSeedTok = capOauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: cCap.client_id,
+        redirect_uri: redirectUri,
+        code: issueAuthCode(capOauth, cCap.client_id, redirectUri, verifier),
+        code_verifier: verifier,
+      }),
+    );
+    assert.equal(rotSeedTok.status, 200);
+    let currentRt = rotSeedTok.json.refresh_token;
+    for (let i = 0; i < 205; i++) {
+      const next = capOauth.exchangeToken(
+        new URLSearchParams({ grant_type: 'refresh_token', client_id: cCap.client_id, refresh_token: currentRt }),
+      );
+      assert.equal(next.status, 200);
+      currentRt = next.json.refresh_token;
+    }
+    assert.equal(capOauth.refreshTokens.size, 200, `Expected exactly 200 refreshTokens, got ${capOauth.refreshTokens.size}`);
+    assert.ok(capOauth.refreshTokens.has(olderActiveRt), 'Older active refresh token must survive rotated-first cap eviction');
+    assert.ok(capOauth.refreshTokens.has(currentRt), 'Latest active refresh token must survive cap eviction');
+
+    // 6. Post-restart Mcp-Session-Id rehydration (instance #1 -> instance #2)
+    const init1 = await fetch(`${base1}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${refA.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+    });
+    assert.equal(init1.status, 200);
+    const sid1 = init1.headers.get('mcp-session-id');
+    assert.match(sid1 || '', /^mcp_[0-9a-f]{24}$/);
+
+    // Spin up fresh server instance #2 against same dataDir (simulating Node process restart)
+    s2 = makeServer();
+    await new Promise((r) => s2.server.listen(0, '127.0.0.1', r));
+    const base2 = `http://127.0.0.1:${s2.server.address().port}`;
+
+    // Existing valid mcp_<24hex> session rehydrates transparently on instance #2
+    const rehydrated = await fetch(`${base2}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${refA.access_token}`,
+        'Mcp-Session-Id': sid1,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'ping' }),
+    });
+    assert.equal(rehydrated.status, 200);
+
+    // Malformed session ID still returns 404 (-32001)
+    const badFormat = await fetch(`${base2}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${refA.access_token}`,
+        'Mcp-Session-Id': 'mcp_expired_after_restart',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 22, method: 'ping' }),
+    });
+    assert.equal(badFormat.status, 404);
+    assert.equal((await badFormat.json()).error.code, -32001);
+
+    // Explicit DELETE revokes session on instance #2 -> subsequent POST returns 404 (-32001)
+    const del2 = await fetch(`${base2}/mcp`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${refA.access_token}`, 'Mcp-Session-Id': sid1 },
+    });
+    assert.equal(del2.status, 204);
+
+    const afterDel2 = await fetch(`${base2}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${refA.access_token}`,
+        'Mcp-Session-Id': sid1,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'ping' }),
+    });
+    assert.equal(afterDel2.status, 404);
+    assert.equal((await afterDel2.json()).error.code, -32001);
+  } finally {
+    s1.executor.shutdown();
+    await new Promise((r) => s1.server.close(r));
+    if (s2) {
+      s2.executor.shutdown();
+      await new Promise((r) => s2.server.close(r));
+    }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

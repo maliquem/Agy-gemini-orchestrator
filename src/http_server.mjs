@@ -6,6 +6,7 @@ import { createMcpDispatcher } from './mcp.mjs';
 const MAX_BODY_BYTES = 1024 * 1024;
 const BODY_TIMEOUT_MS = 15_000;
 const MCP_SESSION_MAX = 256;
+const MCP_REVOKED_MAX = 1024;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 function readBody(req, timeoutMs = BODY_TIMEOUT_MS) {
@@ -71,10 +72,14 @@ function sendHtml(res, status, html) {
 export function createOrchestratorHttpServer({ config, store, executor }) {
   const mcp = createMcpDispatcher({ config, store, executor });
   const mcpSessions = new Map(); // sessionId -> expiresAt
+  const revokedSessions = new Map(); // sessionId -> expiresAt
 
   const pruneSessions = (now = Date.now()) => {
     for (const [k, exp] of mcpSessions.entries()) {
       if (exp < now) mcpSessions.delete(k);
+    }
+    for (const [k, exp] of revokedSessions.entries()) {
+      if (exp < now) revokedSessions.delete(k);
     }
   };
 
@@ -96,6 +101,10 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
   });
 
   const server = http.createServer(async (req, res) => {
+    const _p = String(req.url || '/').split('?')[0];
+    if (_p !== '/healthz' && !process.env.NODE_TEST_CONTEXT) {
+      res.on('finish', () => console.log('[HTTP]', req.method, _p, '->', res.statusCode));
+    }
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = url.pathname;
@@ -160,7 +169,7 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
         } else {
           params = new URLSearchParams(raw);
         }
-        const out = oauth.exchangeToken(params);
+        const out = oauth.exchangeToken(params, { authHeader: req.headers.authorization });
         return sendJson(res, out.status, out.json);
       }
 
@@ -181,7 +190,18 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
 
         if (req.method === 'DELETE') {
           const sid = String(req.headers['mcp-session-id'] || '').trim();
-          if (sid) mcpSessions.delete(sid);
+          if (sid && sid.length <= 128) {
+            const now = Date.now();
+            mcpSessions.delete(sid);
+            pruneSessions(now);
+            revokedSessions.delete(sid);
+            while (revokedSessions.size >= MCP_REVOKED_MAX) {
+              const oldest = revokedSessions.keys().next().value;
+              if (oldest === undefined) break;
+              revokedSessions.delete(oldest);
+            }
+            revokedSessions.set(sid, now + MCP_SESSION_TTL_MS);
+          }
           res.writeHead(204);
           return res.end();
         }
@@ -211,14 +231,24 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
         const now = Date.now();
         const reqSessionId = String(req.headers['mcp-session-id'] || '').trim();
         if (msg?.method !== 'initialize' && reqSessionId) {
+          pruneSessions(now);
+          const isRevoked = revokedSessions.has(reqSessionId);
           const exp = mcpSessions.get(reqSessionId);
-          if (!exp || exp < now) {
+          const autoOk = !exp && !isRevoked && /^mcp_[0-9a-f]{24}$/.test(reqSessionId);
+          if (isRevoked || (!exp && !autoOk)) {
             mcpSessions.delete(reqSessionId);
             return sendJson(res, 404, {
               jsonrpc: '2.0',
               id: msg?.id ?? null,
               error: { code: -32001, message: 'Unknown or expired Mcp-Session-Id; please re-initialize.' },
             });
+          }
+          if (!mcpSessions.has(reqSessionId)) {
+            while (mcpSessions.size >= MCP_SESSION_MAX) {
+              const oldest = mcpSessions.keys().next().value;
+              if (oldest === undefined) break;
+              mcpSessions.delete(oldest);
+            }
           }
           mcpSessions.delete(reqSessionId);
           mcpSessions.set(reqSessionId, now + MCP_SESSION_TTL_MS);
@@ -233,6 +263,7 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
             mcpSessions.delete(oldest);
           }
           const sid = `mcp_${crypto.randomBytes(12).toString('hex')}`;
+          revokedSessions.delete(sid);
           mcpSessions.set(sid, now + MCP_SESSION_TTL_MS);
           extraHeaders['Mcp-Session-Id'] = sid;
         }
