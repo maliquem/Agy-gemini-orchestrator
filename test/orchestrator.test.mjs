@@ -4,14 +4,56 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { execFileSync } from 'node:child_process';
 
-import { discoverAntigravityProjectMap, loadConfig, resolveExecutorModel, resolveProjectIdForRepo } from '../src/config.mjs';
+// Isolate tests from the host machine's real config.json, ls-bridge.json, and inherited env vars
+const TEST_ISOLATION_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-test-isolation-'));
+process.env.AGY_ORCHESTRATOR_DATA_DIR = path.join(TEST_ISOLATION_DIR, 'data');
+process.env.AGY_ORCHESTRATOR_CONFIG = path.join(TEST_ISOLATION_DIR, 'config.json');
+delete process.env.ANTIGRAVITY_LS_ADDRESS;
+delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+delete process.env.AGY_ORCHESTRATOR_REPOS;
+delete process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+delete process.env.FILA_BUILD_DIR;
+process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = '0';
+
+after(() => {
+  fs.rmSync(TEST_ISOLATION_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+});
+
+import {
+  PARETO_EXECUTOR_ALIASES,
+  discoverAntigravityProjectMap,
+  discoverAntigravityProjects,
+  getLsBridgePath,
+  loadConfig,
+  readLsBridge,
+  resolveExecutorModel,
+  resolveLiveCycleDefaults,
+  resolveProjectIdForRepo,
+} from '../src/config.mjs';
 import { OrchestratorStore, writeJsonAtomic } from '../src/store.mjs';
-import { LoopExecutor, isQueueWaitStep, readTranscriptProgress } from '../src/executor.mjs';
+import {
+  LoopExecutor,
+  buildAnaliseFixPrompt,
+  buildAnalisePrompt,
+  detectAnaliseGuides,
+  isQueueWaitStep,
+  readBuildQueueSnapshot,
+  readTranscriptProgress,
+} from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
-import { listRepoFiles, readRepoFile, resolveAllowedRepo, resolveSafeFile, searchRepoCode } from '../src/workspace.mjs';
+import {
+  getAnaliseSnapshot,
+  getGitSnapshot,
+  listRepoFiles,
+  readRepoFile,
+  resolveAllowedRepo,
+  resolveSafeFile,
+  searchRepoCode,
+} from '../src/workspace.mjs';
+import { parseArgs } from '../src/cli.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -399,8 +441,8 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
   // Invalid config flags & model/effort selection
   assert.throws(() => loadConfig({ allowedRepos: [repo], port: 'abc' }), /Invalid port/);
   assert.throws(() => loadConfig({ allowedRepos: [path.join(tmp, 'missing-dir')] }), /None of the specified/);
-  assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-xhigh');
-  assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-4-hydrogen-low');
+  assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-high');
+  assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-4-hydrogen-medium');
   assert.equal(resolveExecutorModel('orchestrator-neon'), 'gemini-pro-orchestrator-neon');
   assert.throws(() => resolveExecutorModel('carbon', 'xhigh'), /does not support effort/);
   assert.throws(() => resolveExecutorModel('neon', 'ultra'), /Unsupported effort/);
@@ -1150,6 +1192,1312 @@ test('7. ConversationService remote cancel on timeout/shutdown, anti-duplicate p
     } catch {
       // already closed
     }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('8. discoverAntigravityProjects filters non-Git ancestor folders, excludedRepos, ignoreConfigFile, and ls-bridge.json', () => {
+  const tmp = makeTempDir('orch-discover-');
+  const prevExclude = process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+  const prevCfg = process.env.AGY_ORCHESTRATOR_CONFIG;
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const projDir = path.join(fakeHome, '.gemini', 'config', 'projects');
+    const srcRoot = path.join(tmp, 'src');
+    const childGit = path.join(srcRoot, 'agy-toolkit');
+    const childLeafNoGit = path.join(srcRoot, 'notes-leaf');
+    const monoRoot = path.join(tmp, 'monorepo');
+    const monoSub = path.join(monoRoot, 'pkg-a');
+    for (const d of [projDir, childGit, childLeafNoGit, monoSub]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.mkdirSync(path.join(childGit, '.git'));
+    fs.mkdirSync(path.join(monoRoot, '.git'));
+
+    const toUri = (p) => new URL(`file:///${p.replace(/\\/g, '/').replace(/^\/?/, '')}`).href;
+    const writeProj = (name, id, folder) => {
+      fs.writeFileSync(
+        path.join(projDir, `${name}.json`),
+        JSON.stringify({ id, name, projectResources: { resources: [{ folderUri: toUri(folder) }] } }),
+        'utf8',
+      );
+    };
+    writeProj('home', 'p_home', fakeHome);
+    writeProj('src-parent', 'p_src', srcRoot);
+    writeProj('child-git', 'p_git', childGit);
+    writeProj('child-leaf', 'p_leaf', childLeafNoGit);
+    writeProj('mono-root', 'p_mono', monoRoot);
+    writeProj('mono-sub', 'p_msub', monoSub);
+
+    const discovered = discoverAntigravityProjects(fakeHome).map((p) => p.toLowerCase());
+    assert.ok(!discovered.includes(srcRoot.toLowerCase()), 'non-Git strict ancestor (src) must be excluded');
+    assert.ok(!discovered.includes(fakeHome.toLowerCase()), 'homeDir must be excluded');
+    assert.ok(discovered.includes(childGit.toLowerCase()), 'Git child repo must remain');
+    assert.ok(discovered.includes(childLeafNoGit.toLowerCase()), 'non-Git leaf project must remain');
+    assert.ok(discovered.includes(monoRoot.toLowerCase()), 'monorepo with own .git must remain');
+    assert.ok(discovered.includes(monoSub.toLowerCase()), 'monorepo child must remain');
+
+    // excludedRepos via overrides, env, and fileCfg + ignoreConfigFile
+    const cfgFile = path.join(tmp, 'custom-config.json');
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        allowedRepos: [childGit, childLeafNoGit, monoRoot],
+        excludedRepos: ['notes-leaf'],
+        lsAddress: '127.0.0.1:41111',
+        csrfToken: 'tok_from_file',
+        trustProxy: true,
+      }),
+      'utf8',
+    );
+    process.env.AGY_ORCHESTRATOR_CONFIG = cfgFile;
+    process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS = monoRoot;
+
+    const cfgWithFile = loadConfig({ ignoreLsBridge: true });
+    assert.deepEqual(
+      cfgWithFile.allowedRepos.map((p) => p.toLowerCase()),
+      [childGit.toLowerCase()],
+    );
+    assert.equal(cfgWithFile.lsAddress, '127.0.0.1:41111');
+    assert.equal(cfgWithFile.csrfToken, 'tok_from_file');
+    assert.equal(cfgWithFile.trustProxy, true);
+    assert.equal(cfgWithFile.explicitLsAddress, false);
+
+    delete process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+    const cfgIgnored = loadConfig({
+      allowedRepos: [childGit, childLeafNoGit],
+      excludedRepos: ['notes-leaf'],
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    assert.deepEqual(
+      cfgIgnored.allowedRepos.map((p) => p.toLowerCase()),
+      [childGit.toLowerCase()],
+    );
+    assert.equal(cfgIgnored.lsAddress, '');
+    assert.equal(cfgIgnored.trustProxy, false);
+
+    // readLsBridge parses BOM and does NOT invalidate on dead pid
+    const bridgeDir = path.join(tmp, 'bridge-data');
+    fs.mkdirSync(bridgeDir, { recursive: true });
+    fs.writeFileSync(
+      getLsBridgePath(bridgeDir),
+      '\uFEFF' +
+        JSON.stringify({
+          lsAddress: '127.0.0.1:51234',
+          csrfToken: 'csrf_bridge_ok',
+          projectId: 'proj_1',
+          pid: 9999999,
+          updatedAt: '2026-12-16T12:00:00Z',
+        }),
+      'utf8',
+    );
+    const bridge = readLsBridge(bridgeDir);
+    assert.deepEqual(bridge, {
+      lsAddress: '127.0.0.1:51234',
+      csrfToken: 'csrf_bridge_ok',
+      projectId: 'proj_1',
+      pid: 9999999,
+      updatedAt: '2026-12-16T12:00:00Z',
+    });
+
+    const cfgFromBridge = loadConfig({ allowedRepos: [childGit], ignoreConfigFile: true, dataDir: bridgeDir });
+    assert.equal(cfgFromBridge.lsAddress, '127.0.0.1:51234');
+    assert.equal(cfgFromBridge.csrfToken, 'csrf_bridge_ok');
+    assert.equal(cfgFromBridge.explicitLsAddress, false);
+  } finally {
+    if (prevExclude === undefined) delete process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+    else process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS = prevExclude;
+    if (prevCfg === undefined) delete process.env.AGY_ORCHESTRATOR_CONFIG;
+    else process.env.AGY_ORCHESTRATOR_CONFIG = prevCfg;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('9. ls-bridge hot-reload after ECONNREFUSED/401, incremental transcript cache, st.error, and fila-build snapshot', async () => {
+  const tmp = makeTempDir('orch-bridge-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  const filaDir = path.join(tmp, 'fila-build');
+  const prevFila = process.env.FILA_BUILD_DIR;
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  // Reserve a port then close it to guarantee ECONNREFUSED
+  const deadSrv = http.createServer();
+  await new Promise((r) => deadSrv.listen(0, '127.0.0.1', r));
+  const deadAddr = `127.0.0.1:${deadSrv.address().port}`;
+  await new Promise((r) => deadSrv.close(r));
+
+  let seq = 1;
+  let getConvCalls = 0;
+  let unauthorizedCalls = 0;
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    const csrf = req.headers['x-antigravity-csrf-token'];
+    if (csrf !== 'csrf_fresh_2') {
+      unauthorizedCalls += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      const id = `conv_hot_${seq++}`;
+      const promptText = String(body.prompt?.[0]?.text || '');
+      const failImmediate = promptText.includes('FAIL_IMMEDIATE');
+      const logDir = path.join(brainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logDir, 'transcript.jsonl'),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Hot-reloaded ok' }) + '\n',
+        'utf8',
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          conversation: {
+            id,
+            state: { runState: failImmediate ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING' },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      getConvCalls += 1;
+      const failImmediate = body.conversationId === 'conv_hot_2';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: body.conversationId,
+          state: failImmediate
+            ? { runState: 'RUN_STATE_IDLE', error: 'Quota exhausted' }
+            : { runState: 'RUN_STATE_IDLE', summary: 'Done' },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const liveAddr = `127.0.0.1:${mockLs.address().port}`;
+
+  try {
+    // 1. Prime bridge throttle with deadAddr, then swap ls-bridge.json within 1000ms so CreateConversation hits ECONNREFUSED and hot-reloads
+    writeJsonAtomic(getLsBridgePath(dataDir), {
+      lsAddress: deadAddr,
+      csrfToken: 'csrf_stale_1',
+      updatedAt: '2026-12-16T12:00:00Z',
+    });
+
+    const config = loadConfig({
+      allowedRepos: [repo],
+      ignoreConfigFile: true,
+      dataDir,
+      executionBackend: 'conversation',
+      brainDir,
+      pollIntervalMs: 50,
+    });
+    assert.equal(config.lsAddress, deadAddr);
+    assert.equal(config.explicitLsAddress, false);
+
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config });
+    assert.equal(executor.hasConversationService(), true); // primes 1000ms throttle with deadAddr
+
+    // Seed several older completed cycles to confirm _ensureRepoConversationsIdle does NOT query them
+    for (let i = 0; i < 4; i++) {
+      const old = store.createCycle({ title: `Old ${i}`, repo, plan: 'Old', executorModel: 'gemini-4-neon-high' });
+      store.beginRound(old.id, { kind: 'implement', prompt: 'old', model: 'gemini-4-neon-high' });
+      store.setConversationId(old.id, `conv_old_${i}`, 1);
+      store.finishRound(old.id, 1, { status: 'completed', response: 'ok' });
+      store.recordReview(old.id, { verdict: 'approved', summary: 'ok' });
+    }
+
+    // Update ls-bridge.json to liveAddr while throttle is active -> deadAddr triggers ECONNREFUSED -> forced reload -> retry succeeds!
+    writeJsonAtomic(getLsBridgePath(dataDir), {
+      lsAddress: liveAddr,
+      csrfToken: 'csrf_fresh_2',
+      updatedAt: '2026-12-16T12:05:00Z',
+    });
+
+    const cycle = store.createCycle({
+      title: 'Hot reload test',
+      repo,
+      plan: 'Verify transparent LS retry',
+      executorModel: 'gemini-4-neon-high',
+    });
+    executor.startImplementation(cycle.id);
+    const done = await executor.waitForCycle(cycle.id, 'not-a-number');
+    assert.equal(done.status, 'awaiting_review');
+    assert.equal(config.lsAddress, liveAddr);
+    assert.equal(config.csrfToken, 'csrf_fresh_2');
+    assert.equal(getConvCalls, 1, 'Should NOT have queried historical approved cycles');
+
+    // 1b. HTTP 401 triggers forced ls-bridge reload and single retry; explicitLsAddress never reloads
+    config.csrfToken = 'csrf_expired_token';
+    const retry401 = await executor._callConversationApi('GetConversation', { conversationId: 'conv_hot_1' });
+    assert.equal(retry401.id, 'conv_hot_1');
+    assert.equal(unauthorizedCalls, 1, 'First call must hit 401 before reloading token from ls-bridge.json');
+    assert.equal(config.csrfToken, 'csrf_fresh_2');
+
+    const explicitCfg = loadConfig({
+      allowedRepos: [repo],
+      ignoreConfigFile: true,
+      lsAddress: deadAddr,
+      csrfToken: 'csrf_fixed',
+    });
+    assert.equal(explicitCfg.explicitLsAddress, true);
+    const explicitExec = new LoopExecutor({ store, config: explicitCfg });
+    assert.equal(explicitExec.refreshLsFromBridge({ force: true }), false);
+    assert.equal(explicitCfg.lsAddress, deadAddr);
+
+    // 2. Immediate st.error on RUN_STATE_IDLE without sawRunning marks round failed with error
+    const errCycle = store.createCycle({
+      title: 'Immediate error',
+      repo,
+      plan: 'FAIL_IMMEDIATE',
+      executorModel: 'gemini-4-neon-high',
+    });
+    executor.startImplementation(errCycle.id);
+    const errDone = await executor.waitForCycle(errCycle.id, 3);
+    assert.equal(errDone.status, 'failed');
+    assert.match(errDone.rounds[0].error || '', /Quota exhausted/);
+
+    // 3. Incremental readTranscriptProgress with cache appends and resets on truncation
+    const tId = 'conv_inc_test';
+    const tLogDir = path.join(brainDir, tId, '.system_generated', 'logs');
+    fs.mkdirSync(tLogDir, { recursive: true });
+    const tLog = path.join(tLogDir, 'transcript.jsonl');
+    const cache = {};
+    fs.writeFileSync(
+      tLog,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file' }] }) + '\n',
+      'utf8',
+    );
+    const p1 = readTranscriptProgress(brainDir, tId, cache);
+    assert.deepEqual(p1.steps, ['read_file (DONE)']);
+    assert.equal(p1.hasFinalPlanner, false);
+    const offset1 = cache.offset;
+    assert.ok(offset1 > 0);
+
+    fs.appendFileSync(
+      tLog,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Final answer', input_tokens: 10, output_tokens: 5 }) + '\n',
+      'utf8',
+    );
+    const p2 = readTranscriptProgress(brainDir, tId, cache);
+    assert.deepEqual(p2.steps, ['read_file (DONE)']);
+    assert.equal(p2.hasFinalPlanner, true);
+    assert.equal(p2.finalResponse, 'Final answer');
+    assert.equal(p2.usage.output_tokens, 5);
+    assert.ok(cache.offset > offset1);
+
+    // Truncate file -> cache resets cleanly
+    fs.writeFileSync(
+      tLog,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Fresh' }) + '\n',
+      'utf8',
+    );
+    const p3 = readTranscriptProgress(brainDir, tId, cache);
+    assert.deepEqual(p3.steps, []);
+    assert.equal(p3.finalResponse, 'Fresh');
+
+    // 4. readBuildQueueSnapshot (UTF-16LE BOM + dead PID filtering + poll_cycle build_queue)
+    process.env.FILA_BUILD_DIR = filaDir;
+    assert.equal(readBuildQueueSnapshot(), null);
+    fs.mkdirSync(path.join(filaDir, 'fichas'), { recursive: true });
+    assert.equal(readBuildQueueSnapshot(), null, 'Empty fila-build returns null');
+
+    const utf16Payload = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(
+        JSON.stringify({ Id: 'job_live', Nome: 'Cargo build', Tipo: 'Build', Peso: 2, Pid: process.pid, Estado: 'rodando' }),
+        'utf16le',
+      ),
+    ]);
+    fs.writeFileSync(path.join(filaDir, 'fichas', 'live.json'), utf16Payload);
+    fs.writeFileSync(
+      path.join(filaDir, 'fichas', 'dead.json'),
+      JSON.stringify({ id: 'job_dead', nome: 'Stale', peso: 2, pid: 9999999, estado: 'rodando' }),
+      'utf8',
+    );
+    const snap = readBuildQueueSnapshot();
+    assert.ok(snap);
+    assert.equal(snap.used_points, 2);
+    assert.equal(snap.capacity, 4);
+    assert.equal(snap.running_count, 1);
+    assert.equal(snap.waiting_count, 0);
+    assert.equal(snap.running[0].nome, 'Cargo build');
+
+    const { mcp } = createOrchestratorHttpServer({ config, store, executor });
+    const pollWithQueue = await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 });
+    assert.equal(pollWithQueue.structuredContent.build_queue.used_points, 2);
+  } finally {
+    if (prevFila === undefined) delete process.env.FILA_BUILD_DIR;
+    else process.env.FILA_BUILD_DIR = prevFila;
+    await new Promise((r) => mockLs.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('10. git_diff -uall for nested untracked dir, paths filter, lockfile prioritization, and UTF-8 safe truncation', async () => {
+  const tmp = makeTempDir('orch-gitdiff-');
+  const repo = path.join(tmp, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  try {
+    // Commit a lockfile first so modifying it creates a large tracked diff
+    fs.writeFileSync(path.join(repo, 'package-lock.json'), '{"lockfileVersion":3}\n', 'utf8');
+    execFileSync('git', ['add', 'package-lock.json'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'add lockfile'], { cwd: repo, windowsHide: true });
+
+    // Modify code file, modify huge lockfile (>30 KB), and add nested untracked file inside new dir
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export function add(a, b) {\n  return a + b; // fixed\n}\n', 'utf8');
+    const bigLock = Array.from({ length: 700 }, (_, i) => `  "pkg-${i}": "1.0.${i} — lock entry padding line"`).join(',\n');
+    fs.writeFileSync(path.join(repo, 'package-lock.json'), `{\n${bigLock}\n}\n`, 'utf8');
+    fs.mkdirSync(path.join(repo, 'src', 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'nested', 'feature.js'), 'export const nestedFeature = "ok";\n', 'utf8');
+
+    const fullSnap = await getGitSnapshot(repo);
+    assert.ok(fullSnap.status.includes('src/nested/feature.js'), 'status -uall must list nested untracked file');
+    assert.ok(fullSnap.diffStat.includes('package-lock.json'), 'lockfile must remain visible in diffStat');
+    assert.ok(fullSnap.diff.includes('return a + b; // fixed'), 'real code diff must appear before lockfile');
+    assert.ok(fullSnap.diff.includes('nestedFeature'), 'nested untracked file preview must appear in diff');
+    assert.ok(!fullSnap.diff.includes('pkg-699'), 'oversized lockfile diff must be omitted when over 24 KB budget');
+    assert.equal(fullSnap.truncated, true);
+
+    // Scoped paths filter
+    const scoped = await getGitSnapshot(repo, { paths: ['app.js'] });
+    assert.ok(scoped.diff.includes('return a + b; // fixed'));
+    assert.ok(!scoped.diff.includes('nestedFeature'));
+    assert.ok(!scoped.status.includes('package-lock.json'));
+
+    await assert.rejects(() => getGitSnapshot(repo, { paths: ['../outside.txt'] }), /traversal/i);
+    await assert.rejects(() => getGitSnapshot(repo, { paths: ['--cached'] }), /Invalid git_diff path/i);
+
+    // UTF-8 safe truncation: multi-byte chars past 24 KB must not produce U+FFFD replacement chars
+    const utf8Lines = Array.from({ length: 400 }, (_, i) => `const msg_${i} = "ação coração revisão 🚀🔥 número ${i}";`).join('\n');
+    fs.writeFileSync(path.join(repo, 'app.js'), utf8Lines + '\n', 'utf8');
+    const utf8Snap = await getGitSnapshot(repo, { paths: ['app.js'] });
+    assert.equal(utf8Snap.truncated, true);
+    assert.ok(!utf8Snap.diff.includes('\uFFFD'), 'UTF-8 truncation must not split multi-byte codepoints');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('11. HTTP Mcp-Session-Id 404/DELETE, X-Forwarded trust, OAuth PKCE/LRU/429 rotation, and CLI flags/single-instance guard', async () => {
+  const tmp = makeTempDir('orch-hardening-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  const config = loadConfig({ allowedRepos: [repo], host: '127.0.0.1', port: 0, noAuth: true, ignoreConfigFile: true, ignoreLsBridge: true });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, oauth } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Mcp-Session-Id lifecycle: initialize -> valid call -> unknown ID 404 -> no header 200 -> DELETE -> 404
+    const initRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+    });
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get('mcp-session-id');
+    assert.ok(sid?.startsWith('mcp_'));
+
+    const okWithSid = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+    });
+    assert.equal(okWithSid.status, 200);
+
+    const okWithoutSid = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
+    });
+    assert.equal(okWithoutSid.status, 200);
+
+    const unknownSid = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'mcp_expired_after_restart' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }),
+    });
+    assert.equal(unknownSid.status, 404);
+    const unknownBody = await unknownSid.json();
+    assert.equal(unknownBody.error.code, -32001);
+
+    const delRes = await fetch(`${base}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': sid },
+    });
+    assert.equal(delRes.status, 204);
+
+    const afterDel = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' }),
+    });
+    assert.equal(afterDel.status, 404);
+
+    // 2. X-Forwarded-* trusted on loopback, ignored when remoteAddress is non-loopback and trustProxy=false
+    const metaLoopback = oauth.getAuthorizationServerMetadata({
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'proxy.ts.net', host: '127.0.0.1:4877' },
+      socket: { remoteAddress: '127.0.0.1' },
+    });
+    assert.equal(metaLoopback.issuer, 'https://proxy.ts.net');
+    const metaRemote = oauth.getAuthorizationServerMetadata({
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.example', host: '10.0.0.5:4877' },
+      socket: { remoteAddress: '203.0.113.10' },
+    });
+    assert.equal(metaRemote.issuer, 'http://10.0.0.5:4877');
+
+    // 3. OAuth DCR capped at 50 clients (evicts oldest)
+    const firstClient = oauth.registerClient({ redirect_uris: ['https://gemini.google.com/cb0'] });
+    let lastClient = firstClient;
+    for (let i = 1; i <= 54; i++) {
+      lastClient = oauth.registerClient({ redirect_uris: [`https://gemini.google.com/cb${i}`] });
+    }
+    assert.equal(oauth.clients.size, 50);
+    assert.equal(oauth.clients.has(firstClient.client_id), false);
+    assert.equal(oauth.clients.has(lastClient.client_id), true);
+
+    // 4. PKCE code_verifier RFC 7636 validation + 10-failure pairingCode rotation (429)
+    const redirectUri = lastClient.redirect_uris[0];
+    const invalidShortVerifier = 'too_short_verifier';
+    const shortChallenge = sha256Base64url(invalidShortVerifier);
+    let rotatedTo = null;
+    oauth.onPairingCodeRotated = (next) => {
+      rotatedTo = next;
+    };
+    const initialPairing = oauth.pairingCode;
+
+    let page = oauth.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: lastClient.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: shortChallenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    let csrf = page.html.match(/name="csrf"\s+value="([^"]+)"/)[1];
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      const res = oauth.handleAuthorizePost(
+        new URLSearchParams({
+          csrf,
+          client_id: lastClient.client_id,
+          redirect_uri: redirectUri,
+          code_challenge: shortChallenge,
+          code_challenge_method: 'S256',
+          response_type: 'code',
+          pairing_code: 'BAD0-0000',
+        }),
+      );
+      if (attempt < 10) {
+        assert.equal(res.status, 200);
+      } else {
+        assert.equal(res.status, 429);
+      }
+      csrf = res.html.match(/name="csrf"\s+value="([^"]+)"/)[1];
+    }
+    assert.notEqual(oauth.pairingCode, initialPairing);
+    assert.equal(rotatedTo, oauth.pairingCode);
+
+    // Approve with rotated code, then verify invalid short code_verifier is rejected even if challenge matches
+    const approved = oauth.handleAuthorizePost(
+      new URLSearchParams({
+        csrf,
+        client_id: lastClient.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: shortChallenge,
+        code_challenge_method: 'S256',
+        response_type: 'code',
+        pairing_code: oauth.pairingCode,
+      }),
+    );
+    assert.equal(approved.status, 302);
+    const authCode = new URL(approved.redirect).searchParams.get('code');
+    const badVerifierRes = oauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: lastClient.client_id,
+        redirect_uri: redirectUri,
+        code: authCode,
+        code_verifier: invalidShortVerifier,
+      }),
+    );
+    assert.equal(badVerifierRes.status, 400);
+    assert.match(badVerifierRes.json.error_description, /code_verifier/i);
+
+    // 5. CLI parseArgs validates unknown flags, supports --exclude-repos, and runServe rejects live server.json PID
+    assert.throws(() => parseArgs(['node', 'cli.mjs', 'serve', '--unknown-flag']), /Unknown flag/);
+    const parsedCli = parseArgs(['node', 'cli.mjs', 'serve', '--exclude-repos', 'foo,bar']);
+    assert.deepEqual(parsedCli.opts.excludedRepos, ['foo', 'bar']);
+
+    const cliDataDir = path.join(tmp, 'cli-live-guard');
+    fs.mkdirSync(cliDataDir, { recursive: true });
+    writeJsonAtomic(path.join(cliDataDir, 'server.json'), {
+      pid: process.pid, // live parent process != child process pid
+      host: '127.0.0.1',
+      port: 49999,
+    });
+    const cliPath = path.resolve(import.meta.dirname, '..', 'src', 'cli.mjs');
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [cliPath, 'serve', '--port', '0', '--no-auth', '--repos', repo], {
+          env: {
+            ...process.env,
+            AGY_ORCHESTRATOR_DATA_DIR: cliDataDir,
+            AGY_ORCHESTRATOR_CONFIG: path.join(cliDataDir, 'config.json'),
+          },
+          windowsHide: true,
+          stdio: 'pipe',
+        }),
+      (err) => /already running/i.test(String(err.stderr || err.message)),
+    );
+  } finally {
+    executor.shutdown();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_guide policy', async () => {
+  const tmp = makeTempDir('orch-pareto-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  try {
+    // PARETO_EXECUTOR_ALIASES exposes the 3 Pareto combinations
+    assert.deepEqual(PARETO_EXECUTOR_ALIASES, {
+      'hydrogen-mid': 'gemini-4-hydrogen-medium',
+      'hydrogen-medium': 'gemini-4-hydrogen-medium',
+      'hydrogen-high': 'gemini-4-hydrogen-high',
+      'neon-high': 'gemini-4-neon-high',
+    });
+
+    // Aliases & synonyms normalize strictly onto the 3 Pareto tiers
+    assert.equal(resolveExecutorModel('hydrogen-mid'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('hydrogen-med'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('hydrogen-medium'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('hydrogen-low'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('neon-low'), 'gemini-4-hydrogen-medium');
+
+    assert.equal(resolveExecutorModel('hydrogen'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('hydrogen-high'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('neon-mid'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('neon-medium'), 'gemini-4-hydrogen-high');
+
+    assert.equal(resolveExecutorModel('neon'), 'gemini-4-neon-high');
+    assert.equal(resolveExecutorModel('neon-high'), 'gemini-4-neon-high');
+    assert.equal(resolveExecutorModel('neon-xhigh'), 'gemini-4-neon-high');
+
+    // Family + effort combinations
+    assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('hydrogen', 'medium'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('hydrogen', 'high'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('hydrogen', 'xhigh'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('neon', 'low'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('neon', 'medium'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('neon', 'high'), 'gemini-4-neon-high');
+    assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-high');
+
+    // Explicit carbon / orchestrator aliases remain accepted
+    assert.equal(resolveExecutorModel('carbon'), 'gemini-4-carbon-high');
+    assert.equal(resolveExecutorModel('carbon-high'), 'gemini-4-carbon-high');
+    assert.equal(resolveExecutorModel('orchestrator-argon'), 'gemini-pro-orchestrator-argon');
+
+    // CLI --no-analise flag & loadConfig autoAnalise precedence
+    const parsedNoAnalise = parseArgs(['node', 'cli.mjs', 'serve', '--no-analise']);
+    assert.equal(parsedNoAnalise.opts.autoAnalise, false);
+
+    const cfgDefaultTrue = loadConfig({
+      allowedRepos: [repo],
+      autoAnalise: true,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    assert.equal(cfgDefaultTrue.autoAnalise, true);
+
+    const cfgEnvOff = loadConfig({
+      allowedRepos: [repo],
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    assert.equal(cfgEnvOff.autoAnalise, false); // from AGY_ORCHESTRATOR_AUTO_ANALISE='0'
+
+    // Guide detection helper
+    const detected = detectAnaliseGuides(['src/app.mjs', 'src/style.css', 'native/core.cpp', 'scripts/build.ps1']);
+    assert.deepEqual(detected.guides, ['cpp.md', 'js-ts.md', 'powershell.md']);
+    assert.equal(detected.uiTouched, true);
+
+    // orchestrator_guide exposes recommended_executors and Pareto policy
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config: cfgDefaultTrue });
+    const { mcp } = createOrchestratorHttpServer({ config: cfgDefaultTrue, store, executor });
+    const guide = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.deepEqual(guide.recommended_executors, {
+      'hydrogen-medium': 'gemini-4-hydrogen-medium',
+      'hydrogen-high': 'gemini-4-hydrogen-high',
+      'neon-high': 'gemini-4-neon-high',
+    });
+    assert.equal(guide.auto_analise_default, true);
+    assert.ok(guide.model_selection_policy['hydrogen-medium']);
+    assert.ok(guide.model_selection_policy['hydrogen-high']);
+    assert.ok(guide.model_selection_policy['neon-high']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('13. post-session /analise gate: approved (0 findings), single anti-loop /analise-fix on Must findings, and safe stop', async () => {
+  const tmp = makeTempDir('orch-analise-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  const createdReqs = [];
+  const cancelReqs = [];
+  const convStates = new Map();
+  let seq = 1;
+  let analiseMode = 'approve'; // 'approve' | 'must_fix' | 'hold_analise'
+
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      createdReqs.push(body);
+      const id = `conv_an_${seq++}`;
+      const title = String(body.title || '');
+      const isAnalise = title.includes('[Carbon /analise #');
+      const isAnaliseFix = title.includes('[Carbon /analise-fix #');
+      convStates.set(id, { id, title, isAnalise, isAnaliseFix, polls: 0, cancelled: false });
+
+      const logDir = path.join(brainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logDir, 'transcript.jsonl'),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Working', tool_calls: [{ name: 'read_file' }] }) + '\n',
+        'utf8',
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }));
+      return;
+    }
+
+    if (req.url === '/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation') {
+      cancelReqs.push(body.cascadeId);
+      const rec = convStates.get(body.cascadeId);
+      if (rec) rec.cancelled = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      const rec = convStates.get(body.conversationId);
+      rec.polls += 1;
+      if (rec.cancelled) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_IDLE' } }));
+        return;
+      }
+      if (rec.isAnalise && analiseMode === 'hold_analise') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_RUNNING' } }));
+        return;
+      }
+      if (rec.polls >= 2) {
+        const logFile = path.join(brainDir, rec.id, '.system_generated', 'logs', 'transcript.jsonl');
+        let replyText = '';
+        if (!rec.isAnalise && !rec.isAnaliseFix) {
+          fs.writeFileSync(path.join(repo, 'app.js'), 'export function add(a, b) {\n  return a + b; // impl_v1\n}\n', 'utf8');
+          replyText = 'SECRET_IMPLEMENTER_EXCUSE_DO_NOT_LEAK_TO_ANALISE';
+        } else if (rec.isAnalise) {
+          replyText =
+            analiseMode === 'approve'
+              ? 'APROVADO — 0 pontos\nConferido app.js e diff completo.'
+              : '## Fez o que ela pediu\nOK\n\n## Qualidade\n- Must (`app.js:2`): falta validar Number(a) + Number(b).\n\n## Não julgado\n- Nenhum.';
+        } else if (rec.isAnaliseFix) {
+          fs.writeFileSync(
+            path.join(repo, 'app.js'),
+            'export function add(a, b) {\n  return Number(a) + Number(b); // fixed_by_analise\n}\n',
+            'utf8',
+          );
+          replyText = '- app.js:2: corrigido (coercao para Number)';
+        }
+        fs.appendFileSync(
+          logFile,
+          JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: replyText }) + '\n',
+          'utf8',
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_IDLE', summary: 'Done' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_RUNNING' } }));
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsAddress = `127.0.0.1:${mockLs.address().port}`;
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'conversation',
+    lsAddress,
+    csrfToken: 'csrf_analise',
+    brainDir,
+    pollIntervalMs: 50,
+    autoAnalise: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { mcp } = createOrchestratorHttpServer({ config, store, executor });
+
+  try {
+    // Case A: /analise approves with 0 findings -> 2 sessions total (main + /analise in neon-high)
+    analiseMode = 'approve';
+    const startA = (
+      await mcp.callTool('start_cycle', {
+        title: 'Fix addition cleanly',
+        repo: path.basename(repo),
+        plan: 'Fix add(a, b) to return a + b.',
+        acceptance_criteria: ['add(2, 3) === 5'],
+        executor: 'hydrogen-high',
+      })
+    ).structuredContent;
+    assert.equal(startA.auto_analise, true);
+
+    const pollA = (await mcp.callTool('poll_cycle', { cycle_id: startA.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(pollA.status, 'awaiting_review');
+    assert.equal(createdReqs.length, 2, 'Expected main + /analise sessions only');
+    assert.equal(createdReqs[0].model, 'gemini-4-hydrogen-high');
+    assert.equal(createdReqs[1].model, 'gemini-4-neon-high');
+    assert.match(createdReqs[1].title, /\[Carbon \/analise #1\]/);
+    const analisePromptA = createdReqs[1].prompt[0].text;
+    assert.ok(analisePromptA.includes('Fix add(a, b) to return a + b.'), 'Original plan must be in /analise brief');
+    assert.ok(analisePromptA.includes('js-ts.md'), 'Detected language guide must be listed');
+    assert.ok(!analisePromptA.includes('SECRET_IMPLEMENTER_EXCUSE_DO_NOT_LEAK_TO_ANALISE'), '/analise brief must NOT leak implementer response');
+    assert.ok(fs.existsSync(path.join(store.cyclesDir, `${startA.cycle_id}-r1-analise.patch`)));
+
+    assert.equal(pollA.latest_round.analise.ran, true);
+    assert.equal(pollA.latest_round.analise.passed, true);
+    assert.equal(pollA.latest_round.analise.verdict, 'approved');
+    assert.equal(pollA.latest_round.analise.fixApplied, false);
+
+    // Case B: /analise finds Must issue -> triggers EXACTLY 1 /analise-fix pass (anti-loop), updates diff
+    createdReqs.length = 0;
+    analiseMode = 'must_fix';
+    const startB = (
+      await mcp.callTool('start_cycle', {
+        title: 'Validate numeric add',
+        repo: path.basename(repo),
+        plan: 'Fix add(a, b) and validate numeric arguments.',
+        executor: 'hydrogen-medium',
+        run_analise: true,
+      })
+    ).structuredContent;
+
+    const pollB = (await mcp.callTool('poll_cycle', { cycle_id: startB.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(pollB.status, 'awaiting_review');
+    assert.equal(createdReqs.length, 3, 'Expected exactly 3 sessions: main + /analise + single /analise-fix (anti-loop)');
+    assert.equal(createdReqs[0].model, 'gemini-4-hydrogen-medium');
+    assert.equal(createdReqs[1].model, 'gemini-4-neon-high');
+    assert.match(createdReqs[1].title, /\[Carbon \/analise #1\]/);
+    assert.equal(createdReqs[2].model, 'gemini-4-hydrogen-medium');
+    assert.match(createdReqs[2].title, /\[Carbon \/analise-fix #1\]/);
+
+    assert.equal(pollB.latest_round.analise.ran, true);
+    assert.equal(pollB.latest_round.analise.passed, false);
+    assert.equal(pollB.latest_round.analise.verdict, 'fixed');
+    assert.equal(pollB.latest_round.analise.fixApplied, true);
+    assert.match(pollB.latest_round.analise.fixSummary, /corrigido/);
+    assert.ok(pollB.latest_round.analise.conversationId);
+    assert.ok(pollB.latest_round.analise.fixConversationId);
+    assert.ok(pollB.latest_round.diff_preview.includes('fixed_by_analise'), 'Diff must be recaptured after /analise-fix');
+
+    // Case C: Safe stop while /analise sub-session is running cancels the /analise conversation remotely
+    createdReqs.length = 0;
+    cancelReqs.length = 0;
+    analiseMode = 'hold_analise';
+    const startC = (
+      await mcp.callTool('start_cycle', {
+        title: 'Stop during analise',
+        repo: path.basename(repo),
+        plan: 'Edit app.js then stop during analise.',
+        executor: 'hydrogen-high',
+      })
+    ).structuredContent;
+
+    // Wait until /analise sub-session is created and registered
+    const deadline = Date.now() + 5000;
+    while (createdReqs.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(createdReqs.length, 2);
+    const analiseConvId = store.getCycle(startC.cycle_id).conversationId;
+    const stopRes = (await mcp.callTool('control_cycle', { cycle_id: startC.cycle_id, action: 'stop' })).structuredContent;
+    assert.equal(stopRes.ok, true);
+    const afterStop = await executor.waitForCycle(startC.cycle_id, 5);
+    assert.equal(afterStop.status, 'stopped');
+    assert.ok(cancelReqs.includes(analiseConvId), 'Stop must remotely cancel active /analise sub-session');
+  } finally {
+    executor.shutdown();
+    await new Promise((r) => mockLs.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('14. /analise regressions: build.mjs & UTF-8 filenames in patch, prompt footer preservation, CLI resume restoration, and default autoAnalise', async () => {
+  const tmp = makeTempDir('orch-analise-reg-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
+  initGitRepo(repo);
+
+  try {
+    // 1. Default autoAnalise=true when AGY_ORCHESTRATOR_AUTO_ANALISE is unset
+    const prevAutoEnv = process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+    delete process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+    try {
+      const cfg = loadConfig({ allowedRepos: [repo], ignoreConfigFile: true, ignoreLsBridge: true });
+      assert.equal(cfg.autoAnalise, true);
+    } finally {
+      process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = prevAutoEnv;
+    }
+
+    // 2. build.mjs and non-ASCII filename (ação.js) appear in diff/patch; dist/bundle.js excluded from analise patch
+    fs.writeFileSync(path.join(repo, 'src', 'build.mjs'), 'export const step = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'ação.js'), 'export const ok = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'package-lock.json'), '{"name":"t"}\n', 'utf8');
+    execFileSync('git', ['add', 'src/build.mjs', 'ação.js', 'package-lock.json'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'add build and utf8 files'], { cwd: repo, windowsHide: true });
+
+    fs.writeFileSync(path.join(repo, 'src', 'build.mjs'), 'export const step = 2; // updated\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'ação.js'), 'export const ok = 2; // acentuado\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'package-lock.json'), '{"name":"t","v":2}\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'console.log("dist_noise_ignored");\n', 'utf8');
+
+    const gitSnap = await getGitSnapshot(repo);
+    assert.ok(gitSnap.diff.includes('acentuado'), 'getGitSnapshot must include non-ASCII filename diff alongside lockfile');
+    const analiseSnap = await getAnaliseSnapshot(repo);
+    assert.ok(analiseSnap.patchText.includes('src/build.mjs'), 'build.mjs must NOT be excluded as build* directory');
+    assert.ok(analiseSnap.patchText.includes('step = 2'), 'build.mjs diff body must be present');
+    assert.ok(analiseSnap.patchText.includes('acentuado'), 'UTF-8 filename diff must be present in analise patch');
+    assert.ok(!analiseSnap.patchText.includes('dist_noise_ignored'), 'dist/ build directory must remain excluded');
+
+    // 3. Untracked symlink outside repo must not leak external content
+    const outsideFile = path.join(tmp, 'secret_outside.txt');
+    fs.writeFileSync(outsideFile, 'OUTSIDE_LEAK_CONTENT_999\n', 'utf8');
+    const linkPath = path.join(repo, 'escape_link.txt');
+    try {
+      fs.symlinkSync(outsideFile, linkPath);
+      const symGit = await getGitSnapshot(repo);
+      const symAnalise = await getAnaliseSnapshot(repo);
+      assert.ok(!symGit.diff.includes('OUTSIDE_LEAK_CONTENT_999'), 'git_diff must not follow untracked symlinks');
+      assert.ok(!symAnalise.patchText.includes('OUTSIDE_LEAK_CONTENT_999'), 'analise patch must not follow untracked symlinks');
+    } catch (err) {
+      // On Windows without Developer Mode, symlinkSync can throw EPERM; skip only symlink assertion
+      if (err?.code !== 'EPERM') throw err;
+    }
+
+    // 4. Huge plan / analiseReport must never truncate mandatory Instruções footer
+    const hugeText = 'X'.repeat(30_000);
+    const pAnalise = buildAnalisePrompt({
+      cycle: { repo, plan: hugeText, acceptanceCriteria: [] },
+      branch: 'main',
+      patchPath: path.join(tmp, 'p.patch'),
+      diffStat: hugeText,
+      guides: ['js-ts.md'],
+      uiTouched: false,
+    });
+    assert.ok(pAnalise.includes('APROVADO — 0 pontos'), 'buildAnalisePrompt must preserve output contract footer');
+    assert.ok(pAnalise.includes('Modo estritamente só-leitura'), 'buildAnalisePrompt must preserve read-only rule');
+
+    const pFix = buildAnaliseFixPrompt({
+      cycle: { repo, repoName: 'repo', title: 'Big fix' },
+      analiseReport: hugeText,
+    });
+    assert.ok(pFix.includes('NÃO faça git commit nem git push'), 'buildAnaliseFixPrompt must preserve no-commit rule');
+
+    // 5. CLI backend with autoAnalise=true restores primary conversationId so startFix resumes implementer (not /analise)
+    const cliMockPath = path.join(tmp, 'mock-agy-analise.mjs');
+    const cliLogPath = path.join(tmp, 'cli-calls.jsonl');
+    fs.writeFileSync(
+      cliMockPath,
+      `import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const convIdx = args.indexOf('--conversation');
+const resumeId = convIdx >= 0 ? args[convIdx + 1] : null;
+const pIdx = args.indexOf('-p');
+const prompt = pIdx >= 0 ? args[pIdx + 1] : '';
+const isAnalise = prompt.startsWith('/analise');
+const cid = resumeId || (isAnalise ? 'conv_cli_analise_ro' : 'conv_cli_main_impl');
+fs.appendFileSync(${JSON.stringify(cliLogPath)}, JSON.stringify({ isAnalise, resumeId, cid }) + '\\n');
+console.log(JSON.stringify({ event: 'init', conversation_id: cid, init: { model: 'mock' } }));
+if (isAnalise) {
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'APROVADO — 0 pontos\\nTudo OK.' } }));
+} else {
+  fs.writeFileSync(path.join(process.cwd(), 'app.js'), 'export const v = ' + (resumeId ? 2 : 1) + ';\\n', 'utf8');
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'Impl done ' + cid } }));
+}
+`,
+      'utf8',
+    );
+
+    const cliCfg = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'cli',
+      agyBin: [process.execPath, cliMockPath],
+      autoAnalise: true,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config: cliCfg });
+    const { mcp } = createOrchestratorHttpServer({ config: cliCfg, store, executor });
+
+    const started = (
+      await mcp.callTool('start_cycle', {
+        title: 'CLI analise resume test',
+        repo: path.basename(repo),
+        plan: 'Update app.js in CLI mode.',
+        executor: 'hydrogen-high',
+      })
+    ).structuredContent;
+    const poll1 = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(poll1.status, 'awaiting_review');
+    assert.equal(poll1.latest_round.analise.verdict, 'approved');
+    assert.equal(poll1.conversation_id, 'conv_cli_main_impl', 'Must restore primary conversationId after /analise');
+
+    // Carbon requests changes -> CLI startFix must resume conv_cli_main_impl, NOT conv_cli_analise_ro
+    await mcp.callTool('submit_review', {
+      cycle_id: started.cycle_id,
+      verdict: 'changes_requested',
+      summary: 'Adjust value',
+      feedback: 'Set v = 2',
+    });
+    const poll2 = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(poll2.status, 'awaiting_review');
+    const calls = fs
+      .readFileSync(cliLogPath, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    assert.equal(calls.length, 4, 'Expected round1 impl + analise + round2 fix + analise');
+    assert.equal(calls[2].resumeId, 'conv_cli_main_impl', 'Round 2 fix must resume main implementer session, not read-only /analise');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('15. parent conversation waits for active child subagents before settledIdle and hot-reloads config.json preferences', async () => {
+  const tmp = makeTempDir('orch-subagent-hotreload-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  const liveCfgPath = path.join(tmp, 'live-config.json');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  const prevCfgEnv = process.env.AGY_ORCHESTRATOR_CONFIG;
+  const prevAutoEnv = process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+
+  const childId = 'conv_child_alive_1';
+  const killedChildId = 'conv_child_killed_1';
+  let parentId = null;
+  let analiseId = null;
+  let parentPolls = 0;
+  let analisePolls = 0;
+  let killedChildQueried = false;
+  let parentSettledAfterWakeup = false;
+
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      const title = String(body.title || '');
+      const isAnalise = title.includes('[Carbon /analise #');
+      const id = isAnalise ? 'conv_sub_analise_1' : 'conv_parent_sub_1';
+      if (isAnalise) {
+        analiseId = id;
+      } else {
+        parentId = id;
+        // Create parent transcript and subagent descriptors (one ALIVE, one KILLED)
+        const pLogDir = path.join(brainDir, id, '.system_generated', 'logs');
+        const pSubDir = path.join(brainDir, id, '.system_generated', 'subagents');
+        const cLogDir = path.join(brainDir, childId, '.system_generated', 'logs');
+        fs.mkdirSync(pLogDir, { recursive: true });
+        fs.mkdirSync(pSubDir, { recursive: true });
+        fs.mkdirSync(cLogDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(pLogDir, 'transcript.jsonl'),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Delegating to child', tool_calls: [{ name: 'invoke_subagent' }] }) + '\n',
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(pSubDir, `${childId}.json`),
+          JSON.stringify({
+            conversationId: childId,
+            subagentDescriptor: { role: 'Codebase Researcher', typeName: 'research' },
+            state: 'SUBAGENT_STATE_ALIVE',
+          }),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(pSubDir, `${killedChildId}.json`),
+          JSON.stringify({
+            conversationId: killedChildId,
+            subagentDescriptor: { role: 'Old Helper', typeName: 'research' },
+            state: 'SUBAGENT_STATE_KILLED',
+          }),
+          'utf8',
+        );
+        fs.writeFileSync(path.join(cLogDir, 'transcript.jsonl'), '', 'utf8');
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }));
+      return;
+    }
+
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      const cid = body.conversationId;
+      if (cid === killedChildId) {
+        killedChildQueried = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_RUNNING' } }));
+        return;
+      }
+      if (cid === childId) {
+        const cLogFile = path.join(brainDir, childId, '.system_generated', 'logs', 'transcript.jsonl');
+        // Child stays RUNNING through parentPolls 1..5 (exceeding idleTimeoutSec=0.25s while growing transcript)
+        if (parentPolls <= 5) {
+          fs.appendFileSync(cLogFile, JSON.stringify({ step: parentPolls, note: 'child working' }) + '\n', 'utf8');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_RUNNING' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE' } }));
+        return;
+      }
+      if (cid === parentId) {
+        parentPolls += 1;
+        // Polls 1..6: parent is RUN_STATE_IDLE (1..5 child running; poll 6 child just went IDLE -> must wait in childWakeGraceMs)
+        if (parentPolls <= 6) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE' } }));
+          return;
+        }
+        // Poll 7: parent wakes up after child finishes, writes repo edit + final response
+        if (parentPolls === 7) {
+          fs.writeFileSync(path.join(repo, 'app.js'), 'export function add(a, b) {\n  return a + b; // child_integrated\n}\n', 'utf8');
+          const pLogFile = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
+          fs.appendFileSync(
+            pLogFile,
+            JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Parent finished with child subagent result.' }) + '\n',
+            'utf8',
+          );
+          parentSettledAfterWakeup = true;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_RUNNING' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE', summary: 'Parent done' } }));
+        return;
+      }
+      if (cid === analiseId) {
+        analisePolls += 1;
+        // First 2 polls: RUN_STATE_IDLE with notFullyIdle=true -> _runConversationSubSession must NOT settle prematurely
+        if (analisePolls <= 2) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE', notFullyIdle: true } }));
+          return;
+        }
+        const aLogDir = path.join(brainDir, cid, '.system_generated', 'logs');
+        fs.mkdirSync(aLogDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(aLogDir, 'transcript.jsonl'),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'APROVADO — 0 pontos\nSub-session awaited notFullyIdle cleanly.' }) + '\n',
+          'utf8',
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE', notFullyIdle: false } }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const lsPort = mockLs.address().port;
+
+  try {
+    // Part A: Hot-reload of config.json preferences without server restart
+    process.env.AGY_ORCHESTRATOR_CONFIG = liveCfgPath;
+    delete process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+    fs.writeFileSync(
+      liveCfgPath,
+      JSON.stringify({ defaultExecutor: 'hydrogen-medium', autoAnalise: true, maxIterations: 2 }),
+      'utf8',
+    );
+
+    const liveCfg = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'conversation',
+      lsAddress: `127.0.0.1:${lsPort}`,
+      csrfToken: 'tok_subagent_test',
+      brainDir,
+      pollIntervalMs: 60,
+      idleTimeoutSec: 0.25, // shorter than 6*60ms=360ms so child activity MUST refresh lastActivityAtMs
+      ignoreLsBridge: true,
+    });
+    assert.equal(liveCfg.explicitDefaultExecutor, false);
+    assert.equal(liveCfg.explicitAutoAnalise, false);
+    assert.equal(liveCfg.explicitMaxIterations, false);
+    assert.equal(liveCfg.defaultExecutor, 'gemini-4-hydrogen-medium');
+    assert.equal(liveCfg.autoAnalise, true);
+    assert.equal(liveCfg.maxIterations, 2);
+
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config: liveCfg });
+    const { mcp } = createOrchestratorHttpServer({ config: liveCfg, store, executor });
+
+    const guide1 = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.equal(guide1.default_executor, 'gemini-4-hydrogen-medium');
+    assert.equal(guide1.auto_analise_default, true);
+    assert.equal(guide1.max_iterations_default, 2);
+
+    // Update config.json live on disk (simulating AGY Toolkit Quick Setup save)
+    fs.writeFileSync(
+      liveCfgPath,
+      JSON.stringify({ defaultExecutor: 'neon-high', autoAnalise: false, maxIterations: 5 }),
+      'utf8',
+    );
+    const guide2 = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.equal(guide2.default_executor, 'gemini-4-neon-high');
+    assert.equal(guide2.auto_analise_default, false);
+    assert.equal(guide2.max_iterations_default, 5);
+
+    const planned = (
+      await mcp.callTool('start_cycle', {
+        title: 'Hot-reloaded cycle defaults',
+        repo: path.basename(repo),
+        plan: 'Verify live defaults without restart.',
+        auto_start: false,
+      })
+    ).structuredContent;
+    assert.equal(planned.executor_model, 'gemini-4-neon-high');
+    assert.equal(planned.auto_analise, false);
+    assert.equal(planned.max_iterations, 5);
+
+    // Explicit CLI/override flags stay locked and ignore config.json changes
+    const lockedCfg = loadConfig({
+      allowedRepos: [repo],
+      defaultExecutor: 'hydrogen-high',
+      autoAnalise: true,
+      maxIterations: 4,
+      ignoreLsBridge: true,
+    });
+    assert.equal(lockedCfg.explicitDefaultExecutor, true);
+    assert.equal(lockedCfg.explicitAutoAnalise, true);
+    assert.equal(lockedCfg.explicitMaxIterations, true);
+    assert.deepEqual(resolveLiveCycleDefaults(lockedCfg), {
+      defaultExecutor: 'gemini-4-hydrogen-high',
+      autoAnalise: true,
+      maxIterations: 4,
+    });
+
+    // _runPostSessionAnalise reads live config.json when cycle.autoAnalise is undefined
+    const skippedRes = await executor._runPostSessionAnalise(
+      { id: 'c_undef', repo, title: 'Legacy cycle', plan: 'p', rounds: [] },
+      { iteration: 1 },
+      { backend: 'conversation', stopped: false, stopping: false },
+    );
+    assert.equal(skippedRes.analise, null, '_runPostSessionAnalise must honor hot-reloaded autoAnalise=false when cycle.autoAnalise is undefined');
+
+    // Part B: Re-enable autoAnalise in config.json live and run ConversationService cycle with active child subagent + notFullyIdle /analise
+    fs.writeFileSync(
+      liveCfgPath,
+      JSON.stringify({ defaultExecutor: 'hydrogen-high', autoAnalise: true, maxIterations: 3 }),
+      'utf8',
+    );
+    const started = (
+      await mcp.callTool('start_cycle', {
+        title: 'Child subagent wait + notFullyIdle',
+        repo: path.basename(repo),
+        plan: 'Spawn child subagent and wait before settling.',
+      })
+    ).structuredContent;
+    assert.equal(started.executor_model, 'gemini-4-hydrogen-high');
+    assert.equal(started.auto_analise, true);
+
+    const polled = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(polled.status, 'awaiting_review', `Expected awaiting_review, got ${polled.status} (${polled.latest_round?.error || ''})`);
+    assert.equal(parentSettledAfterWakeup, true, 'Parent must wait for child subagent + wakeup grace before settling');
+    assert.ok(parentPolls >= 8, `Expected >=8 parent polls waiting on child + wakeup, got ${parentPolls}`);
+    assert.equal(killedChildQueried, false, 'SUBAGENT_STATE_KILLED descriptor must not be queried');
+    assert.ok(
+      polled.latest_round.response.includes('Parent finished with child subagent result.'),
+      'Final response must come from parent after child completed',
+    );
+    assert.equal(polled.latest_round.analise?.verdict, 'approved', '/analise sub-session must finish cleanly after notFullyIdle clears');
+    assert.ok(analisePolls >= 3, `Expected >=3 /analise polls waiting on notFullyIdle, got ${analisePolls}`);
+  } finally {
+    process.env.AGY_ORCHESTRATOR_CONFIG = prevCfgEnv;
+    process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = prevAutoEnv;
+    await new Promise((resolve) => mockLs.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

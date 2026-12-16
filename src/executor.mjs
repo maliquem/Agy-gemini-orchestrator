@@ -1,12 +1,93 @@
 import { EventEmitter } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { resolveProjectIdForRepo } from './config.mjs';
-import { getGitSnapshot, redactSecrets } from './workspace.mjs';
+import { isPidAlive, readLsBridge, resolveLiveCycleDefaults, resolveProjectIdForRepo, stripBom } from './config.mjs';
+import { getAnaliseSnapshot, getGitSnapshot, redactSecrets } from './workspace.mjs';
 import { appendToolkitActivity } from './store.mjs';
 
 const MAX_PROMPT_CHARS = 24_000;
+const ANALISE_MODEL = 'gemini-4-neon-high';
+const ANALISE_APPROVED_RE = /APROVADO\s*(?:—|–|-|:)?\s*0\s*pontos/i;
+const LANG_GUIDE_RULES = [
+  [/\.rs$/i, 'rust.md'],
+  [/\.(?:c|h)$/i, 'c.md'],
+  [/\.(?:cpp|hpp|cc|cxx)$/i, 'cpp.md'],
+  [/\.(?:js|mjs|cjs|ts|tsx)$/i, 'js-ts.md'],
+  [/\.py$/i, 'python.md'],
+  [/\.(?:ps1|psm1)$/i, 'powershell.md'],
+];
+const UI_FILE_RE = /\.(?:html|css|tsx|jsx|vue|svelte)$/i;
+
+export function detectAnaliseGuides(touchedFiles) {
+  const guides = new Set();
+  let uiTouched = false;
+  for (const rel of Array.isArray(touchedFiles) ? touchedFiles : []) {
+    const p = String(rel || '');
+    for (const [re, guide] of LANG_GUIDE_RULES) {
+      if (re.test(p)) guides.add(guide);
+    }
+    if (UI_FILE_RE.test(p)) uiTouched = true;
+  }
+  return { guides: [...guides].sort(), uiTouched };
+}
+
+function clipSection(text, maxChars, label = 'truncated') {
+  const s = String(text || '').trim();
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars)}\n... [${label} at ${maxChars} chars]`;
+}
+
+function extractStateError(err) {
+  if (!err) return '';
+  if (typeof err === 'string') return err.trim();
+  if (typeof err === 'object') {
+    const msg = err.message ?? err.error ?? '';
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    if (Object.keys(err).length === 0) return '';
+    return JSON.stringify(err).trim();
+  }
+  return '';
+}
+
+export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides, uiTouched }) {
+  const criteria = cycle.acceptanceCriteria?.length
+    ? `\n\nCritérios de aceite:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
+    : '';
+  const guidesText = guides.length ? guides.join(', ') : 'nenhum guia específico além de AVISOS.md';
+  const boundedStat = clipSection(diffStat || '(sem diffStat)', 4_000, 'diffStat truncated');
+  const boundedPlan = clipSection(`${cycle.plan || ''}${criteria}`, 15_000, 'plan truncated');
+  return (
+    `/analise — worktree review pós-sessão pré-avaliação (ponytail-review).\n` +
+      `Repositório: ${cycle.repo} | Branch: ${branch || 'unknown'} | Modo: worktree (pós-sessão pré-avaliação) | UI tocada: ${uiTouched ? 'sim' : 'não'}\n` +
+      `Diff salvo em: ${patchPath}\n` +
+      `Resumo de arquivos (--stat):\n${boundedStat}\n\n` +
+      `Pedido original literal:\n${boundedPlan}\n\n` +
+      `Instruções:\n` +
+      `1. Leia antes ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/AVISOS.md e os guias das linguagens tocadas (${guidesText} em ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/). Se ~/.claude/pacotes/guias-revisao/ existir na máquina, leia-o também como complemento.\n` +
+      `2. Siga a skill ponytail-review (~/.gemini/config/plugins/ponytail/skills/ponytail-review/SKILL.md; fallback se ausente: ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/ponytail-review.md) sobre o patch salvo e o código conectado (leia arquivos ao redor, callers e testes — não só as linhas +/- do diff).\n` +
+      `3. Modo estritamente só-leitura: NÃO altere arquivos nem git, NÃO rode build/testes, NÃO abra subagentes nem chame /analise. Todo achado exige arquivo:linha (ou arquivo::função), severidade (Must/Should/Nice) e caso concreto de falha — sem gosto pessoal nem preocupações vagas.\n` +
+      `4. Saída:\n` +
+      `   - Se 0 pontos nas duas partes: responda apenas \`APROVADO — 0 pontos\` + 1 linha com o que foi conferido.\n` +
+      `   - Senão, devolva as seções "Fez o que ela pediu", "Qualidade" (Must/Should/Nice com arquivo:linha) e "Não julgado".`
+  );
+}
+
+export function buildAnaliseFixPrompt({ cycle, analiseReport }) {
+  const boundedReport = clipSection(analiseReport, 19_000, 'analise report truncated');
+  return (
+    `Você está executando a única passagem de correção pós-/analise na worktree do repositório "${cycle.repoName}" (${cycle.repo}).\n` +
+      `Tarefa: ${cycle.title}\n\n` +
+      `Relatório /analise:\n${boundedReport}\n\n` +
+      `Instruções:\n` +
+      `- Confira cada ponto do relatório acima no código real em "${cycle.repo}".\n` +
+      `- Corrija TODOS os pontos confirmados na worktree (não apenas os Must; exceção apenas para refactor especulativo fora de escopo que arrisque regressão).\n` +
+      `- Re-rode os builds/testes relevantes para confirmar que tudo passa.\n` +
+      `- Execute de forma autônoma: NÃO faça git commit nem git push e evite comandos interativos.\n` +
+      `- Responda 1 linha por ponto com o status (\`corrigido\`, \`falso (<motivo>)\` ou \`não corrigido (<motivo>)\`) e o resultado dos testes.`
+  );
+}
 
 function clipPrompt(text) {
   const s = String(text || '').trim();
@@ -102,58 +183,210 @@ function unwrapMcpToolName(tc) {
   return typeof inner === 'string' ? inner.trim() : '';
 }
 
-export function readTranscriptProgress(brainDir, conversationId) {
+function readTextAutoBom(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le').replace(/^\uFEFF/, '');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString('utf16le').replace(/^\uFEFF/, '');
+  }
+  return buf.toString('utf8').replace(/^\uFEFF/, '');
+}
+
+export function readBuildQueueSnapshot() {
+  const dir =
+    process.env.FILA_BUILD_DIR ||
+    path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'fila-build');
+  if (!dir || !fs.existsSync(dir)) return null;
+
+  const paused = fs.existsSync(path.join(dir, 'pausa'));
+  const fichasDir = path.join(dir, 'fichas');
+  const running = [];
+  const waiting = [];
+  let usedPoints = 0;
+
+  if (fs.existsSync(fichasDir)) {
+    let files = [];
+    try {
+      files = fs.readdirSync(fichasDir);
+    } catch {
+      files = [];
+    }
+    for (const f of files) {
+      if (!f.endsWith('.json')) continue;
+      let raw;
+      try {
+        raw = JSON.parse(readTextAutoBom(path.join(fichasDir, f)));
+      } catch {
+        continue;
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const pid = Number(raw.pid ?? raw.Pid ?? raw.PID ?? raw.processId);
+      if (!isPidAlive(pid)) continue;
+      const estado = String(raw.estado ?? raw.Estado ?? raw.status ?? raw.state ?? 'espera').trim().toLowerCase();
+      const isRunning = estado === 'rodando' || estado === 'running' || estado === 'executando' || estado === 'active';
+      const pesoNum = Number(raw.peso ?? raw.Peso ?? raw.weight ?? 1);
+      const peso = Number.isFinite(pesoNum) && pesoNum >= 1 ? Math.min(4, Math.trunc(pesoNum)) : 1;
+      const item = {
+        id: String(raw.id ?? raw.Id ?? f.replace(/\.json$/i, '')),
+        nome: String(raw.nome ?? raw.Nome ?? raw.name ?? 'job'),
+        tipo: String(raw.tipo ?? raw.Tipo ?? raw.type ?? ''),
+        peso,
+        pid,
+        cmd: String(raw.cmd ?? raw.Cmd ?? raw.command ?? '').slice(0, 120),
+        inicio: raw.inicio ?? raw.Inicio ?? raw.startedAt ?? raw.criado ?? raw.Criado ?? null,
+      };
+      if (isRunning) {
+        usedPoints += peso;
+        running.push(item);
+      } else {
+        waiting.push(item);
+      }
+    }
+  }
+
+  if (usedPoints === 0 && waiting.length === 0 && !paused) {
+    return null;
+  }
+
+  return {
+    paused,
+    used_points: usedPoints,
+    capacity: 4,
+    running_count: running.length,
+    waiting_count: waiting.length,
+    running,
+    waiting,
+  };
+}
+
+function processTranscriptLine(line, state) {
+  if (!line || !line.includes('"PLANNER_RESPONSE"')) return;
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (obj?.type !== 'PLANNER_RESPONSE') return;
+  const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+  if (hasTools) {
+    for (const tc of obj.tool_calls) {
+      const baseName = tc?.name || tc?.tool_name || 'tool';
+      const innerName = baseName === 'call_mcp_tool' ? unwrapMcpToolName(tc) : '';
+      const name = innerName ? `call_mcp_tool:${innerName}` : baseName;
+      state.steps.push(`${name} (${obj.status || 'DONE'})`);
+    }
+  }
+  if (typeof obj.content === 'string' && obj.content.trim()) {
+    state.lastText = obj.content.trim();
+    if (!hasTools) {
+      state.finalResponse = state.lastText;
+      state.hasFinalPlanner = true;
+    }
+  }
+  if (obj.input_tokens != null || obj.output_tokens != null) {
+    state.usage = {
+      input_tokens: Number(obj.input_tokens) || 0,
+      output_tokens: Number(obj.output_tokens) || 0,
+      cache_read_tokens: Number(obj.cache_read_tokens) || 0,
+    };
+  }
+}
+
+export function readTranscriptProgress(brainDir, conversationId, cache = null) {
   const empty = { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false, mtimeMs: 0, byteLength: 0 };
   if (!brainDir || !conversationId) return empty;
   const filePath = path.join(brainDir, String(conversationId), '.system_generated', 'logs', 'transcript.jsonl');
   if (!fs.existsSync(filePath)) return empty;
   try {
-    const stat = fs.statSync(filePath);
-    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
-    const steps = [];
-    let finalResponse = '';
-    let lastText = '';
-    let usage = null;
-    let hasFinalPlanner = false;
-    for (const line of lines) {
-      if (!line.includes('"PLANNER_RESPONSE"')) continue;
-      let obj;
+    if (cache && typeof cache === 'object') {
+      const fd = fs.openSync(filePath, 'r');
       try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (obj?.type === 'PLANNER_RESPONSE') {
-        const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
-        if (hasTools) {
-          for (const tc of obj.tool_calls) {
-            const baseName = tc?.name || tc?.tool_name || 'tool';
-            const innerName = baseName === 'call_mcp_tool' ? unwrapMcpToolName(tc) : '';
-            const name = innerName ? `call_mcp_tool:${innerName}` : baseName;
-            steps.push(`${name} (${obj.status || 'DONE'})`);
+        const stat = fs.fstatSync(fd);
+        const needReset =
+          cache.filePath !== filePath ||
+          typeof cache.offset !== 'number' ||
+          stat.size < cache.offset ||
+          !Array.isArray(cache.steps);
+        if (needReset) {
+          cache.filePath = filePath;
+          cache.offset = 0;
+          cache.pendingBytes = Buffer.alloc(0);
+          cache.steps = [];
+          cache.finalResponse = '';
+          cache.lastText = '';
+          cache.usage = null;
+          cache.hasFinalPlanner = false;
+        }
+        const toRead = stat.size - cache.offset;
+        if (toRead > 0) {
+          const buf = Buffer.allocUnsafe(toRead);
+          let totalRead = 0;
+          while (totalRead < toRead) {
+            const n = fs.readSync(fd, buf, totalRead, toRead - totalRead, cache.offset + totalRead);
+            if (n <= 0) break;
+            totalRead += n;
+          }
+          cache.offset += totalRead;
+          const chunk = totalRead === toRead ? buf : buf.subarray(0, totalRead);
+          const combined = cache.pendingBytes?.length ? Buffer.concat([cache.pendingBytes, chunk]) : chunk;
+          const lastNl = combined.lastIndexOf(0x0a);
+          if (lastNl >= 0) {
+            const completeText = combined.subarray(0, lastNl).toString('utf8');
+            for (const line of completeText.split(/\r?\n/)) {
+              processTranscriptLine(line, cache);
+            }
+            const tail = combined.subarray(lastNl + 1);
+            cache.pendingBytes = tail.length ? Buffer.from(tail) : Buffer.alloc(0);
+          } else {
+            cache.pendingBytes = Buffer.from(combined);
+          }
+          if (cache.pendingBytes.length > 0) {
+            const tailStr = cache.pendingBytes.toString('utf8').trim();
+            if (tailStr) {
+              try {
+                JSON.parse(tailStr);
+                processTranscriptLine(tailStr, cache);
+                cache.pendingBytes = Buffer.alloc(0);
+              } catch {
+                // incomplete trailing JSON line; wait for next chunk
+              }
+            } else {
+              cache.pendingBytes = Buffer.alloc(0);
+            }
           }
         }
-        if (typeof obj.content === 'string' && obj.content.trim()) {
-          lastText = obj.content.trim();
-          if (!hasTools) {
-            finalResponse = lastText;
-            hasFinalPlanner = true;
-          }
-        }
-        if (obj.input_tokens != null || obj.output_tokens != null) {
-          usage = {
-            input_tokens: Number(obj.input_tokens) || 0,
-            output_tokens: Number(obj.output_tokens) || 0,
-            cache_read_tokens: Number(obj.cache_read_tokens) || 0,
-          };
-        }
+        return {
+          steps: [...cache.steps],
+          finalResponse: cache.finalResponse || cache.lastText,
+          usage: cache.usage,
+          hasFinalPlanner: cache.hasFinalPlanner,
+          mtimeMs: stat.mtimeMs || 0,
+          byteLength: stat.size || 0,
+        };
+      } finally {
+        fs.closeSync(fd);
       }
     }
+
+    const stat = fs.statSync(filePath);
+    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
+    const state = { steps: [], finalResponse: '', lastText: '', usage: null, hasFinalPlanner: false };
+    for (const line of lines) {
+      processTranscriptLine(line, state);
+    }
     return {
-      steps,
-      finalResponse: finalResponse || lastText,
-      usage,
-      hasFinalPlanner,
+      steps: state.steps,
+      finalResponse: state.finalResponse || state.lastText,
+      usage: state.usage,
+      hasFinalPlanner: state.hasFinalPlanner,
       mtimeMs: stat.mtimeMs || 0,
       byteLength: stat.size || 0,
     };
@@ -172,11 +405,33 @@ export class LoopExecutor extends EventEmitter {
     this.lingeringConversations = new Map(); // normalized repo -> Set<convId>
     this.pausedCycles = new Set();
     this._controlTimer = null;
+    this._lastBridgeCheckAt = 0;
+    this._lastBridgeUpdatedAt = '';
+  }
+
+  refreshLsFromBridge({ force = false } = {}) {
+    if (this.config.explicitLsAddress) return false;
+    const now = Date.now();
+    if (!force && now - this._lastBridgeCheckAt < 1000) return false;
+    this._lastBridgeCheckAt = now;
+    const bridge = readLsBridge(this.store?.dataDir);
+    if (!bridge || !bridge.lsAddress || !bridge.csrfToken) return false;
+    if (!this.config.lsAddress || !this.config.csrfToken || force || bridge.updatedAt !== this._lastBridgeUpdatedAt) {
+      const changed =
+        this.config.lsAddress !== bridge.lsAddress ||
+        this.config.csrfToken !== bridge.csrfToken;
+      this.config.lsAddress = bridge.lsAddress;
+      this.config.csrfToken = bridge.csrfToken;
+      this._lastBridgeUpdatedAt = bridge.updatedAt;
+      return changed;
+    }
+    return false;
   }
 
   hasConversationService() {
     const mode = this.config.executionBackend || 'auto';
     if (mode === 'cli') return false;
+    this.refreshLsFromBridge();
     return Boolean(this.config.lsAddress && this.config.csrfToken);
   }
 
@@ -283,45 +538,70 @@ export class LoopExecutor extends EventEmitter {
     if (set.size === 0) this.lingeringConversations.delete(rKey);
   }
 
-  async _callConversationApi(method, body) {
-    const res = await fetch(`http://${this.config.lsAddress}/product.v1.ConversationService/${method}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': this.config.csrfToken,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      const err = new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
-      err.status = res.status;
+  async _callWithLsRetry(requestFn) {
+    try {
+      return await requestFn();
+    } catch (err) {
+      const status = Number(err?.status) || 0;
+      const retryable = !status || status === 401 || status === 403;
+      if (!retryable) throw err;
+      const prevAddr = this.config.lsAddress;
+      const prevToken = this.config.csrfToken;
+      this.refreshLsFromBridge({ force: true });
+      if (
+        this.config.lsAddress &&
+        this.config.csrfToken &&
+        (this.config.lsAddress !== prevAddr || this.config.csrfToken !== prevToken)
+      ) {
+        return await requestFn();
+      }
       throw err;
     }
-    return text ? JSON.parse(text) : {};
+  }
+
+  async _callConversationApi(method, body) {
+    return this._callWithLsRetry(async () => {
+      const res = await fetch(`http://${this.config.lsAddress}/product.v1.ConversationService/${method}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': this.config.csrfToken,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        const err = new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+        err.status = res.status;
+        throw err;
+      }
+      return text ? JSON.parse(text) : {};
+    });
   }
 
   async _callLanguageServerApi(method, body) {
-    const res = await fetch(`http://${this.config.lsAddress}/exa.language_server_pb.LanguageServerService/${method}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-codeium-csrf-token': this.config.csrfToken,
-        'x-antigravity-csrf-token': this.config.csrfToken,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10_000),
+    return this._callWithLsRetry(async () => {
+      const res = await fetch(`http://${this.config.lsAddress}/exa.language_server_pb.LanguageServerService/${method}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': this.config.csrfToken,
+          'x-antigravity-csrf-token': this.config.csrfToken,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        const err = new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+        err.status = res.status;
+        throw err;
+      }
+      return text ? JSON.parse(text) : {};
     });
-    const text = await res.text();
-    if (!res.ok) {
-      const err = new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
-      err.status = res.status;
-      throw err;
-    }
-    return text ? JSON.parse(text) : {};
   }
 
   async _cancelRemoteConversation(convId, { drainMs } = {}) {
@@ -408,14 +688,33 @@ export class LoopExecutor extends EventEmitter {
     if (lingering) {
       for (const cid of lingering) candidates.add(cid);
     }
+    let checkedLatestPrev = false;
     for (const c of this.store.listCycles(30)) {
       if (this._repoKey(c.repo) !== rKey) continue;
-      if (c.conversationId) candidates.add(String(c.conversationId));
-      if (Array.isArray(c.conversationIds)) {
-        for (const cid of c.conversationIds) if (cid) candidates.add(String(cid));
+      const hasRunningRound = Array.isArray(c.rounds) && c.rounds.some((r) => r?.status === 'running');
+      if (c.status === 'executing' || hasRunningRound) {
+        if (c.conversationId) candidates.add(String(c.conversationId));
+        if (Array.isArray(c.conversationIds)) {
+          for (const cid of c.conversationIds) if (cid) candidates.add(String(cid));
+        }
+        if (Array.isArray(c.rounds)) {
+          for (const r of c.rounds) if (r?.conversationId) candidates.add(String(r.conversationId));
+        }
       }
-      if (Array.isArray(c.rounds)) {
-        for (const r of c.rounds) if (r?.conversationId) candidates.add(String(r.conversationId));
+      if (!checkedLatestPrev && c.id !== cycle.id) {
+        checkedLatestPrev = true;
+        if (c.status === 'stopped' || c.status === 'failed') {
+          let latestCid = c.conversationId ? String(c.conversationId) : '';
+          if (!latestCid && Array.isArray(c.rounds)) {
+            for (let i = c.rounds.length - 1; i >= 0; i--) {
+              if (c.rounds[i]?.conversationId) {
+                latestCid = String(c.rounds[i].conversationId);
+                break;
+              }
+            }
+          }
+          if (latestCid) candidates.add(latestCid);
+        }
       }
     }
 
@@ -456,6 +755,80 @@ export class LoopExecutor extends EventEmitter {
     return { ok: true };
   }
 
+  async _inspectChildSubagents(convId, subTracker, currentParentTranscriptBytes = 0) {
+    if (!this.config.brainDir || !convId) {
+      return { hasRunningChild: false, childProgressed: false };
+    }
+    const subDir = path.join(this.config.brainDir, String(convId), '.system_generated', 'subagents');
+    if (!fs.existsSync(subDir)) {
+      return { hasRunningChild: false, childProgressed: false };
+    }
+    let entries;
+    try {
+      entries = fs.readdirSync(subDir);
+    } catch {
+      return { hasRunningChild: false, childProgressed: false };
+    }
+    const tracker = subTracker && typeof subTracker === 'object' ? subTracker : {};
+    if (!(tracker.childBytes instanceof Map)) {
+      tracker.childBytes = new Map();
+    }
+    const activeSubIds = [];
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const parsed = JSON.parse(stripBom(fs.readFileSync(path.join(subDir, name), 'utf8')));
+        if (!parsed || typeof parsed !== 'object') continue;
+        if (String(parsed.state || '') === 'SUBAGENT_STATE_KILLED') continue;
+        const subId = String(parsed.conversationId || name.slice(0, -5)).trim();
+        if (!subId || subId === String(convId) || subId.includes('/') || subId.includes('\\') || subId === '..') {
+          continue;
+        }
+        activeSubIds.push(subId);
+      } catch {
+        // ignore unreadable/partial descriptor
+      }
+    }
+    if (activeSubIds.length === 0) {
+      return { hasRunningChild: false, childProgressed: false };
+    }
+
+    let hasRunningChild = false;
+    let childProgressed = false;
+    await Promise.all(
+      activeSubIds.map(async (subId) => {
+        const childTranscript = path.join(this.config.brainDir, subId, '.system_generated', 'logs', 'transcript.jsonl');
+        try {
+          const st = fs.statSync(childTranscript);
+          const size = st.size || 0;
+          const prev = tracker.childBytes.get(subId) ?? 0;
+          if (size > prev) {
+            tracker.childBytes.set(subId, size);
+            childProgressed = true;
+          }
+        } catch {
+          // child transcript may not exist yet
+        }
+        try {
+          const childConv = await this._callConversationApi('GetConversation', { conversationId: subId });
+          const childState = childConv?.state || childConv?.conversation?.state || {};
+          const childRs = String(childState.runState || '');
+          if ((childRs && childRs !== 'RUN_STATE_IDLE') || childState.notFullyIdle === true) {
+            hasRunningChild = true;
+          }
+        } catch {
+          // ignore 404 or transient errors on child conversation
+        }
+      }),
+    );
+
+    if (hasRunningChild) {
+      tracker.lastChildBusyAtMs = Date.now();
+      tracker.parentBytesAtChildBusy = Number(currentParentTranscriptBytes) || 0;
+    }
+    return { hasRunningChild, childProgressed };
+  }
+
   _launchViaConversationService(cycle, round, { kind, prompt, rKey, resume }) {
     this.repoLocks.set(rKey, cycle.id);
 
@@ -467,6 +840,7 @@ export class LoopExecutor extends EventEmitter {
       stopped: false,
       stopping: false,
       finalizing: false,
+      mainCompleted: false,
       conversationId: null,
       sawRunning: false,
       sawCancelling: false,
@@ -477,25 +851,31 @@ export class LoopExecutor extends EventEmitter {
       lastWaitingState: '',
       consecutivePollErrors: 0,
       lastStepCount: 0,
+      transcriptCache: {},
+      subTracker: { lastChildBusyAtMs: 0, parentBytesAtChildBusy: 0, childBytes: new Map() },
       pollTimer: null,
+      cancelSubSession: null,
       inFlightPoll: false,
     };
     this.activeRuns.set(cycle.id, runState);
 
-    const finalize = async ({ status, response = '', usage = null, error = null }) => {
+    const finalize = async ({ status, response = '', usage = null, error = null, analise = null, gitOverride = null }) => {
       if (runState.finalizing) return;
       runState.finalizing = true;
       if (runState.pollTimer) {
         clearInterval(runState.pollTimer);
         runState.pollTimer = null;
       }
+      runState.cancelSubSession = null;
       let finalStatus = status;
       try {
-        const git = await getGitSnapshot(cycle.repo).catch(() => ({
-          status: '',
-          diffStat: '',
-          diff: '',
-        }));
+        const git =
+          gitOverride ||
+          (await getGitSnapshot(cycle.repo).catch(() => ({
+            status: '',
+            diffStat: '',
+            diff: '',
+          })));
         this.store.finishRound(cycle.id, round.iteration, {
           status: finalStatus,
           response,
@@ -504,11 +884,13 @@ export class LoopExecutor extends EventEmitter {
           gitStatus: git.status,
           usage,
           error,
+          analise,
         });
         if (this.pausedCycles.has(cycle.id) && finalStatus === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
-      } catch {
+      } catch (err) {
+        console.error('[executor] finalize (conversation) failed:', err?.message || err);
         finalStatus = 'failed';
         try {
           this.store.setCycleStatus(cycle.id, 'failed');
@@ -516,6 +898,7 @@ export class LoopExecutor extends EventEmitter {
           // non-fatal
         }
       } finally {
+        this.pausedCycles.delete(cycle.id);
         this.activeRuns.delete(cycle.id);
         if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
         this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: finalStatus });
@@ -528,6 +911,11 @@ export class LoopExecutor extends EventEmitter {
       if (runState.pollTimer) {
         clearInterval(runState.pollTimer);
         runState.pollTimer = null;
+      }
+      if (typeof runState.cancelSubSession === 'function') {
+        const wake = runState.cancelSubSession;
+        runState.cancelSubSession = null;
+        wake();
       }
       void (async () => {
         const cid = runState.conversationId;
@@ -622,7 +1010,7 @@ export class LoopExecutor extends EventEmitter {
             runState.consecutivePollErrors = 0;
             const st = conv?.state || conv?.conversation?.state || {};
             const rs = String(st.runState || '');
-            const progress = readTranscriptProgress(this.config.brainDir, convId);
+            const progress = readTranscriptProgress(this.config.brainDir, convId, runState.transcriptCache);
 
             const hasNewSteps = progress.steps.length > runState.lastStepCount;
             const hasMoreBytes = progress.byteLength > runState.lastTranscriptBytes;
@@ -637,6 +1025,20 @@ export class LoopExecutor extends EventEmitter {
               runState.lastTranscriptBytes = progress.byteLength;
             }
 
+            const notFullyIdle = Boolean(st.notFullyIdle);
+            const { hasRunningChild, childProgressed } = await this._inspectChildSubagents(
+              convId,
+              runState.subTracker,
+              progress.byteLength,
+            );
+            if (runState.finalizing || runState.stopped || runState.stopping) return;
+            if (notFullyIdle || hasRunningChild || childProgressed) {
+              runState.lastActivityAtMs = Date.now();
+            }
+            if (notFullyIdle || hasRunningChild) {
+              runState.sawRunning = true;
+            }
+
             if (rs && !['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING', 'RUN_STATE_IDLE'].includes(rs)) {
               if (runState.lastWaitingState !== rs) {
                 runState.lastWaitingState = rs;
@@ -646,11 +1048,32 @@ export class LoopExecutor extends EventEmitter {
 
             const now = Date.now();
             const elapsed = now - runState.pollStartedAtMs;
+            const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
+            const childWakeGraceMs = Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
+            const inChildWakeGrace =
+              runState.subTracker.lastChildBusyAtMs > 0 &&
+              now - runState.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
+              progress.byteLength <= runState.subTracker.parentBytesAtChildBusy;
+            const childBlocked = notFullyIdle || hasRunningChild || inChildWakeGrace;
+            const stateError = extractStateError(st.error);
             const settledIdle =
               rs === 'RUN_STATE_IDLE' &&
-              (runState.sawRunning || progress.hasFinalPlanner || elapsed >= Math.max(6000, (this.config.pollIntervalMs || 2000) * 3));
+              !childBlocked &&
+              (runState.sawRunning || progress.hasFinalPlanner || Boolean(stateError) || elapsed >= minInitialIdleMs);
 
             if (settledIdle) {
+              if (stateError) {
+                this.store.pushLiveStep(cycle.id, round.iteration, `Antigravity session error: ${stateError}`, {
+                  forceFlush: true,
+                });
+                await finalize({
+                  status: 'failed',
+                  response: progress.finalResponse,
+                  usage: progress.usage,
+                  error: stateError,
+                });
+                return;
+              }
               if (runState.sawCancelling && !progress.hasFinalPlanner) {
                 this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled', { forceFlush: true });
                 await finalize({
@@ -661,9 +1084,23 @@ export class LoopExecutor extends EventEmitter {
                 });
                 return;
               }
+              if (runState.mainCompleted) return;
+              runState.mainCompleted = true;
+              if (runState.pollTimer) {
+                clearInterval(runState.pollTimer);
+                runState.pollTimer = null;
+              }
               const summary = progress.finalResponse || String(st.summary || '').trim() || 'Antigravity session completed.';
               this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
-              await finalize({ status: 'completed', response: summary, usage: progress.usage });
+              const post = await this._runPostSessionAnalise(cycle, round, runState);
+              if (post.cancelled || runState.stopped || runState.stopping || runState.finalizing) return;
+              await finalize({
+                status: 'completed',
+                response: summary,
+                usage: progress.usage,
+                analise: post.analise,
+                gitOverride: post.git,
+              });
               return;
             }
 
@@ -816,6 +1253,7 @@ export class LoopExecutor extends EventEmitter {
       iteration: round.iteration,
       stopped: false,
       finalizing: false,
+      mainCompleted: false,
       stdoutBuf: '',
       stderrChunks: [],
       textParts: [],
@@ -872,18 +1310,23 @@ export class LoopExecutor extends EventEmitter {
       if (runState.stderrChunks.length < 30) runState.stderrChunks.push(text);
     });
 
-    const finalize = async (exitCode, spawnError = null) => {
+    const finalize = async (exitCode, spawnError = null, { analise = null, gitOverride = null } = {}) => {
       if (runState.finalizing) return;
       runState.finalizing = true;
       let status = 'completed';
       try {
-        if (runState.stdoutBuf.trim()) handleLine(runState.stdoutBuf);
+        if (runState.stdoutBuf.trim()) {
+          handleLine(runState.stdoutBuf);
+          runState.stdoutBuf = '';
+        }
 
-        const git = await getGitSnapshot(cycle.repo).catch(() => ({
-          status: '',
-          diffStat: '',
-          diff: '',
-        }));
+        const git =
+          gitOverride ||
+          (await getGitSnapshot(cycle.repo).catch(() => ({
+            status: '',
+            diffStat: '',
+            diff: '',
+          })));
 
         const res = runState.resultObj;
         const response = (res?.response || runState.textParts.join('')).trim();
@@ -912,12 +1355,14 @@ export class LoopExecutor extends EventEmitter {
           gitStatus: git.status,
           usage: res?.usage || null,
           error,
+          analise,
         });
 
         if (this.pausedCycles.has(cycle.id) && status === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
-      } catch {
+      } catch (err) {
+        console.error('[executor] finalize (cli) failed:', err?.message || err);
         status = 'failed';
         try {
           this.store.setCycleStatus(cycle.id, 'failed');
@@ -925,17 +1370,43 @@ export class LoopExecutor extends EventEmitter {
           // non-fatal
         }
       } finally {
+        this.pausedCycles.delete(cycle.id);
         this.activeRuns.delete(cycle.id);
         if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
         this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status });
       }
     };
 
+    const handleMainExit = async (exitCode, spawnError = null) => {
+      if (runState.mainCompleted || runState.finalizing) return;
+      runState.mainCompleted = true;
+      if (runState.stdoutBuf.trim()) {
+        handleLine(runState.stdoutBuf);
+        runState.stdoutBuf = '';
+      }
+      const res = runState.resultObj;
+      const mainSucceeded =
+        !runState.stopped &&
+        !spawnError &&
+        !(res && res.status && res.status !== 'SUCCESS') &&
+        !(exitCode !== 0 && !res);
+      if (mainSucceeded) {
+        const post = await this._runPostSessionAnalise(cycle, round, runState);
+        if (post.cancelled || runState.stopped) {
+          await finalize(exitCode, spawnError);
+          return;
+        }
+        await finalize(exitCode, spawnError, { analise: post.analise, gitOverride: post.git });
+        return;
+      }
+      await finalize(exitCode, spawnError);
+    };
+
     child.on('error', (err) => {
-      void finalize(1, err);
+      void handleMainExit(1, err);
     });
     child.on('close', (code) => {
-      void finalize(code ?? 1, null);
+      void handleMainExit(code ?? 1, null);
     });
 
     return {
@@ -947,10 +1418,501 @@ export class LoopExecutor extends EventEmitter {
     };
   }
 
+  async _runConversationSubSession({ cycle, round, runState, title, model, prompt, tags }) {
+    if (runState.stopped || runState.stopping) {
+      return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
+    }
+    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap);
+    const body = {
+      title: String(title || '').slice(0, 140),
+      model,
+      tags,
+      prompt: [{ text: prompt }],
+      ...(projectId ? { projectId } : {}),
+    };
+
+    let created;
+    try {
+      created = await this._callConversationApi('CreateConversation', body);
+    } catch (err) {
+      return { ok: false, cancelled: Boolean(runState.stopped || runState.stopping), conversationId: null, response: '', error: err?.message || String(err) };
+    }
+
+    const convId = created?.conversation?.id;
+    if (!convId) {
+      return { ok: false, cancelled: false, conversationId: null, response: '', error: 'CreateConversation returned no conversation.id' };
+    }
+
+    if (runState.stopped || runState.stopping) {
+      this.store.setConversationId(cycle.id, convId, round.iteration);
+      void this._cancelRemoteConversation(convId).then((res) => {
+        if (!res.stopped) this._markLingering(runState.rKey, convId);
+      });
+      return { ok: false, cancelled: true, conversationId: convId, response: '', error: 'Stopped.' };
+    }
+
+    runState.conversationId = convId;
+    this.store.setConversationId(cycle.id, convId, round.iteration);
+
+    const idleTimeoutSec = this.config.idleTimeoutSec || this.config.printTimeoutSec || 600;
+    const maxWallTimeoutSec = this.config.maxWallTimeoutSec || Math.max(idleTimeoutSec, 2400);
+    const idleTimeoutMs = idleTimeoutSec * 1000;
+    const maxWallTimeoutMs = maxWallTimeoutSec * 1000;
+    const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
+
+    const sub = {
+      sawRunning: created?.conversation?.state?.runState === 'RUN_STATE_RUNNING',
+      sawCancelling: false,
+      pollStartedAtMs: Date.now(),
+      lastActivityAtMs: Date.now(),
+      lastTranscriptBytes: 0,
+      lastStepCount: 0,
+      consecutivePollErrors: 0,
+      transcriptCache: {},
+      subTracker: { lastChildBusyAtMs: 0, parentBytesAtChildBusy: 0, childBytes: new Map() },
+      inFlight: false,
+      done: false,
+    };
+
+    return await new Promise((resolve) => {
+      const finish = (result) => {
+        if (sub.done) return;
+        sub.done = true;
+        if (runState.pollTimer) {
+          clearInterval(runState.pollTimer);
+          runState.pollTimer = null;
+        }
+        runState.cancelSubSession = null;
+        resolve(result);
+      };
+
+      runState.cancelSubSession = () => finish({ ok: false, cancelled: true, conversationId: convId, response: '', error: 'Stopped.' });
+
+      const pollOnce = async () => {
+        if (sub.done || runState.stopped || runState.stopping || runState.finalizing || sub.inFlight) return;
+        sub.inFlight = true;
+        try {
+          const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
+          if (sub.done || runState.stopped || runState.stopping || runState.finalizing) return;
+
+          sub.consecutivePollErrors = 0;
+          const st = conv?.state || conv?.conversation?.state || {};
+          const rs = String(st.runState || '');
+          const progress = readTranscriptProgress(this.config.brainDir, convId, sub.transcriptCache);
+
+          if (progress.steps.length > sub.lastStepCount || progress.byteLength > sub.lastTranscriptBytes) {
+            sub.lastStepCount = progress.steps.length;
+            sub.lastTranscriptBytes = progress.byteLength;
+            sub.lastActivityAtMs = Date.now();
+          }
+
+          const notFullyIdle = Boolean(st.notFullyIdle);
+          const { hasRunningChild, childProgressed } = await this._inspectChildSubagents(
+            convId,
+            sub.subTracker,
+            progress.byteLength,
+          );
+          if (sub.done || runState.stopped || runState.stopping || runState.finalizing) return;
+          if (notFullyIdle || hasRunningChild || childProgressed) {
+            sub.lastActivityAtMs = Date.now();
+          }
+          if (notFullyIdle || hasRunningChild) {
+            sub.sawRunning = true;
+          }
+
+          const now = Date.now();
+          const elapsed = now - sub.pollStartedAtMs;
+          const childWakeGraceMs = Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
+          const inChildWakeGrace =
+            sub.subTracker.lastChildBusyAtMs > 0 &&
+            now - sub.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
+            progress.byteLength <= sub.subTracker.parentBytesAtChildBusy;
+          const childBlocked = notFullyIdle || hasRunningChild || inChildWakeGrace;
+          const stateError = extractStateError(st.error);
+          const settledIdle =
+            rs === 'RUN_STATE_IDLE' &&
+            !childBlocked &&
+            (sub.sawRunning || progress.hasFinalPlanner || Boolean(stateError) || elapsed >= minInitialIdleMs);
+
+          if (settledIdle) {
+            if (stateError) {
+              finish({ ok: false, cancelled: false, conversationId: convId, response: progress.finalResponse, error: stateError });
+              return;
+            }
+            if (sub.sawCancelling && !progress.hasFinalPlanner) {
+              finish({ ok: false, cancelled: true, conversationId: convId, response: progress.finalResponse, error: 'Cancelled inside Antigravity session.' });
+              return;
+            }
+            const response = progress.finalResponse || String(st.summary || '').trim();
+            finish({ ok: true, cancelled: false, conversationId: convId, response, error: null });
+            return;
+          }
+
+          if (rs === 'RUN_STATE_RUNNING') {
+            sub.sawRunning = true;
+          } else if (rs === 'RUN_STATE_CANCELLING') {
+            sub.sawRunning = true;
+            sub.sawCancelling = true;
+          }
+
+          const lastStep = progress.steps[progress.steps.length - 1] || '';
+          const isWaitingOnQueueTool = rs === 'RUN_STATE_RUNNING' && isQueueWaitStep(lastStep);
+          const wallTimedOut = now - sub.pollStartedAtMs > maxWallTimeoutMs;
+          const idleTimedOut = !isWaitingOnQueueTool && now - sub.lastActivityAtMs > idleTimeoutMs;
+          if (wallTimedOut || idleTimedOut) {
+            const cancelRes = await this._cancelRemoteConversation(convId);
+            if (!cancelRes.stopped) this._markLingering(runState.rKey, convId);
+            const reason = wallTimedOut
+              ? `/analise timed out after max wall limit (${maxWallTimeoutSec}s).`
+              : `/analise timed out after ${idleTimeoutSec}s of inactivity.`;
+            finish({ ok: false, cancelled: false, conversationId: convId, response: progress.finalResponse, error: reason });
+            return;
+          }
+        } catch (err) {
+          if (sub.done || runState.stopped || runState.stopping || runState.finalizing) return;
+          sub.consecutivePollErrors += 1;
+          const httpStatus = Number(err?.status) || 0;
+          const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
+          const timedOut =
+            Date.now() - sub.pollStartedAtMs > maxWallTimeoutMs ||
+            Date.now() - sub.lastActivityAtMs > idleTimeoutMs;
+          if (fatalHttp || sub.consecutivePollErrors >= 5 || timedOut) {
+            if (!fatalHttp) {
+              const cancelRes = await this._cancelRemoteConversation(convId);
+              if (!cancelRes.stopped) this._markLingering(runState.rKey, convId);
+            }
+            finish({ ok: false, cancelled: false, conversationId: convId, response: '', error: err?.message || String(err) });
+          }
+        } finally {
+          sub.inFlight = false;
+        }
+      };
+
+      runState.pollTimer = setInterval(() => {
+        void pollOnce();
+      }, this.config.pollIntervalMs || 2000);
+      runState.pollTimer.unref?.();
+      void pollOnce();
+    });
+  }
+
+  async _runCliSubSession({ cycle, round, runState, model, prompt }) {
+    if (runState.stopped) {
+      return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
+    }
+    const args = [
+      '--model',
+      model,
+      '--mode',
+      this.config.agyMode || 'accept-edits',
+      '--disable-slash-commands',
+      '--output-format',
+      'stream-json',
+      '--print-timeout',
+      `${Math.max(1, Math.round(this.config.printTimeoutSec || 600))}s`,
+      '-p',
+      prompt,
+    ];
+    const binSpec = this.config.agyBin || 'agy';
+    const [exe, ...prefixArgs] = Array.isArray(binSpec) ? binSpec : [binSpec];
+    const finalArgs = [...prefixArgs, ...args];
+
+    return await new Promise((resolve) => {
+      let child;
+      try {
+        child = spawn(exe, finalArgs, {
+          cwd: cycle.repo,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env },
+        });
+      } catch (err) {
+        resolve({ ok: false, cancelled: false, conversationId: null, response: '', error: err?.message || String(err) });
+        return;
+      }
+
+      runState.child = child;
+      let stdoutBuf = '';
+      const stderrChunks = [];
+      const textParts = [];
+      let resultObj = null;
+      let convId = null;
+      let settled = false;
+
+      const parseLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let ev;
+        try {
+          ev = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        const cid = ev.conversation_id || ev.init?.conversation_id || ev.step_update?.conversation_id || ev.result?.conversation_id;
+        if (cid && cid !== convId) {
+          convId = String(cid);
+          this.store.setConversationId(cycle.id, convId, round.iteration);
+        }
+        if (ev.event === 'step_update' && ev.step_update?.text_delta) {
+          textParts.push(String(ev.step_update.text_delta));
+        }
+        if (ev.event === 'result' && ev.result) {
+          resultObj = ev.result;
+        }
+      };
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? '';
+        for (const l of lines) parseLine(l);
+      });
+      child.stderr.on('data', (chunk) => {
+        if (stderrChunks.length < 20) stderrChunks.push(chunk.toString('utf8'));
+      });
+
+      const done = (exitCode, spawnErr = null) => {
+        if (settled) return;
+        settled = true;
+        if (stdoutBuf.trim()) parseLine(stdoutBuf);
+        const response = (resultObj?.response || textParts.join('')).trim();
+        if (runState.stopped) {
+          resolve({ ok: false, cancelled: true, conversationId: convId, response, error: 'Stopped by user.' });
+          return;
+        }
+        if (spawnErr) {
+          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: spawnErr.message });
+          return;
+        }
+        if (resultObj && resultObj.status && resultObj.status !== 'SUCCESS') {
+          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: resultObj.error || `agy exited with ${resultObj.status}` });
+          return;
+        }
+        if (exitCode !== 0 && !resultObj) {
+          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: redactSecrets(stderrChunks.join('').trim() || `agy exited with code ${exitCode}`).slice(0, 600) });
+          return;
+        }
+        resolve({ ok: true, cancelled: false, conversationId: convId, response, error: null });
+      };
+
+      child.on('error', (err) => done(1, err));
+      child.on('close', (code) => done(code ?? 1, null));
+    });
+  }
+
+  async _runPostSessionAnalise(cycle, round, runState) {
+    const enabled =
+      (cycle.autoAnalise !== undefined ? cycle.autoAnalise : resolveLiveCycleDefaults(this.config).autoAnalise) !== false;
+    if (!enabled) {
+      return { cancelled: false, analise: null, git: null };
+    }
+
+    let git = await getGitSnapshot(cycle.repo).catch(() => ({
+      isGit: false,
+      branch: null,
+      status: '',
+      diffStat: '',
+      diff: '',
+    }));
+    if (!git.status && !git.diff) {
+      return {
+        cancelled: false,
+        git,
+        analise: { ran: false, skippedReason: 'empty_diff' },
+      };
+    }
+
+    const startedAt = Date.now();
+    const primaryConvId = round.conversationId || cycle.conversationId || null;
+    const restorePrimaryConv = (nextId = primaryConvId) => {
+      if (nextId) {
+        this.store.setConversationId(cycle.id, nextId, round.iteration);
+      }
+    };
+    const snap = await getAnaliseSnapshot(cycle.repo, { maxBytes: 128 * 1024 }).catch(() => ({
+      branch: git.branch,
+      status: git.status,
+      diffStat: git.diffStat,
+      touchedFiles: [],
+      patchText: [git.status, git.diffStat, git.diff].filter(Boolean).join('\n\n'),
+    }));
+
+    const patchPath = path.join(this.store.cyclesDir, `${cycle.id}-r${round.iteration}-analise.patch`);
+    try {
+      fs.mkdirSync(this.store.cyclesDir, { recursive: true });
+      fs.writeFileSync(patchPath, snap.patchText || '', 'utf8');
+    } catch {
+      // non-fatal if patch file cannot be written; diffStat still included in prompt
+    }
+
+    const { guides, uiTouched } = detectAnaliseGuides(snap.touchedFiles);
+    this.store.pushLiveStep(cycle.id, round.iteration, 'Running /analise clean-context review (Neon High)…', {
+      forceFlush: true,
+    });
+
+    if (runState.stopped || runState.stopping) {
+      return { cancelled: true, analise: null, git };
+    }
+
+    const analisePrompt = buildAnalisePrompt({
+      cycle,
+      branch: snap.branch || git.branch,
+      patchPath,
+      diffStat: snap.diffStat || git.diffStat,
+      guides,
+      uiTouched,
+    });
+    const analiseTitle = `[Carbon /analise #${round.iteration}] ${cycle.title}`.slice(0, 140);
+    const reviewRes =
+      runState.backend === 'conversation'
+        ? await this._runConversationSubSession({
+            cycle,
+            round,
+            runState,
+            title: analiseTitle,
+            model: ANALISE_MODEL,
+            prompt: analisePrompt,
+            tags: ['carbon-loop', 'analise', cycle.id],
+          })
+        : await this._runCliSubSession({
+            cycle,
+            round,
+            runState,
+            model: ANALISE_MODEL,
+            prompt: analisePrompt,
+          });
+
+    if (runState.stopped || runState.stopping || reviewRes.cancelled) {
+      return { cancelled: true, analise: null, git };
+    }
+
+    if (!reviewRes.ok) {
+      restorePrimaryConv();
+      this.store.pushLiveStep(cycle.id, round.iteration, `/analise failed: ${reviewRes.error || 'unknown error'}`, {
+        forceFlush: true,
+      });
+      return {
+        cancelled: false,
+        git,
+        analise: {
+          ran: true,
+          status: 'failed',
+          passed: false,
+          verdict: 'error',
+          report: reviewRes.response || '',
+          fixApplied: false,
+          fixSummary: '',
+          conversationId: reviewRes.conversationId || null,
+          durationMs: Date.now() - startedAt,
+          error: reviewRes.error || '/analise failed',
+        },
+      };
+    }
+
+    const analiseReport = String(reviewRes.response || '').trim();
+    const passed = ANALISE_APPROVED_RE.test(analiseReport);
+    if (passed) {
+      restorePrimaryConv();
+      this.store.pushLiveStep(cycle.id, round.iteration, '/analise approved (0 findings)', { forceFlush: true });
+      return {
+        cancelled: false,
+        git,
+        analise: {
+          ran: true,
+          status: 'completed',
+          passed: true,
+          verdict: 'approved',
+          report: analiseReport,
+          fixApplied: false,
+          fixSummary: '',
+          conversationId: reviewRes.conversationId || null,
+          durationMs: Date.now() - startedAt,
+        },
+      };
+    }
+
+    this.store.pushLiveStep(cycle.id, round.iteration, '/analise found issues — running single /analise-fix pass…', {
+      forceFlush: true,
+    });
+    const fixPrompt = buildAnaliseFixPrompt({ cycle, analiseReport });
+    const fixTitle = `[Carbon /analise-fix #${round.iteration}] ${cycle.title}`.slice(0, 140);
+    const fixModel = cycle.executorModel || ANALISE_MODEL;
+    const fixRes =
+      runState.backend === 'conversation'
+        ? await this._runConversationSubSession({
+            cycle,
+            round,
+            runState,
+            title: fixTitle,
+            model: fixModel,
+            prompt: fixPrompt,
+            tags: ['carbon-loop', 'analise-fix', cycle.id],
+          })
+        : await this._runCliSubSession({
+            cycle,
+            round,
+            runState,
+            model: fixModel,
+            prompt: fixPrompt,
+          });
+
+    if (runState.stopped || runState.stopping || fixRes.cancelled) {
+      return { cancelled: true, analise: null, git };
+    }
+
+    git = await getGitSnapshot(cycle.repo).catch(() => git);
+
+    if (!fixRes.ok) {
+      restorePrimaryConv();
+      this.store.pushLiveStep(cycle.id, round.iteration, `/analise-fix failed: ${fixRes.error || 'unknown error'}`, {
+        forceFlush: true,
+      });
+      return {
+        cancelled: false,
+        git,
+        analise: {
+          ran: true,
+          status: 'failed',
+          passed: false,
+          verdict: 'fix_failed',
+          report: analiseReport,
+          fixApplied: false,
+          fixSummary: fixRes.response || '',
+          conversationId: reviewRes.conversationId || null,
+          fixConversationId: fixRes.conversationId || null,
+          durationMs: Date.now() - startedAt,
+          error: fixRes.error || '/analise-fix failed',
+        },
+      };
+    }
+
+    restorePrimaryConv(fixRes.conversationId || primaryConvId);
+    this.store.pushLiveStep(cycle.id, round.iteration, '/analise-fix completed', { forceFlush: true });
+    return {
+      cancelled: false,
+      git,
+      analise: {
+        ran: true,
+        status: 'completed',
+        passed: false,
+        verdict: 'fixed',
+        report: analiseReport,
+        fixApplied: true,
+        fixSummary: String(fixRes.response || '').trim(),
+        conversationId: reviewRes.conversationId || null,
+        fixConversationId: fixRes.conversationId || null,
+        durationMs: Date.now() - startedAt,
+      },
+    };
+  }
+
   applyControl(cycleId, action) {
     const norm = String(action || '').trim().toLowerCase();
     if (norm === 'clear') {
       const res = this.store.clearTerminalCycles();
+      for (const cid of [...this.pausedCycles]) {
+        if (!this.store.getCycle(cid)) this.pausedCycles.delete(cid);
+      }
       return { ok: true, action: 'clear', ...res };
     }
     const cycle = this.store.getCycle(cycleId);
@@ -1047,7 +2009,8 @@ export class LoopExecutor extends EventEmitter {
   }
 
   async waitForCycle(cycleId, waitSeconds = 20) {
-    const clamped = Math.max(0, Math.min(25, Number(waitSeconds) || 0));
+    const num = Number(waitSeconds);
+    const clamped = Number.isFinite(num) ? Math.max(0, Math.min(45, num)) : 20;
     if (clamped === 0 || !this.activeRuns.has(cycleId)) {
       return this.store.getCycle(cycleId);
     }
@@ -1077,9 +2040,15 @@ export class LoopExecutor extends EventEmitter {
     for (const [cycleId, run] of [...this.activeRuns.entries()]) {
       run.stopped = true;
       run.stopping = true;
+      run.finalizing = true;
       if (run.pollTimer) {
         clearInterval(run.pollTimer);
         run.pollTimer = null;
+      }
+      if (typeof run.cancelSubSession === 'function') {
+        const wake = run.cancelSubSession;
+        run.cancelSubSession = null;
+        wake();
       }
       if (run.child) killProcessTree(run.child);
       this.store.finishRound(cycleId, run.iteration, {

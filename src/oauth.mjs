@@ -7,6 +7,9 @@ import { stripBom } from './config.mjs';
 const CODE_TTL_MS = 5 * 60 * 1000;
 const TOKEN_TTL_SEC = 24 * 3600;
 const REFRESH_TTL_MS = 30 * 24 * 3600 * 1000;
+const MAX_CLIENTS = 50;
+const MAX_FAILED_PAIRING_ATTEMPTS = 10;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 function base64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -44,11 +47,13 @@ function generatePairingCode() {
 }
 
 export class OAuth2Server {
-  constructor({ dataDir, getBaseUrl }) {
+  constructor({ dataDir, getBaseUrl, onPairingCodeRotated = null }) {
     this.dataDir = path.resolve(dataDir);
     this.getBaseUrl = getBaseUrl;
+    this.onPairingCodeRotated = onPairingCodeRotated;
     this.authStatePath = path.join(this.dataDir, 'oauth.json');
     this.pairingCode = generatePairingCode();
+    this.failedPairingAttempts = 0;
 
     const saved = this._loadSaved();
     this.secret = saved.secret || crypto.randomBytes(32).toString('hex');
@@ -83,11 +88,15 @@ export class OAuth2Server {
 
   _persist() {
     this._pruneExpired();
-    writeJsonAtomic(this.authStatePath, {
-      secret: this.secret,
-      clients: Object.fromEntries(this.clients.entries()),
-      refreshTokens: Object.fromEntries(this.refreshTokens.entries()),
-    });
+    writeJsonAtomic(
+      this.authStatePath,
+      {
+        secret: this.secret,
+        clients: Object.fromEntries(this.clients.entries()),
+        refreshTokens: Object.fromEntries(this.refreshTokens.entries()),
+      },
+      { mode: 0o600 },
+    );
   }
 
   getProtectedResourceMetadata(req) {
@@ -136,12 +145,18 @@ export class OAuth2Server {
       token_endpoint_auth_method: 'none',
       created_at: Date.now(),
     };
+    while (this.clients.size >= MAX_CLIENTS) {
+      const oldestKey = this.clients.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.clients.delete(oldestKey);
+    }
     this.clients.set(clientId, record);
     this._persist();
     return record;
   }
 
   renderAuthorizePage(query, errorMsg = '') {
+    this._pruneExpired();
     const clientId = String(query.get('client_id') || '');
     const redirectUri = String(query.get('redirect_uri') || '');
     const state = String(query.get('state') || '');
@@ -218,8 +233,24 @@ export class OAuth2Server {
       return { status: 400, html: '<h1>Invalid client_id or redirect_uri</h1>' };
     }
     if (!timingSafeEqualStr(submitted, this.pairingCode)) {
+      this.failedPairingAttempts += 1;
+      if (this.failedPairingAttempts >= MAX_FAILED_PAIRING_ATTEMPTS) {
+        this.pairingCode = generatePairingCode();
+        this.failedPairingAttempts = 0;
+        try {
+          this.onPairingCodeRotated?.(this.pairingCode);
+        } catch {
+          // non-fatal
+        }
+        const page = this.renderAuthorizePage(
+          params,
+          'Too many failed pairing attempts. The pairing code has been rotated; check your local AGY Orchestrator monitor.',
+        );
+        return { status: 429, html: page.html };
+      }
       return this.renderAuthorizePage(params, 'Invalid pairing code.');
     }
+    this.failedPairingAttempts = 0;
 
     const code = base64url(crypto.randomBytes(24));
     this.authCodes.set(code, {
@@ -249,6 +280,9 @@ export class OAuth2Server {
       }
       if (rec.clientId !== clientId || rec.redirectUri !== redirectUri) {
         return { status: 400, json: { error: 'invalid_grant', error_description: 'Client or redirect mismatch.' } };
+      }
+      if (!PKCE_VERIFIER_RE.test(codeVerifier)) {
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'Invalid PKCE code_verifier format.' } };
       }
       const computed = sha256Base64url(codeVerifier);
       if (!timingSafeEqualStr(computed, rec.codeChallenge)) {

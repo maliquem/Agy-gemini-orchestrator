@@ -1,27 +1,39 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
-import { loadConfig, getOrchestratorDataDir } from './config.mjs';
+import { isPidAlive, loadConfig, getOrchestratorDataDir, stripBom } from './config.mjs';
 import { OrchestratorStore } from './store.mjs';
 import { LoopExecutor } from './executor.mjs';
 import { createMcpDispatcher } from './mcp.mjs';
 import { createOrchestratorHttpServer } from './http_server.mjs';
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = argv.slice(2);
   const cmd = args[0] && !args[0].startsWith('-') ? args.shift() : 'serve';
   const opts = {};
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--port' && args[i + 1]) opts.port = Number(args[++i]);
-    else if (a === '--host' && args[i + 1]) opts.host = args[++i];
-    else if (a === '--public-url' && args[i + 1]) opts.publicUrl = args[++i];
-    else if (a === '--repos' && args[i + 1]) opts.allowedRepos = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    else if (a === '--executor' && args[i + 1]) opts.defaultExecutor = args[++i];
-    else if (a === '--max-iterations' && args[i + 1]) opts.maxIterations = Number(args[++i]);
-    else if (a === '--backend' && args[i + 1]) opts.executionBackend = args[++i];
-    else if (a === '--agy-bin' && args[i + 1]) opts.agyBin = args[++i];
+    const needVal = () => {
+      if (i + 1 >= args.length) {
+        throw new Error(`Missing value for flag ${a}`);
+      }
+      return args[++i];
+    };
+    if (a === '--port') opts.port = Number(needVal());
+    else if (a === '--host') opts.host = needVal();
+    else if (a === '--public-url') opts.publicUrl = needVal();
+    else if (a === '--repos') opts.allowedRepos = needVal().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--exclude-repos') opts.excludedRepos = needVal().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--executor') opts.defaultExecutor = needVal();
+    else if (a === '--max-iterations') opts.maxIterations = Number(needVal());
+    else if (a === '--backend') opts.executionBackend = needVal();
+    else if (a === '--agy-bin') opts.agyBin = needVal();
     else if (a === '--no-auth') opts.noAuth = true;
+    else if (a === '--no-analise') opts.autoAnalise = false;
     else if (a === '-h' || a === '--help') return { cmd: 'help', opts };
+    else if (a.startsWith('-')) throw new Error(`Unknown flag: ${a}`);
+    else throw new Error(`Unexpected argument: ${a}`);
   }
   return { cmd, opts };
 }
@@ -40,16 +52,39 @@ Options:
   --host <addr>          Listen host (default: 127.0.0.1)
   --public-url <url>     External HTTPS URL (e.g. https://my-pc.ts.net)
   --repos <a,b>          Comma-separated allowed repository paths
-  --executor <alias>     Default executor (neon|neon-high|hydrogen|hydrogen-high)
+  --exclude-repos <a,b>  Comma-separated repository paths or names to exclude
+  --executor <alias>     Default Pareto executor (hydrogen-medium|hydrogen-high|neon-high)
+                         - hydrogen-medium (Hydrogen Mid): reads, docs, simple UI, 1-2 file fixes
+                         - hydrogen-high (Hydrogen High): multi-file features, parsers, tests, CLI, refactors
+                         - neon-high (Neon High): critical systems (recomp/Vulkan/C++/Rust/OAuth/root-cause/analise)
   --max-iterations <1-5> Max execute/fix rounds per cycle (default: 3)
   --backend <mode>       Execution backend: auto|conversation|cli (default: auto)
+  --no-analise           Disable automatic /analise post-session review (default: enabled)
   --no-auth              Disable OAuth ONLY for local 127.0.0.1 testing
 `);
+}
+
+function assertNoOtherRunningInstance(serverPath) {
+  if (!fs.existsSync(serverPath)) return;
+  let existing;
+  try {
+    existing = JSON.parse(stripBom(fs.readFileSync(serverPath, 'utf8')));
+  } catch {
+    return;
+  }
+  const existingPid = Number(existing?.pid);
+  if (Number.isInteger(existingPid) && existingPid > 0 && existingPid !== process.pid && isPidAlive(existingPid)) {
+    throw new Error(
+      `AGY Gemini Orchestrator is already running (PID ${existingPid} on ${existing.host || '127.0.0.1'}:${existing.port ?? '?'}). Stop it before starting a new instance.`,
+    );
+  }
 }
 
 async function runServe(opts) {
   const config = loadConfig(opts);
   const store = new OrchestratorStore(getOrchestratorDataDir());
+  assertNoOtherRunningInstance(store.serverPath);
+
   const executor = new LoopExecutor({ store, config });
   const reconciled = await executor.reconcileStartupState();
   if (reconciled.length > 0) {
@@ -69,23 +104,32 @@ async function runServe(opts) {
   const localUrl = `http://${config.host}:${actualPort}`;
   const mcpUrl = `${config.publicUrl || localUrl}/mcp`;
 
-  const execBackend = executor.hasConversationService() ? 'conversation' : 'cli';
+  const orchestratorDir = path.resolve(import.meta.dirname, '..');
   const serverInfo = {
+    startedAt: new Date().toISOString(),
     host: config.host,
     port: actualPort,
     publicUrl: config.publicUrl,
     pairingCode: config.noAuth ? '' : oauth.pairingCode,
     allowedRepos: config.allowedRepos,
     noAuth: config.noAuth,
-    execBackend,
-    orchestratorDir: process.cwd(),
+    execBackend: executor.hasConversationService() ? 'conversation' : 'cli',
+    orchestratorDir,
   };
 
-  store.writeServerInfo(serverInfo);
-
-  const heartbeat = setInterval(() => {
+  const refreshServerInfo = () => {
+    serverInfo.execBackend = executor.hasConversationService() ? 'conversation' : 'cli';
+    serverInfo.pairingCode = config.noAuth ? '' : oauth.pairingCode;
     store.writeServerInfo(serverInfo);
-  }, 15_000);
+  };
+
+  oauth.onPairingCodeRotated = () => {
+    refreshServerInfo();
+  };
+
+  refreshServerInfo();
+
+  const heartbeat = setInterval(refreshServerInfo, 15_000);
   heartbeat.unref?.();
 
   console.log(`AGY Gemini Orchestrator listening on ${localUrl}`);
@@ -96,6 +140,7 @@ async function runServe(opts) {
     console.log(`Auth         : DISABLED (loopback test mode only)`);
   }
   console.log(`Default exec : ${config.defaultExecutor} (max ${config.maxIterations} rounds)`);
+  console.log(`Auto /analise: ${config.autoAnalise ? 'enabled (Neon High clean-context gate)' : 'disabled'}`);
   const backendLabel = executor.hasConversationService()
     ? `Antigravity UI (ConversationService @ ${config.lsAddress})`
     : config.executionBackend === 'conversation'
@@ -167,23 +212,42 @@ function runStatus() {
   }
 }
 
-const { cmd, opts } = parseArgs(process.argv);
-if (cmd === 'help') {
-  printHelp();
-} else if (cmd === 'serve') {
-  runServe(opts).catch((err) => {
+function isMainModule() {
+  if (!process.argv[1] || !import.meta.filename) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+  }
+}
+
+if (isMainModule()) {
+  let parsed;
+  try {
+    parsed = parseArgs(process.argv);
+  } catch (err) {
     console.error(err?.message || err);
+    printHelp();
     process.exit(1);
-  });
-} else if (cmd === 'stdio') {
-  runStdio(opts).catch((err) => {
-    console.error(err?.message || err);
+  }
+  const { cmd, opts } = parsed;
+  if (cmd === 'help') {
+    printHelp();
+  } else if (cmd === 'serve') {
+    runServe(opts).catch((err) => {
+      console.error(err?.message || err);
+      process.exit(1);
+    });
+  } else if (cmd === 'stdio') {
+    runStdio(opts).catch((err) => {
+      console.error(err?.message || err);
+      process.exit(1);
+    });
+  } else if (cmd === 'status') {
+    runStatus();
+  } else {
+    console.error(`Unknown command: ${cmd}`);
+    printHelp();
     process.exit(1);
-  });
-} else if (cmd === 'status') {
-  runStatus();
-} else {
-  console.error(`Unknown command: ${cmd}`);
-  printHelp();
-  process.exit(1);
+  }
 }

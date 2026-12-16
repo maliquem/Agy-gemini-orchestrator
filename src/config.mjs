@@ -2,17 +2,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const MODEL_ALIASES = Object.freeze({
-  neon: 'gemini-4-neon-high',
-  'neon-low': 'gemini-4-neon-low',
-  'neon-medium': 'gemini-4-neon-medium',
-  'neon-high': 'gemini-4-neon-high',
-  'neon-xhigh': 'gemini-4-neon-xhigh',
-  hydrogen: 'gemini-4-hydrogen-high',
-  'hydrogen-low': 'gemini-4-hydrogen-low',
+export const PARETO_EXECUTOR_ALIASES = Object.freeze({
+  'hydrogen-mid': 'gemini-4-hydrogen-medium',
   'hydrogen-medium': 'gemini-4-hydrogen-medium',
   'hydrogen-high': 'gemini-4-hydrogen-high',
-  'hydrogen-xhigh': 'gemini-4-hydrogen-xhigh',
+  'neon-high': 'gemini-4-neon-high',
+});
+
+export const MODEL_ALIASES = Object.freeze({
+  // 3 Pareto-optimal combinations (Hydrogen Mid, Hydrogen High, Neon High)
+  'hydrogen-mid': 'gemini-4-hydrogen-medium',
+  'hydrogen-med': 'gemini-4-hydrogen-medium',
+  'hydrogen-medium': 'gemini-4-hydrogen-medium',
+  'hydrogen-low': 'gemini-4-hydrogen-medium',
+  'neon-low': 'gemini-4-hydrogen-medium',
+  hydrogen: 'gemini-4-hydrogen-high',
+  'hydrogen-high': 'gemini-4-hydrogen-high',
+  'hydrogen-xhigh': 'gemini-4-hydrogen-high',
+  'neon-mid': 'gemini-4-hydrogen-high',
+  'neon-medium': 'gemini-4-hydrogen-high',
+  neon: 'gemini-4-neon-high',
+  'neon-high': 'gemini-4-neon-high',
+  'neon-xhigh': 'gemini-4-neon-high',
+  // Explicit-only non-default aliases
   carbon: 'gemini-4-carbon-high',
   'carbon-low': 'gemini-4-carbon-low',
   'carbon-medium': 'gemini-4-carbon-medium',
@@ -27,6 +39,16 @@ export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES));
 
 export function stripBom(text) {
   return String(text ?? '').replace(/^\uFEFF/, '');
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
 }
 
 export function getToolkitDataDir() {
@@ -44,6 +66,31 @@ export function getConfigPath() {
   return path.join(getOrchestratorDataDir(), 'config.json');
 }
 
+export function getLsBridgePath(dataDir = getOrchestratorDataDir()) {
+  return path.join(path.resolve(dataDir), 'ls-bridge.json');
+}
+
+export function readLsBridge(dataDir = getOrchestratorDataDir()) {
+  const bridgePath = getLsBridgePath(dataDir);
+  if (!fs.existsSync(bridgePath)) return null;
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(bridgePath, 'utf8')));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const lsAddress = typeof parsed.lsAddress === 'string' ? parsed.lsAddress.trim() : '';
+    const csrfToken = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
+    if (!lsAddress || !csrfToken) return null;
+    return {
+      lsAddress,
+      csrfToken,
+      projectId: String(parsed.projectId || ''),
+      pid: Number(parsed.pid) || null,
+      updatedAt: String(parsed.updatedAt || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function getActivityLogPath() {
   if (process.env.AGY_TOOLKIT_ACTIVITY_LOG) return path.resolve(process.env.AGY_TOOLKIT_ACTIVITY_LOG);
   return path.join(getToolkitDataDir(), 'activity.jsonl');
@@ -56,8 +103,8 @@ export function resolveExecutorModel(input, effort = '') {
     throw new Error(`Unsupported effort "${effort}". Use one of: ${[...VALID_EFFORTS].join(', ')}`);
   }
   if (eff) {
-    // Allow combining base family (neon/hydrogen/carbon or full model ID) with explicit effort
-    const familyMatch = raw.match(/^(?:gemini-4-)?(neon|hydrogen|carbon)(?:-(?:low|medium|high|xhigh))?$/);
+    // Combine base family (neon/hydrogen/carbon or full model ID) with explicit effort onto Pareto tiers
+    const familyMatch = raw.match(/^(?:gemini-4-)?(neon|hydrogen|carbon)(?:-(?:low|med|mid|medium|high|xhigh))?$/);
     if (familyMatch) {
       const combined = `${familyMatch[1]}-${eff}`;
       if (MODEL_ALIASES[combined]) return MODEL_ALIASES[combined];
@@ -65,9 +112,12 @@ export function resolveExecutorModel(input, effort = '') {
     }
   }
   if (MODEL_ALIASES[raw]) return MODEL_ALIASES[raw];
+  if (raw.startsWith('gemini-4-') && MODEL_ALIASES[raw.slice('gemini-4-'.length)]) {
+    return MODEL_ALIASES[raw.slice('gemini-4-'.length)];
+  }
   if (ALLOWED_EXECUTOR_MODELS.has(raw)) return raw;
   throw new Error(
-    `Unsupported executor model "${input}". Use one of: ${Object.keys(MODEL_ALIASES).join(', ')}`,
+    `Unsupported executor model "${input}". Use one of: ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')}`,
   );
 }
 
@@ -106,17 +156,35 @@ export function discoverAntigravityProjectMap(homeDir = os.homedir()) {
   return map;
 }
 
+function normComparePath(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 export function discoverAntigravityProjects(homeDir = os.homedir()) {
   const map = discoverAntigravityProjectMap(homeDir);
   const seen = new Set();
   const out = [];
   for (const x of map.values()) {
-    const k = process.platform === 'win32' ? x.folderPath.toLowerCase() : x.folderPath;
+    const k = normComparePath(x.folderPath);
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(x.folderPath);
   }
-  return out.sort();
+  const homeKey = normComparePath(homeDir);
+  const entries = out.map((dir) => ({ dir, resolved: path.resolve(dir), key: normComparePath(dir) }));
+  return entries
+    .filter(({ resolved, key }) => {
+      if (normComparePath(path.parse(resolved).root) === key || key === homeKey) return false;
+      if (!fs.existsSync(path.join(resolved, '.git'))) {
+        const prefix = key.endsWith(path.sep) ? key : key + path.sep;
+        const isStrictAncestor = entries.some((other) => other.key !== key && other.key.startsWith(prefix));
+        if (isStrictAncestor) return false;
+      }
+      return true;
+    })
+    .map((x) => x.dir)
+    .sort();
 }
 
 export function resolveProjectIdForRepo(repoPath, projectMap = null) {
@@ -164,10 +232,58 @@ function dedupeExistingPaths(paths) {
   return out;
 }
 
+function parseExcludeList(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s ?? '').trim()).filter(Boolean);
+  }
+  return String(raw)
+    .split(path.delimiter)
+    .flatMap((part) => part.split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function filterExcludedRepos(repos, excludedRepos) {
+  if (!excludedRepos.length) return repos;
+  const exPathKeys = new Set();
+  const exBaseNames = new Set();
+  for (const item of excludedRepos) {
+    exPathKeys.add(normComparePath(item));
+    if (!item.includes('/') && !item.includes('\\')) {
+      exBaseNames.add(process.platform === 'win32' ? item.toLowerCase() : item);
+    }
+  }
+  return repos.filter((repoPath) => {
+    const key = normComparePath(repoPath);
+    if (exPathKeys.has(key)) return false;
+    try {
+      const realKey = normComparePath(fs.realpathSync(repoPath));
+      if (exPathKeys.has(realKey)) return false;
+    } catch {
+      // ignore realpath errors
+    }
+    const base = path.basename(repoPath);
+    const baseKey = process.platform === 'win32' ? base.toLowerCase() : base;
+    if (exBaseNames.has(baseKey)) return false;
+    return true;
+  });
+}
+
+function parseBoolOption(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  const s = String(val).trim().toLowerCase();
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  return undefined;
+}
+
 export function loadConfig(overrides = {}) {
   const cfgPath = getConfigPath();
   let fileCfg = {};
-  if (fs.existsSync(cfgPath)) {
+  if (overrides.ignoreConfigFile !== true && fs.existsSync(cfgPath)) {
     try {
       const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -192,7 +308,12 @@ export function loadConfig(overrides = {}) {
   if (explicitRepos && deduped.length === 0) {
     throw new Error(`None of the specified --repos paths exist: ${overrides.allowedRepos.join(', ')}`);
   }
-  allowedRepos = deduped;
+  const excludedRepos = [
+    ...parseExcludeList(fileCfg.excludedRepos),
+    ...parseExcludeList(process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS),
+    ...parseExcludeList(overrides.excludedRepos),
+  ];
+  allowedRepos = filterExcludedRepos(deduped, excludedRepos);
 
   const host = String(overrides.host || process.env.AGY_ORCHESTRATOR_HOST || fileCfg.host || '127.0.0.1');
   const rawPort = overrides.port ?? process.env.AGY_ORCHESTRATOR_PORT ?? fileCfg.port ?? 4877;
@@ -202,7 +323,9 @@ export function loadConfig(overrides = {}) {
   }
 
   const publicUrl = String(overrides.publicUrl || process.env.AGY_ORCHESTRATOR_PUBLIC_URL || fileCfg.publicUrl || '').replace(/\/+$/, '');
+  const explicitDefaultExecutor = overrides.defaultExecutor !== undefined;
   const defaultExecutor = resolveExecutorModel(overrides.defaultExecutor || fileCfg.defaultExecutor || 'neon');
+  const explicitMaxIterations = overrides.maxIterations !== undefined;
   const rawMaxIter = overrides.maxIterations ?? fileCfg.maxIterations ?? 3;
   const maxIterNum = Number(rawMaxIter);
   if (!Number.isInteger(maxIterNum) || maxIterNum < 1 || maxIterNum > 5) {
@@ -259,8 +382,25 @@ export function loadConfig(overrides = {}) {
   if (!['auto', 'conversation', 'cli'].includes(rawBackend)) {
     throw new Error(`Invalid executionBackend "${rawBackend}". Use auto, conversation, or cli.`);
   }
-  const lsAddress = String(overrides.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? '').trim();
-  const csrfToken = String(overrides.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
+  const explicitLsAddress = overrides.lsAddress !== undefined;
+  let lsAddress = String(overrides.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? fileCfg.lsAddress ?? '').trim();
+  let csrfToken = String(overrides.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? fileCfg.csrfToken ?? '').trim();
+  if ((!lsAddress || !csrfToken) && !explicitLsAddress && !overrides.ignoreLsBridge) {
+    const bridge = readLsBridge(overrides.dataDir);
+    if (bridge) {
+      if (!lsAddress) lsAddress = bridge.lsAddress;
+      if (!csrfToken) csrfToken = bridge.csrfToken;
+    }
+  }
+  const trustProxy = Boolean(overrides.trustProxy ?? fileCfg.trustProxy ?? false);
+  const explicitAutoAnalise =
+    parseBoolOption(overrides.autoAnalise) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_ANALISE) !== undefined;
+  const autoAnalise =
+    parseBoolOption(overrides.autoAnalise) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_ANALISE) ??
+    parseBoolOption(fileCfg.autoAnalise) ??
+    true;
   const brainDir = path.resolve(
     String(overrides.brainDir ?? process.env.AGY_BRAIN_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain')),
   );
@@ -276,6 +416,7 @@ export function loadConfig(overrides = {}) {
     port,
     publicUrl,
     allowedRepos,
+    excludedRepos,
     defaultExecutor,
     maxIterations,
     agyBin,
@@ -285,11 +426,70 @@ export function loadConfig(overrides = {}) {
     maxWallTimeoutSec,
     cancelDrainMs,
     noAuth,
+    trustProxy,
+    autoAnalise,
+    ignoreConfigFile: overrides.ignoreConfigFile === true,
+    explicitDefaultExecutor,
+    explicitAutoAnalise,
+    explicitMaxIterations,
     executionBackend: rawBackend,
     lsAddress,
     csrfToken,
+    explicitLsAddress,
     brainDir,
     pollIntervalMs,
     projectMap,
   };
+}
+
+export function resolveLiveCycleDefaults(config = {}) {
+  let defaultExecutor = config.defaultExecutor || resolveExecutorModel('neon');
+  let autoAnalise = config.autoAnalise !== undefined ? Boolean(config.autoAnalise) : true;
+  let maxIterations = Number.isInteger(config.maxIterations) ? config.maxIterations : 3;
+
+  if (config.ignoreConfigFile === true) {
+    return { defaultExecutor, autoAnalise, maxIterations };
+  }
+
+  const cfgPath = getConfigPath();
+  if (!fs.existsSync(cfgPath)) {
+    return { defaultExecutor, autoAnalise, maxIterations };
+  }
+
+  let fileCfg = null;
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      fileCfg = parsed;
+    }
+  } catch {
+    return { defaultExecutor, autoAnalise, maxIterations };
+  }
+  if (!fileCfg) {
+    return { defaultExecutor, autoAnalise, maxIterations };
+  }
+
+  if (!config.explicitDefaultExecutor && fileCfg.defaultExecutor) {
+    try {
+      defaultExecutor = resolveExecutorModel(fileCfg.defaultExecutor);
+    } catch {
+      // ignore invalid defaultExecutor in config.json
+    }
+  }
+
+  if (!config.explicitAutoAnalise) {
+    const parsedAuto = parseBoolOption(fileCfg.autoAnalise);
+    if (parsedAuto !== undefined) {
+      autoAnalise = parsedAuto;
+    }
+  }
+
+  if (!config.explicitMaxIterations && fileCfg.maxIterations !== undefined) {
+    const n = Number(fileCfg.maxIterations);
+    if (Number.isInteger(n) && n >= 1 && n <= 5) {
+      maxIterations = n;
+    }
+  }
+
+  return { defaultExecutor, autoAnalise, maxIterations };
 }

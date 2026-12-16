@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -16,9 +17,19 @@ const SKIP_DIRS = new Set([
   '.venv',
   '__pycache__',
   '.next',
+  '.cache',
+  'out',
+  'coverage',
+  '.vs',
+  'bin',
+  'obj',
+  '.turbo',
+  '.pytest_cache',
 ]);
 
 const SECRET_FILE_RE = /(?:^|[\\/])(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|credentials\.json|service[-_]?account.*\.json|.*\.pem|.*\.key|.*\.p12|.*\.pfx|cookie\.txt|session_state\.json)$/i;
+const LOCKFILE_RE = /(?:^|[\\/])(?:package-lock\.json|Cargo\.lock|pnpm-lock\.yaml|yarn\.lock)$/i;
+const ANALISE_NOISE_DIR_RE = /(?:^|[\\/])(?:build[^\\/]*|target|_deps|vendor|third_party|dist|node_modules|out|\.next|coverage)[\\/]/i;
 
 const MAX_READ_BYTES = 32 * 1024;
 const MAX_READ_LINES = 400;
@@ -226,110 +237,181 @@ export function readRepoFile(repoRoot, relPath, startLine = 1, endLine = null) {
   };
 }
 
+function getRgCandidates() {
+  const candidates = ['rg'];
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const wingetRg = path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'rg.exe');
+    if (fs.existsSync(wingetRg)) candidates.push(wingetRg);
+  }
+  return candidates;
+}
+
 export async function searchRepoCode(repoRoot, query, maxMatches = 60) {
   const q = String(query || '').trim();
   if (!q) throw new Error('Search query cannot be empty.');
   const limit = Math.max(1, Math.min(150, Number(maxMatches) || 60));
   const realRoot = fs.realpathSync(repoRoot);
 
-  // Prefer ripgrep if available; fall back to bounded JS scan
-  try {
-    const { stdout } = await execFileAsync(
-      'rg',
-      [
-        '--no-heading',
-        '--line-number',
-        '--color',
-        'never',
-        '--max-count',
-        '10',
-        '--glob',
-        '!.git/**',
-        '--glob',
-        '!node_modules/**',
-        '--glob',
-        '!.env*',
-        '--glob',
-        '!*.pem',
-        '--glob',
-        '!*.key',
-        '--glob',
-        '!*.p12',
-        '--glob',
-        '!*.pfx',
-        '--glob',
-        '!credentials.json',
-        '--glob',
-        '!*service*account*.json',
-        '--glob',
-        '!id_rsa*',
-        '--glob',
-        '!id_ed25519*',
-        '--glob',
-        '!cookie.txt',
-        '--glob',
-        '!session_state.json',
-        '--',
-        q,
-        realRoot,
-      ],
-      { cwd: realRoot, windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 },
-    );
-    const lines = stdout
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const rel = line.startsWith(realRoot) ? line.slice(realRoot.length + 1) : line;
-        return rel.replace(/\\/g, '/');
-      })
-      .filter((relLine) => {
-        const colonIdx = relLine.indexOf(':');
-        const relFile = colonIdx > 0 ? relLine.slice(0, colonIdx) : relLine;
-        return !SECRET_FILE_RE.test(relFile);
+  // Prefer ripgrep if available (PATH or WinGet link on Windows); fall back to bounded JS scan
+  const rgArgs = [
+    '--no-heading',
+    '--line-number',
+    '--color',
+    'never',
+    '--max-count',
+    '10',
+    '--glob',
+    '!.git/**',
+    '--glob',
+    '!node_modules/**',
+    '--glob',
+    '!.env*',
+    '--glob',
+    '!*.pem',
+    '--glob',
+    '!*.key',
+    '--glob',
+    '!*.p12',
+    '--glob',
+    '!*.pfx',
+    '--glob',
+    '!credentials.json',
+    '--glob',
+    '!*service*account*.json',
+    '--glob',
+    '!id_rsa*',
+    '--glob',
+    '!id_ed25519*',
+    '--glob',
+    '!cookie.txt',
+    '--glob',
+    '!session_state.json',
+    '--',
+    q,
+    realRoot,
+  ];
+  for (const rgBin of getRgCandidates()) {
+    try {
+      const { stdout } = await execFileAsync(rgBin, rgArgs, {
+        cwd: realRoot,
+        windowsHide: true,
+        timeout: 10_000,
+        maxBuffer: 1024 * 1024,
       });
-    const matches = lines.slice(0, limit).map((line) => redactSecrets(line));
-    return { query: q, count: matches.length, truncated: lines.length > limit, matches };
-  } catch (err) {
-    if (err?.code === 1) {
-      return { query: q, count: 0, truncated: false, matches: [] };
-    }
-    // Fallback JS search when rg is not installed
-    const { files } = listRepoFiles(realRoot, '', 400);
-    const needle = q.toLowerCase();
-    const matches = [];
-    for (const rel of files) {
-      if (matches.length >= limit) break;
-      try {
-        const full = path.join(realRoot, rel);
-        const st = fs.statSync(full);
-        if (st.size > 512 * 1024) continue;
-        const text = fs.readFileSync(full, 'utf8');
-        if (text.includes('\0')) continue;
-        const lines = text.split(/\r?\n/);
-        for (let i = 0; i < lines.length && matches.length < limit; i++) {
-          if (lines[i].toLowerCase().includes(needle)) {
-            matches.push(`${rel}:${i + 1}:${redactSecrets(lines[i].trim().slice(0, 180))}`);
-          }
-        }
-      } catch {
-        // skip unreadable file
+      const lines = stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const rel = line.startsWith(realRoot) ? line.slice(realRoot.length + 1) : line;
+          return rel.replace(/\\/g, '/');
+        })
+        .filter((relLine) => {
+          const colonIdx = relLine.indexOf(':');
+          const relFile = colonIdx > 0 ? relLine.slice(0, colonIdx) : relLine;
+          return !SECRET_FILE_RE.test(relFile);
+        });
+      const matches = lines.slice(0, limit).map((line) => redactSecrets(line));
+      return { query: q, count: matches.length, truncated: lines.length > limit, matches };
+    } catch (err) {
+      if (err?.code === 1) {
+        return { query: q, count: 0, truncated: false, matches: [] };
       }
+      if (err?.code === 'ENOENT') continue;
+      break;
     }
-    return { query: q, count: matches.length, truncated: matches.length >= limit, matches };
   }
+
+  // Fallback JS search when rg is not installed
+  const { files } = listRepoFiles(realRoot, '', 400);
+  const needle = q.toLowerCase();
+  const matches = [];
+  for (const rel of files) {
+    if (matches.length >= limit) break;
+    try {
+      const full = path.join(realRoot, rel);
+      const st = fs.statSync(full);
+      if (st.size > 512 * 1024) continue;
+      const text = fs.readFileSync(full, 'utf8');
+      if (text.includes('\0')) continue;
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length && matches.length < limit; i++) {
+        if (lines[i].toLowerCase().includes(needle)) {
+          matches.push(`${rel}:${i + 1}:${redactSecrets(lines[i].trim().slice(0, 180))}`);
+        }
+      }
+    } catch {
+      // skip unreadable file
+    }
+  }
+  return { query: q, count: matches.length, truncated: matches.length >= limit, matches };
 }
 
-export async function getGitSnapshot(repoRoot, { stagedOnly = false } = {}) {
+function sanitizeGitPaths(realRoot, rawPaths) {
+  if (!Array.isArray(rawPaths) || rawPaths.length === 0) return [];
+  const clean = [];
+  for (const item of rawPaths) {
+    const s = String(item ?? '').trim();
+    if (!s || s.includes('\0') || s.startsWith('-') || path.isAbsolute(s)) {
+      throw new Error(`Invalid git_diff path: "${item}"`);
+    }
+    const resolved = path.resolve(realRoot, s);
+    if (!isInsideRoot(resolved, realRoot)) {
+      throw new Error(`Path traversal outside allowed repository is forbidden: "${item}"`);
+    }
+    if (SECRET_FILE_RE.test(resolved)) {
+      throw new Error(`Inspecting sensitive file "${path.basename(resolved)}" is blocked.`);
+    }
+    clean.push(path.relative(realRoot, resolved).replace(/\\/g, '/') || '.');
+  }
+  return clean;
+}
+
+function truncateUtf8Bytes(str, maxBytes) {
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return { text: str, truncated: false };
+  let cut = maxBytes;
+  while (cut > 0 && (buf[cut] & 0xc0) === 0x80) {
+    cut -= 1;
+  }
+  const nl = buf.lastIndexOf(0x0a, cut - 1);
+  if (nl > 0 && cut - nl <= 1024) {
+    cut = nl;
+  }
+  return { text: buf.subarray(0, cut).toString('utf8'), truncated: true };
+}
+
+export async function getGitSnapshot(repoRoot, { stagedOnly = false, paths = [] } = {}) {
   const realRoot = fs.realpathSync(repoRoot);
+  const cleanPaths = sanitizeGitPaths(realRoot, paths);
   const branch = (await runGit(realRoot, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim() || null;
   if (branch === null) {
     return { isGit: false, branch: null, status: '', diffStat: '', diff: '', truncated: false };
   }
-  const status = (await runGit(realRoot, ['status', '--short'])) || '';
+  const pathArgs = cleanPaths.length ? ['--', ...cleanPaths] : [];
+  const status = (await runGit(realRoot, ['-c', 'core.quotepath=false', 'status', '--short', '-uall', ...pathArgs])) || '';
   const diffArgs = stagedOnly ? ['diff', '--cached'] : ['diff'];
-  let diffStat = (await runGit(realRoot, [...diffArgs, '--stat'])) || '';
-  let diff = (await runGit(realRoot, diffArgs)) || '';
+  let diffStat = (await runGit(realRoot, [...diffArgs, '--stat', ...pathArgs])) || '';
+  let diff = '';
   let truncated = false;
+  let deferredLockFiles = [];
+
+  if (cleanPaths.length > 0) {
+    diff = (await runGit(realRoot, [...diffArgs, ...pathArgs])) || '';
+  } else {
+    const nameOnlyRaw = (await runGit(realRoot, ['-c', 'core.quotepath=false', ...diffArgs, '--name-only'])) || '';
+    const changedFiles = nameOnlyRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const normalFiles = [];
+    for (const f of changedFiles) {
+      if (LOCKFILE_RE.test(f)) deferredLockFiles.push(f);
+      else normalFiles.push(f);
+    }
+    if (deferredLockFiles.length === 0) {
+      diff = (await runGit(realRoot, diffArgs)) || '';
+    } else if (normalFiles.length > 0) {
+      diff = (await runGit(realRoot, [...diffArgs, '--', ...normalFiles])) || '';
+    }
+  }
 
   // Include bounded preview of untracked new files when inspecting working tree
   if (!stagedOnly && status) {
@@ -344,9 +426,11 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false } = {}) {
       const full = path.resolve(realRoot, rel);
       if (!isInsideRoot(full, realRoot) || !fs.existsSync(full)) continue;
       try {
-        const st = fs.statSync(full);
-        if (!st.isFile() || st.size > 64 * 1024) continue;
-        const buf = fs.readFileSync(full);
+        const lst = fs.lstatSync(full);
+        if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 64 * 1024) continue;
+        const realFile = fs.realpathSync(full);
+        if (!isInsideRoot(realFile, realRoot)) continue;
+        const buf = fs.readFileSync(realFile);
         if (buf.subarray(0, 2048).includes(0)) continue;
         const text = buf.toString('utf8');
         const lines = text.split(/\r?\n/);
@@ -367,8 +451,26 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false } = {}) {
     }
   }
 
+  // Append lockfile diffs only if combined diff stays within MAX_DIFF_BYTES; otherwise keep them in diffStat only
+  if (deferredLockFiles.length > 0) {
+    const currentBytes = Buffer.byteLength(diff, 'utf8');
+    if (currentBytes < MAX_DIFF_BYTES) {
+      const lockDiff = await runGit(realRoot, [...diffArgs, '--', ...deferredLockFiles]);
+      if (lockDiff === null) {
+        truncated = true;
+      } else if (lockDiff && currentBytes + Buffer.byteLength(lockDiff, 'utf8') <= MAX_DIFF_BYTES) {
+        diff = diff ? `${diff.trimEnd()}\n${lockDiff}` : lockDiff;
+      } else if (lockDiff) {
+        truncated = true;
+      }
+    } else {
+      truncated = true;
+    }
+  }
+
   if (Buffer.byteLength(diff, 'utf8') > MAX_DIFF_BYTES) {
-    diff = diff.slice(0, MAX_DIFF_BYTES) + '\n... [diff truncated at 24 KB]';
+    const cut = truncateUtf8Bytes(diff, MAX_DIFF_BYTES);
+    diff = cut.text + '\n... [diff truncated at 24 KB]';
     truncated = true;
   }
   return {
@@ -377,6 +479,117 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false } = {}) {
     status: redactSecrets(status.trim()),
     diffStat: redactSecrets(diffStat.trim()),
     diff: redactSecrets(diff.trim()),
+    truncated,
+  };
+}
+
+function parseStatusTouchedFiles(statusText) {
+  const files = [];
+  const seen = new Set();
+  for (const rawLine of String(statusText || '').split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 4) continue;
+    let rel = rawLine.slice(3).trim();
+    const arrowIdx = rel.indexOf(' -> ');
+    if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4).trim();
+    rel = rel.replace(/^"|"$/g, '').replace(/\\/g, '/');
+    if (!rel || rel.endsWith('/') || seen.has(rel)) continue;
+    seen.add(rel);
+    files.push(rel);
+  }
+  return files;
+}
+
+function isAnaliseNoisePath(relPath) {
+  return (
+    LOCKFILE_RE.test(relPath) ||
+    /\.lock$/i.test(relPath) ||
+    ANALISE_NOISE_DIR_RE.test(relPath) ||
+    SECRET_FILE_RE.test(relPath)
+  );
+}
+
+export async function getAnaliseSnapshot(repoRoot, { maxBytes = 128 * 1024 } = {}) {
+  const realRoot = fs.realpathSync(repoRoot);
+  const branch = (await runGit(realRoot, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim() || null;
+  if (branch === null) {
+    return { isGit: false, branch: null, status: '', diffStat: '', touchedFiles: [], patchText: '', truncated: false };
+  }
+
+  const status = (await runGit(realRoot, ['-c', 'core.quotepath=false', 'status', '--short', '-uall'])) || '';
+  const touchedFiles = parseStatusTouchedFiles(status);
+  const hasHead = (await runGit(realRoot, ['rev-parse', '--verify', 'HEAD'])) !== null;
+  const diffBaseArgs = hasHead ? ['diff', 'HEAD'] : ['diff'];
+  let diffStat = (await runGit(realRoot, [...diffBaseArgs, '--stat'])) || '';
+
+  const nameOnlyRaw = (await runGit(realRoot, ['-c', 'core.quotepath=false', ...diffBaseArgs, '--name-only'])) || '';
+  const trackedFiles = nameOnlyRaw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((f) => f && !isAnaliseNoisePath(f));
+
+  let diff = '';
+  if (trackedFiles.length > 0) {
+    diff = (await runGit(realRoot, [...diffBaseArgs, '--', ...trackedFiles], 4 * 1024 * 1024)) || '';
+  }
+
+  const untracked = status
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('?? '))
+    .map((l) => l.slice(3).trim().replace(/^"|"$/g, '').replace(/\\/g, '/'))
+    .filter((rel) => rel && !rel.endsWith('/') && !isAnaliseNoisePath(rel));
+
+  const untrackedNotes = [];
+  for (const rel of untracked.slice(0, 30)) {
+    const full = path.resolve(realRoot, rel);
+    if (!isInsideRoot(full, realRoot) || !fs.existsSync(full)) continue;
+    try {
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 128 * 1024) continue;
+      const realFile = fs.realpathSync(full);
+      if (!isInsideRoot(realFile, realRoot)) continue;
+      const buf = fs.readFileSync(realFile);
+      if (buf.subarray(0, 2048).includes(0)) continue;
+      const lines = buf.toString('utf8').split(/\r?\n/);
+      untrackedNotes.push(` ${rel} (new file, ${lines.length} lines)`);
+      const header = `\ndiff --git a/${rel} b/${rel}\nnew file\n--- /dev/null\n+++ b/${rel}\n`;
+      const body = lines.slice(0, 200).map((l) => `+${l}`).join('\n');
+      if (Buffer.byteLength(diff, 'utf8') + Buffer.byteLength(header + body, 'utf8') <= maxBytes) {
+        diff += header + body + (lines.length > 200 ? '\n+... [new file truncated]' : '') + '\n';
+      }
+    } catch {
+      // skip unreadable untracked file
+    }
+  }
+  if (untrackedNotes.length) {
+    diffStat = [diffStat.trim(), ...untrackedNotes].filter(Boolean).join('\n');
+  }
+
+  const cleanStatus = redactSecrets(status.trim());
+  const cleanStat = redactSecrets(diffStat.trim());
+  let patchText = redactSecrets(
+    [
+      cleanStatus ? `# git status --short -uall\n${cleanStatus}` : '',
+      cleanStat ? `# diff --stat\n${cleanStat}` : '',
+      diff.trim() ? `# unified diff\n${diff.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  );
+
+  let truncated = false;
+  if (Buffer.byteLength(patchText, 'utf8') > maxBytes) {
+    const cut = truncateUtf8Bytes(patchText, maxBytes);
+    patchText = `${cut.text}\n... [patch truncated at ${Math.round(maxBytes / 1024)} KB]`;
+    truncated = true;
+  }
+
+  return {
+    isGit: true,
+    branch,
+    status: cleanStatus,
+    diffStat: cleanStat,
+    touchedFiles,
+    patchText,
     truncated,
   };
 }

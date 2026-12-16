@@ -1,4 +1,5 @@
-import { MODEL_ALIASES, resolveExecutorModel } from './config.mjs';
+import { PARETO_EXECUTOR_ALIASES, resolveExecutorModel, resolveLiveCycleDefaults } from './config.mjs';
+import { readBuildQueueSnapshot } from './executor.mjs';
 import {
   getGitSnapshot,
   listAllowedReposInfo,
@@ -75,6 +76,11 @@ export const TOOLS = [
       properties: {
         repo: { type: 'string', description: 'Repo name or full path.' },
         staged_only: { type: 'boolean', description: 'If true, inspect staged diff only.' },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional relative file or directory paths to scope git status and diff.',
+        },
       },
       required: ['repo'],
     },
@@ -82,7 +88,7 @@ export const TOOLS = [
   {
     name: 'start_cycle',
     description:
-      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Carbon MUST choose the optimal executor model and effort per task complexity (hydrogen low/medium/high for simple/UI/docs/small fixes; neon medium/high/xhigh for multi-file features, debugging, systems/Vulkan/concurrency; orchestrator-neon/argon for broad multi-module orchestration; reserve carbon for rare deep local architecture). Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
+      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Carbon MUST choose strictly among the 3 Pareto-optimal combinations: hydrogen-medium (Hydrogen Mid: reads, searches, docs, simple CSS/UI, small 1-2 file fixes), hydrogen-high (Hydrogen High: multi-file features, parsers/algorithms, tests, CLI/scripts, medium refactors — faster/cheaper/more accurate than Neon Mid), or neon-high (Neon High: critical systems — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, OAuth/security, hard root-cause bugs, /analise reviews). When run_analise is enabled (default), an automatic clean-context /analise review (Neon High) runs after each round before Carbon evaluates. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,12 +102,12 @@ export const TOOLS = [
         },
         executor: {
           type: 'string',
-          description: `Executor model alias chosen by Carbon (${Object.keys(MODEL_ALIASES).join(', ')}). Choose based on task difficulty.`,
+          description: `Pareto-optimal executor chosen by Carbon: ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (prefer strictly hydrogen-medium, hydrogen-high, or neon-high).`,
         },
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh'],
-          description: 'Optional reasoning effort level combined with executor family (e.g. executor="neon", effort="xhigh" -> gemini-4-neon-xhigh).',
+          description: 'Optional reasoning effort combined with executor family and normalized onto the 3 Pareto tiers (hydrogen+low/medium -> hydrogen-medium; hydrogen+high/xhigh or neon+medium -> hydrogen-high; neon+high/xhigh -> neon-high).',
         },
         model_reason: {
           type: 'string',
@@ -119,6 +125,10 @@ export const TOOLS = [
           type: 'boolean',
           description: 'Start execution immediately (default true).',
         },
+        run_analise: {
+          type: 'boolean',
+          description: 'Run automatic clean-context /analise review (Neon High) after each completed round before Carbon review (default: server autoAnalise setting, true).',
+        },
       },
       required: ['title', 'repo', 'plan'],
     },
@@ -126,12 +136,12 @@ export const TOOLS = [
   {
     name: 'poll_cycle',
     description:
-      'Waits up to wait_seconds (max 25s) for an active execution round and returns current status, live steps, and (when complete) Neon/Hydrogen’s summary plus git diff ready for Carbon’s review.',
+      'Waits up to wait_seconds (max 45s) for an active execution round and returns current status, live steps, and (when complete) Neon/Hydrogen’s summary plus git diff ready for Carbon’s review.',
     inputSchema: {
       type: 'object',
       properties: {
         cycle_id: { type: 'string', description: 'Cycle ID returned by start_cycle.' },
-        wait_seconds: { type: 'integer', description: 'Seconds to wait before returning (0-25, default 20).' },
+        wait_seconds: { type: 'integer', description: 'Seconds to wait before returning (0-45, default 20).' },
       },
       required: ['cycle_id'],
     },
@@ -212,6 +222,7 @@ function summarizeCycleForPoll(cycle, running) {
             ? 'Cycle was stopped.'
             : 'Inspect error and decide next step.';
 
+  const buildQueue = readBuildQueueSnapshot();
   return {
     cycle_id: cycle.id,
     title: cycle.title,
@@ -223,6 +234,7 @@ function summarizeCycleForPoll(cycle, running) {
     executor_model: cycle.executorModel,
     conversation_id: cycle.conversationId,
     next_action: nextAction,
+    ...(buildQueue ? { build_queue: buildQueue } : {}),
     latest_round: latest
       ? {
           iteration: latest.iteration,
@@ -236,6 +248,7 @@ function summarizeCycleForPoll(cycle, running) {
           diff_stat: latest.diffStat,
           diff_preview: latest.diffPreview,
           error: latest.error,
+          analise: latest.analise || null,
           review: latest.review,
         }
       : null,
@@ -247,6 +260,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
     try {
       switch (name) {
         case 'orchestrator_guide': {
+          const liveDefaults = resolveLiveCycleDefaults(config);
           const repos = await listAllowedReposInfo(config.allowedRepos);
           const recent = store.listCycles(5, { fresh: readOnly }).map((c) => ({
             cycle_id: c.id,
@@ -258,21 +272,29 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           return okJson({
             workflow: [
               '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
-              '2. Decide the best executor model + effort for the task complexity (e.g. hydrogen + low/medium for small fixes/docs/UI, neon + high/xhigh for multi-file features/systems/bugs, orchestrator-neon/argon for broad refactors).',
-              '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, effort, model_reason).',
-              '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review".',
-              '5. Review the executor summary and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
+              '2. Choose strictly among the 3 Pareto-optimal executor tiers: hydrogen-medium (Hydrogen Mid), hydrogen-high (Hydrogen High), or neon-high (Neon High).',
+              '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
+              '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, a clean-context /analise gate in Neon High runs automatically before awaiting_review).',
+              '5. Review the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
               '6. If verdict="changes_requested", auto_fix dispatches the next round; keep polling with poll_cycle until approved or max_iterations reached.',
             ],
             model_selection_policy: {
-              'hydrogen (low|medium|high|xhigh)': 'Fast & economical: docs, CSS/UI tweaks, simple fixes, small unit tests.',
-              'neon (low|medium|high|xhigh)': 'Strong coding & debugging: multi-file features, bug fixes, Vulkan/C++/Rust/concurrency.',
-              'orchestrator-neon / orchestrator-argon': 'Broad multi-module orchestration tasks.',
-              'carbon (low|medium|high)': 'Reserve only for rare heavy local architecture tasks (prefer hydrogen/neon to conserve Antigravity Carbon quota).',
+              'hydrogen-medium':
+                'Hydrogen Mid — leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera Neon Low e Hydrogen Low.',
+              'hydrogen-high':
+                'Hydrogen High — features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que Neon Mid).',
+              'neon-high':
+                'Neon High — sistemas críticos (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, segurança/OAuth, bugs difíceis de causa raiz e revisões /analise).',
             },
-            default_executor: config.defaultExecutor,
-            executor_aliases: MODEL_ALIASES,
-            max_iterations_default: config.maxIterations,
+            recommended_executors: {
+              'hydrogen-medium': PARETO_EXECUTOR_ALIASES['hydrogen-medium'],
+              'hydrogen-high': PARETO_EXECUTOR_ALIASES['hydrogen-high'],
+              'neon-high': PARETO_EXECUTOR_ALIASES['neon-high'],
+            },
+            default_executor: liveDefaults.defaultExecutor,
+            executor_aliases: PARETO_EXECUTOR_ALIASES,
+            auto_analise_default: liveDefaults.autoAnalise,
+            max_iterations_default: liveDefaults.maxIterations,
             allowed_repos: repos,
             recent_cycles: recent,
           });
@@ -299,18 +321,24 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
 
         case 'git_diff': {
           const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
-          return okJson(await getGitSnapshot(repo, { stagedOnly: Boolean(args.staged_only) }));
+          return okJson(
+            await getGitSnapshot(repo, {
+              stagedOnly: Boolean(args.staged_only),
+              paths: Array.isArray(args.paths) ? args.paths : [],
+            }),
+          );
         }
 
         case 'start_cycle': {
           if (readOnly) {
             return errText('start_cycle is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
           }
+          const liveDefaults = resolveLiveCycleDefaults(config);
           const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
-          const executorModel = resolveExecutorModel(args.executor || config.defaultExecutor, args.effort || '');
+          const executorModel = resolveExecutorModel(args.executor || liveDefaults.defaultExecutor, args.effort || '');
           const maxIterations = Math.max(
             1,
-            Math.min(5, Number(args.max_iterations ?? config.maxIterations) || config.maxIterations),
+            Math.min(5, Number(args.max_iterations ?? liveDefaults.maxIterations) || liveDefaults.maxIterations),
           );
           const plan = String(args.plan || '').trim();
           if (!plan) return errText('plan is required.');
@@ -330,6 +358,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             .filter(Boolean)
             .join('\n');
 
+          const autoAnalise = args.run_analise === undefined ? liveDefaults.autoAnalise : Boolean(args.run_analise);
           const cycle = store.createCycle({
             title: args.title,
             repo,
@@ -338,6 +367,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             executorModel,
             maxIterations,
             carbonNotes: combinedNotes,
+            autoAnalise,
           });
 
           let launch = { started: false };
@@ -349,6 +379,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             cycle_id: cycle.id,
             status: store.getCycle(cycle.id).status,
             executor_model: executorModel,
+            auto_analise: autoAnalise,
             max_iterations: maxIterations,
             started: launch.started,
             next_action: launch.started

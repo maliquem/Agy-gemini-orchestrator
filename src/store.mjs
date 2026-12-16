@@ -8,15 +8,20 @@ const MAX_CYCLES = 30;
 const MAX_LIVE_STEPS = 14;
 const LIVE_STEP_FLUSH_MS = 400;
 export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed']);
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_BUF, 0, 0, Math.max(1, ms));
+}
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-export function writeJsonAtomic(filePath, data) {
+function writeTextAtomic(filePath, text, { mode } = {}) {
   ensureDir(path.dirname(filePath));
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(tmp, text, mode ? { encoding: 'utf8', mode } : 'utf8');
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       fs.renameSync(tmp, filePath);
@@ -30,12 +35,13 @@ export function writeJsonAtomic(filePath, data) {
         }
         throw err;
       }
-      const until = Date.now() + 15 * (attempt + 1);
-      while (Date.now() < until) {
-        // bounded Windows rename backoff
-      }
+      sleepSync(15 * (attempt + 1));
     }
   }
+}
+
+export function writeJsonAtomic(filePath, data, opts = {}) {
+  writeTextAtomic(filePath, JSON.stringify(data, null, 2) + '\n', opts);
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -65,6 +71,24 @@ export function appendToolkitActivity({ action, status = 'ok', title, detail = '
   } catch {
     // non-fatal if toolkit activity log is unavailable
   }
+}
+
+function sanitizeAnalise(analise) {
+  if (!analise || typeof analise !== 'object') return null;
+  return {
+    ran: Boolean(analise.ran),
+    ...(analise.skippedReason ? { skippedReason: String(analise.skippedReason) } : {}),
+    ...(analise.status ? { status: String(analise.status) } : {}),
+    ...(analise.passed !== undefined ? { passed: Boolean(analise.passed) } : {}),
+    ...(analise.verdict ? { verdict: String(analise.verdict) } : {}),
+    ...(analise.report !== undefined ? { report: redactSecrets(String(analise.report || '').trim()) } : {}),
+    ...(analise.fixApplied !== undefined ? { fixApplied: Boolean(analise.fixApplied) } : {}),
+    ...(analise.fixSummary !== undefined ? { fixSummary: redactSecrets(String(analise.fixSummary || '').trim()) } : {}),
+    ...(analise.conversationId ? { conversationId: String(analise.conversationId) } : {}),
+    ...(analise.fixConversationId ? { fixConversationId: String(analise.fixConversationId) } : {}),
+    ...(analise.durationMs != null ? { durationMs: Math.max(0, Math.round(Number(analise.durationMs) || 0)) } : {}),
+    ...(analise.error ? { error: redactSecrets(String(analise.error)) } : {}),
+  };
 }
 
 export class OrchestratorStore {
@@ -149,17 +173,29 @@ export class OrchestratorStore {
     }
   }
 
+  _removeCycleArtifacts(cycleId) {
+    try {
+      fs.rmSync(path.join(this.cyclesDir, `${cycleId}.md`), { force: true });
+      if (fs.existsSync(this.cyclesDir)) {
+        const prefix = `${cycleId}-r`;
+        for (const name of fs.readdirSync(this.cyclesDir)) {
+          if (name.startsWith(prefix) && name.endsWith('-analise.patch')) {
+            fs.rmSync(path.join(this.cyclesDir, name), { force: true });
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   _persist() {
     this.state.updatedAt = new Date().toISOString();
     if (this.state.cycles.length > MAX_CYCLES) {
       const removed = this.state.cycles.slice(MAX_CYCLES);
       this.state.cycles = this.state.cycles.slice(0, MAX_CYCLES);
       for (const old of removed) {
-        try {
-          fs.rmSync(path.join(this.cyclesDir, `${old.id}.md`), { force: true });
-        } catch {
-          // ignore
-        }
+        this._removeCycleArtifacts(old.id);
       }
     }
     writeJsonAtomic(this.statePath, this.state);
@@ -226,17 +262,22 @@ export class OrchestratorStore {
     }
     this.state.cycles = kept;
     for (const old of removed) {
-      try {
-        fs.rmSync(path.join(this.cyclesDir, `${old.id}.md`), { force: true });
-      } catch {
-        // ignore
-      }
+      this._removeCycleArtifacts(old.id);
     }
     this._persist();
     return { removed: removed.length, remaining: kept.length };
   }
 
-  createCycle({ title, repo, plan, acceptanceCriteria = [], executorModel, maxIterations = 3, carbonNotes = '' }) {
+  createCycle({
+    title,
+    repo,
+    plan,
+    acceptanceCriteria = [],
+    executorModel,
+    maxIterations = 3,
+    carbonNotes = '',
+    autoAnalise,
+  }) {
     const now = new Date().toISOString();
     const cycle = {
       id: `cyc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
@@ -244,6 +285,7 @@ export class OrchestratorStore {
       repo: path.resolve(repo),
       repoName: path.basename(path.resolve(repo)),
       executorModel,
+      ...(autoAnalise !== undefined ? { autoAnalise: Boolean(autoAnalise) } : {}),
       status: 'planned',
       iteration: 0,
       maxIterations: Math.max(1, Math.min(5, Number(maxIterations) || 3)),
@@ -292,6 +334,7 @@ export class OrchestratorStore {
       gitStatus: '',
       usage: null,
       error: null,
+      analise: null,
       review: null,
     };
     cycle.iteration = iteration;
@@ -405,7 +448,11 @@ export class OrchestratorStore {
     return this.reconcileOrphanedCycles(reason);
   }
 
-  finishRound(cycleId, iteration, { status, response = '', diffStat = '', diffPreview = '', gitStatus = '', usage = null, error = null }) {
+  finishRound(
+    cycleId,
+    iteration,
+    { status, response = '', diffStat = '', diffPreview = '', gitStatus = '', usage = null, error = null, analise = null },
+  ) {
     const cycle = this.getCycle(cycleId);
     if (!cycle) return null;
     const round = cycle.rounds.find((r) => r.iteration === iteration);
@@ -421,6 +468,7 @@ export class OrchestratorStore {
     round.gitStatus = redactSecrets(String(gitStatus || '').trim());
     round.usage = usage || null;
     round.error = error ? redactSecrets(String(error)) : null;
+    round.analise = sanitizeAnalise(analise);
 
     if (cycle.status !== 'stopped' && cycle.status !== 'paused') {
       if (status === 'completed') cycle.status = 'awaiting_review';
@@ -565,6 +613,16 @@ export class OrchestratorStore {
         if (r.conversationId) lines.push(`- **Conversation:** \`${r.conversationId}\``);
         if (r.response) lines.push(`### Saída (${r.model})`, r.response.slice(0, 4000), ``);
         if (r.diffStat) lines.push(`### Diff Stat`, '```', r.diffStat, '```', ``);
+        if (r.analise?.ran) {
+          lines.push(`### /analise (${r.analise.verdict || r.analise.status})`);
+          if (r.analise.conversationId) lines.push(`- **Review Conversation:** \`${r.analise.conversationId}\``);
+          if (r.analise.fixConversationId) lines.push(`- **Fix Conversation:** \`${r.analise.fixConversationId}\``);
+          if (r.analise.report) lines.push(r.analise.report.slice(0, 4000), ``);
+          if (r.analise.fixApplied && r.analise.fixSummary) {
+            lines.push(`#### /analise-fix`, r.analise.fixSummary.slice(0, 2000), ``);
+          }
+          if (r.analise.error) lines.push(`**Erro /analise:** ${r.analise.error}`, ``);
+        }
         if (r.review) {
           lines.push(
             `### Revisão (Carbon — ${r.review.verdict})`,
@@ -575,8 +633,8 @@ export class OrchestratorStore {
         }
       }
       const md = lines.join('\n');
-      fs.writeFileSync(path.join(this.cyclesDir, `${cycle.id}.md`), md, 'utf8');
-      fs.writeFileSync(path.join(this.dataDir, 'latest-cycle.md'), md, 'utf8');
+      writeTextAtomic(path.join(this.cyclesDir, `${cycle.id}.md`), md);
+      writeTextAtomic(path.join(this.dataDir, 'latest-cycle.md'), md);
     } catch {
       // non-fatal
     }

@@ -4,23 +4,50 @@ import { OAuth2Server } from './oauth.mjs';
 import { createMcpDispatcher } from './mcp.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const BODY_TIMEOUT_MS = 15_000;
+const MCP_SESSION_MAX = 256;
+const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
-function readBody(req) {
+function readBody(req, timeoutMs = BODY_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      req.pause();
+      finish(Object.assign(new Error('Request body timeout'), { statusCode: 408 }));
+    }, timeoutMs);
+    timer.unref?.();
+
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
+        finish(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+    req.on('error', (err) => finish(err));
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        finish(Object.assign(new Error('Request aborted'), { statusCode: 400 }));
+      }
+    });
   });
+}
+
+function isLoopbackRemote(addr) {
+  const a = String(addr || '').trim();
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
@@ -43,11 +70,21 @@ function sendHtml(res, status, html) {
 
 export function createOrchestratorHttpServer({ config, store, executor }) {
   const mcp = createMcpDispatcher({ config, store, executor });
+  const mcpSessions = new Map(); // sessionId -> expiresAt
+
+  const pruneSessions = (now = Date.now()) => {
+    for (const [k, exp] of mcpSessions.entries()) {
+      if (exp < now) mcpSessions.delete(k);
+    }
+  };
 
   const getBaseUrl = (req) => {
     if (config.publicUrl) return config.publicUrl;
-    const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `${config.host}:${config.port}`)
+    const trustForwarded = Boolean(config.trustProxy) || isLoopbackRemote(req.socket?.remoteAddress);
+    const rawProto = trustForwarded ? req.headers['x-forwarded-proto'] : '';
+    const rawHost = trustForwarded ? req.headers['x-forwarded-host'] : '';
+    const proto = String(rawProto || 'http').split(',')[0].trim() || 'http';
+    const host = String(rawHost || req.headers.host || `${config.host}:${config.port}`)
       .split(',')[0]
       .trim();
     return `${proto}://${host}`;
@@ -143,6 +180,8 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
         }
 
         if (req.method === 'DELETE') {
+          const sid = String(req.headers['mcp-session-id'] || '').trim();
+          if (sid) mcpSessions.delete(sid);
           res.writeHead(204);
           return res.end();
         }
@@ -169,9 +208,33 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
           });
         }
 
+        const now = Date.now();
+        const reqSessionId = String(req.headers['mcp-session-id'] || '').trim();
+        if (msg?.method !== 'initialize' && reqSessionId) {
+          const exp = mcpSessions.get(reqSessionId);
+          if (!exp || exp < now) {
+            mcpSessions.delete(reqSessionId);
+            return sendJson(res, 404, {
+              jsonrpc: '2.0',
+              id: msg?.id ?? null,
+              error: { code: -32001, message: 'Unknown or expired Mcp-Session-Id; please re-initialize.' },
+            });
+          }
+          mcpSessions.delete(reqSessionId);
+          mcpSessions.set(reqSessionId, now + MCP_SESSION_TTL_MS);
+        }
+
         const extraHeaders = {};
         if (msg?.method === 'initialize') {
-          extraHeaders['Mcp-Session-Id'] = `mcp_${crypto.randomBytes(12).toString('hex')}`;
+          pruneSessions(now);
+          while (mcpSessions.size >= MCP_SESSION_MAX) {
+            const oldest = mcpSessions.keys().next().value;
+            if (oldest === undefined) break;
+            mcpSessions.delete(oldest);
+          }
+          const sid = `mcp_${crypto.randomBytes(12).toString('hex')}`;
+          mcpSessions.set(sid, now + MCP_SESSION_TTL_MS);
+          extraHeaders['Mcp-Session-Id'] = sid;
         }
 
         const reply = await mcp.handleJsonRpc(msg);
@@ -185,7 +248,19 @@ export function createOrchestratorHttpServer({ config, store, executor }) {
       return sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
       const code = err?.statusCode || 500;
-      return sendJson(res, code, { error: 'internal_error', message: err?.message || 'Unexpected error' });
+      if (!res.headersSent) {
+        const extra = code === 408 || code === 413 ? { Connection: 'close' } : {};
+        sendJson(
+          res,
+          code,
+          { error: code === 408 ? 'request_timeout' : 'internal_error', message: err?.message || 'Unexpected error' },
+          extra,
+        );
+      }
+      if (code === 408 || code === 413) {
+        res.once('finish', () => req.destroy());
+      }
+      return;
     }
   });
 

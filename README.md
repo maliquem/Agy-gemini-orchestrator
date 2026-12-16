@@ -13,8 +13,20 @@ Sem engenharia reversa de cookies, sem dependências externas (Node.js 22+ puro)
 node .\src\cli.mjs serve
 
 # Ou especificando repos explicitamente:
-node .\src\cli.mjs serve --repos "C:\src\MeuProjeto,C:\src\Outro" --executor neon --max-iterations 3
+node .\src\cli.mjs serve --repos "C:\src\MeuProjeto,C:\src\Outro" --executor neon-high --max-iterations 3
 ```
+
+## Fronteira de Pareto (3 combinações de modelos)
+
+O Carbon escolhe estritamente entre as **3 combinações de Pareto** (aliases antigos são normalizados automaticamente):
+
+- **`hydrogen-medium` (`Hydrogen Mid`)**: leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera `Neon Low` e `Hydrogen Low`.
+- **`hydrogen-high` (`Hydrogen High`)**: features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que `Neon Mid`).
+- **`neon-high` (`Neon High`)**: sistemas críticos (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, segurança/OAuth, bugs difíceis de causa raiz e revisões `/analise`).
+
+## Gate automático `/analise` pós-sessão
+
+Por padrão (`autoAnalise: true`), após cada rodada concluída com alterações na worktree — e **antes** da avaliação do Carbon — o orquestrador executa automaticamente uma sessão limpa e somente-leitura da skill `/analise` em **`neon-high`**. Se houver achados, dispara **1 única passagem anti-loop** (`/analise-fix`) para corrigi-los e atualiza o diff entregue ao Carbon. Use `--no-analise`, `AGY_ORCHESTRATOR_AUTO_ANALISE=0` ou `run_analise: false` no `start_cycle` para desativar.
 
 Na inicialização, o servidor exibe o endpoint MCP e o **Pairing Code** (`XXXX-XXXX`), que também aparece no monitor do **AGY Toolkit**.
 
