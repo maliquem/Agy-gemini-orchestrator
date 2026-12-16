@@ -13,8 +13,16 @@ export const MODEL_ALIASES = Object.freeze({
   'hydrogen-medium': 'gemini-4-hydrogen-medium',
   'hydrogen-high': 'gemini-4-hydrogen-high',
   'hydrogen-xhigh': 'gemini-4-hydrogen-xhigh',
+  carbon: 'gemini-4-carbon-high',
+  'carbon-low': 'gemini-4-carbon-low',
+  'carbon-medium': 'gemini-4-carbon-medium',
+  'carbon-high': 'gemini-4-carbon-high',
+  'orchestrator-neon': 'gemini-pro-orchestrator-neon',
+  'orchestrator-argon': 'gemini-pro-orchestrator-argon',
+  'orchestrator-carbon': 'gemini-pro-orchestrator',
 });
 
+export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES));
 
 export function stripBom(text) {
@@ -41,8 +49,21 @@ export function getActivityLogPath() {
   return path.join(getToolkitDataDir(), 'activity.jsonl');
 }
 
-export function resolveExecutorModel(input) {
+export function resolveExecutorModel(input, effort = '') {
   const raw = String(input || 'neon').trim().toLowerCase();
+  const eff = String(effort || '').trim().toLowerCase();
+  if (eff && !VALID_EFFORTS.has(eff)) {
+    throw new Error(`Unsupported effort "${effort}". Use one of: ${[...VALID_EFFORTS].join(', ')}`);
+  }
+  if (eff) {
+    // Allow combining base family (neon/hydrogen/carbon or full model ID) with explicit effort
+    const familyMatch = raw.match(/^(?:gemini-4-)?(neon|hydrogen|carbon)(?:-(?:low|medium|high|xhigh))?$/);
+    if (familyMatch) {
+      const combined = `${familyMatch[1]}-${eff}`;
+      if (MODEL_ALIASES[combined]) return MODEL_ALIASES[combined];
+      throw new Error(`Model family "${familyMatch[1]}" does not support effort "${eff}".`);
+    }
+  }
   if (MODEL_ALIASES[raw]) return MODEL_ALIASES[raw];
   if (ALLOWED_EXECUTOR_MODELS.has(raw)) return raw;
   throw new Error(
@@ -191,7 +212,43 @@ export function loadConfig(overrides = {}) {
   const rawAgyBin = overrides.agyBin ?? process.env.AGY_BIN ?? fileCfg.agyBin ?? 'agy';
   const agyBin = Array.isArray(rawAgyBin) ? rawAgyBin.map(String) : String(rawAgyBin);
   const agyMode = String(overrides.agyMode || fileCfg.agyMode || 'accept-edits');
-  const printTimeoutSec = Math.max(30, Math.min(1800, Number(overrides.printTimeoutSec ?? fileCfg.printTimeoutSec ?? 600) || 600));
+  const hasOverrideTimeout = overrides.idleTimeoutSec !== undefined || overrides.printTimeoutSec !== undefined;
+  const rawIdleTimeout =
+    overrides.idleTimeoutSec ??
+    overrides.printTimeoutSec ??
+    process.env.AGY_ORCHESTRATOR_IDLE_TIMEOUT_SEC ??
+    process.env.AGY_ORCHESTRATOR_PRINT_TIMEOUT_SEC ??
+    fileCfg.idleTimeoutSec ??
+    fileCfg.printTimeoutSec ??
+    600;
+  const parsedIdleTimeout = Number(rawIdleTimeout);
+  const validIdleTimeout = Number.isFinite(parsedIdleTimeout) && parsedIdleTimeout > 0 ? parsedIdleTimeout : 600;
+  const printTimeoutSec = hasOverrideTimeout
+    ? Math.max(0.05, Math.min(3600, validIdleTimeout))
+    : Math.max(30, Math.min(3600, validIdleTimeout));
+  const idleTimeoutSec = printTimeoutSec;
+
+  const rawMaxWall =
+    overrides.maxWallTimeoutSec ??
+    process.env.AGY_ORCHESTRATOR_MAX_WALL_TIMEOUT_SEC ??
+    fileCfg.maxWallTimeoutSec;
+  const defaultMaxWall = Math.max(printTimeoutSec, 2400);
+  const parsedMaxWall = rawMaxWall !== undefined ? Number(rawMaxWall) : defaultMaxWall;
+  const maxWallTimeoutSec = Math.max(
+    printTimeoutSec,
+    Math.min(14_400, Number.isFinite(parsedMaxWall) && parsedMaxWall > 0 ? parsedMaxWall : defaultMaxWall),
+  );
+
+  const rawCancelDrain =
+    overrides.cancelDrainMs ??
+    process.env.AGY_ORCHESTRATOR_CANCEL_DRAIN_MS ??
+    fileCfg.cancelDrainMs ??
+    8000;
+  const parsedCancelDrain = Number(rawCancelDrain);
+  const cancelDrainMs = Math.max(
+    50,
+    Math.min(60_000, Number.isFinite(parsedCancelDrain) && parsedCancelDrain > 0 ? parsedCancelDrain : 8000),
+  );
   const noAuth = Boolean(overrides.noAuth ?? false);
 
   const rawBackend = String(
@@ -224,6 +281,9 @@ export function loadConfig(overrides = {}) {
     agyBin,
     agyMode,
     printTimeoutSec,
+    idleTimeoutSec,
+    maxWallTimeoutSec,
+    cancelDrainMs,
     noAuth,
     executionBackend: rawBackend,
     lsAddress,

@@ -83,6 +83,35 @@ export class OrchestratorStore {
     this.state = this._loadState();
   }
 
+  _normalizeState(raw) {
+    for (const c of raw.cycles) {
+      if (!c || typeof c !== 'object') continue;
+      const seen = new Set();
+      const ids = [];
+      const addId = (val) => {
+        if (!val) return;
+        const s = String(val);
+        if (!seen.has(s)) {
+          seen.add(s);
+          ids.push(s);
+        }
+      };
+      if (Array.isArray(c.conversationIds)) {
+        for (const id of c.conversationIds) addId(id);
+      }
+      if (Array.isArray(c.rounds)) {
+        for (const r of c.rounds) {
+          if (!r || typeof r !== 'object') continue;
+          r.conversationId = r.conversationId ? String(r.conversationId) : null;
+          addId(r.conversationId);
+        }
+      }
+      addId(c.conversationId);
+      c.conversationIds = ids;
+    }
+    return raw;
+  }
+
   _loadState() {
     try {
       if (fs.existsSync(this.statePath)) {
@@ -91,7 +120,7 @@ export class OrchestratorStore {
         if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
           this._stateMtimeMs = st.mtimeMs;
           this._stateSize = st.size;
-          return raw;
+          return this._normalizeState(raw);
         }
       }
     } catch {
@@ -111,7 +140,7 @@ export class OrchestratorStore {
       if (st.mtimeMs === this._stateMtimeMs && st.size === this._stateSize) return;
       const raw = JSON.parse(stripBom(fs.readFileSync(this.statePath, 'utf8')));
       if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
-        this.state = raw;
+        this.state = this._normalizeState(raw);
         this._stateMtimeMs = st.mtimeMs;
         this._stateSize = st.size;
       }
@@ -154,6 +183,8 @@ export class OrchestratorStore {
       pairingCode: info.pairingCode || '',
       allowedRepos: info.allowedRepos || [],
       noAuth: Boolean(info.noAuth),
+      execBackend: info.execBackend || 'cli',
+      orchestratorDir: info.orchestratorDir || process.cwd(),
     });
   }
 
@@ -217,6 +248,7 @@ export class OrchestratorStore {
       iteration: 0,
       maxIterations: Math.max(1, Math.min(5, Number(maxIterations) || 3)),
       conversationId: null,
+      conversationIds: [],
       plan: redactSecrets(String(plan || '').trim()),
       acceptanceCriteria: Array.isArray(acceptanceCriteria)
         ? acceptanceCriteria.map((s) => redactSecrets(String(s).trim())).filter(Boolean).slice(0, 20)
@@ -248,6 +280,7 @@ export class OrchestratorStore {
       kind,
       prompt: redactSecrets(String(prompt || '').trim()),
       model: model || cycle.executorModel,
+      conversationId: null,
       status: 'running',
       startedAt: new Date().toISOString(),
       finishedAt: null,
@@ -297,14 +330,79 @@ export class OrchestratorStore {
     }
   }
 
-  setConversationId(cycleId, conversationId) {
+  setConversationId(cycleId, conversationId, iteration = null) {
     const cycle = this.getCycle(cycleId);
     if (!cycle || !conversationId) return;
     const next = String(conversationId);
-    if (cycle.conversationId === next) return;
+    if (!Array.isArray(cycle.conversationIds)) cycle.conversationIds = [];
+    const targetRound =
+      iteration != null
+        ? cycle.rounds.find((r) => r.iteration === iteration) || null
+        : cycle.rounds[cycle.rounds.length - 1] || null;
+
+    const cycleChanged = cycle.conversationId !== next;
+    const listChanged = !cycle.conversationIds.includes(next);
+    const roundChanged = Boolean(targetRound && targetRound.conversationId !== next);
+    if (!cycleChanged && !listChanged && !roundChanged) return;
+
     cycle.conversationId = next;
+    if (listChanged) cycle.conversationIds.push(next);
+    if (targetRound) targetRound.conversationId = next;
     cycle.updatedAt = new Date().toISOString();
     this._persist();
+  }
+
+  reconcileOrphanedCycles(reason = 'Server restarted while round was executing.') {
+    const now = new Date().toISOString();
+    const cleanReason = redactSecrets(String(reason || 'Server restarted while round was executing.'));
+    const reconciled = [];
+
+    for (const cycle of this.state.cycles) {
+      const runningRounds = Array.isArray(cycle.rounds) ? cycle.rounds.filter((r) => r.status === 'running') : [];
+      if (cycle.status !== 'executing' && runningRounds.length === 0) continue;
+
+      const convIds = new Set();
+      if (cycle.conversationId) convIds.add(String(cycle.conversationId));
+      if (Array.isArray(cycle.conversationIds)) {
+        for (const id of cycle.conversationIds) if (id) convIds.add(String(id));
+      }
+
+      for (const r of runningRounds) {
+        if (r.conversationId) convIds.add(String(r.conversationId));
+        r.status = 'failed';
+        r.finishedAt = now;
+        const startedMs = Date.parse(r.startedAt || now);
+        r.durationMs = Number.isFinite(startedMs) ? Math.max(0, Date.parse(now) - startedMs) : 0;
+        r.error = r.error || cleanReason;
+      }
+
+      if (cycle.status === 'executing') {
+        cycle.status = 'failed';
+      }
+      cycle.updatedAt = now;
+      this._writeCycleMarkdown(cycle);
+      reconciled.push({
+        cycleId: cycle.id,
+        repo: cycle.repo,
+        conversationIds: [...convIds],
+      });
+    }
+
+    if (reconciled.length > 0) {
+      this._persist();
+      appendToolkitActivity({
+        action: 'startup_reconcile',
+        status: 'warn',
+        title: `Reconciled ${reconciled.length} orphaned cycle(s)`,
+        detail: reconciled.map((x) => x.cycleId).join(', '),
+        meta: { count: reconciled.length, cycleIds: reconciled.map((x) => x.cycleId) },
+      });
+    }
+    return reconciled;
+  }
+
+  reconcileInterruptedCycles(reason = 'Server restarted while round was executing.') {
+    return this.reconcileOrphanedCycles(reason);
   }
 
   finishRound(cycleId, iteration, { status, response = '', diffStat = '', diffPreview = '', gitStatus = '', usage = null, error = null }) {
@@ -464,6 +562,7 @@ export class OrchestratorStore {
       }
       for (const r of cycle.rounds) {
         lines.push(`## Rodada #${r.iteration} (${r.kind} · ${r.status})`);
+        if (r.conversationId) lines.push(`- **Conversation:** \`${r.conversationId}\``);
         if (r.response) lines.push(`### Saída (${r.model})`, r.response.slice(0, 4000), ``);
         if (r.diffStat) lines.push(`### Diff Stat`, '```', r.diffStat, '```', ``);
         if (r.review) {

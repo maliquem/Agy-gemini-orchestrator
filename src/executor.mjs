@@ -25,6 +25,7 @@ function buildImplementPrompt(cycle) {
       `Instructions:\n` +
       `- Implement the plan cleanly in "${cycle.repo}".\n` +
       `- Run relevant build/tests to verify your changes.\n` +
+      `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
       `- Do NOT push to remote.\n` +
       `- End with a concise summary of changed files, test results, and any remaining risk so Carbon can review your work.`,
   );
@@ -44,6 +45,7 @@ function buildFixPrompt(cycle, review, isResume) {
       `Instructions:\n` +
       `- Fix every confirmed issue above cleanly in "${cycle.repo}".\n` +
       `- Re-run relevant build/tests to verify.\n` +
+      `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
       `- Do NOT push to remote.\n` +
       `- End with a concise summary of fixes and verification results.`,
   );
@@ -64,11 +66,49 @@ function killProcessTree(child) {
   }
 }
 
+const QUEUE_WAIT_TOOLS = new Set([
+  'build_and_test',
+  'perf_profile',
+  'perf_compare',
+  'perf_sweep',
+  'perf_validate',
+  'perf_run',
+  'game_smoke',
+  'queue_status',
+]);
+
+export function isQueueWaitStep(stepLabel) {
+  const raw = String(stepLabel || '').split(' (')[0].trim().toLowerCase();
+  if (!raw) return false;
+  for (const name of QUEUE_WAIT_TOOLS) {
+    if (raw === name || raw.endsWith(`_${name}`) || raw.endsWith(`/${name}`) || raw.endsWith(`:${name}`)) return true;
+  }
+  return false;
+}
+
+function unwrapMcpToolName(tc) {
+  const rawArgs = tc?.arguments ?? tc?.args ?? tc?.input;
+  if (!rawArgs) return '';
+  let parsed = rawArgs;
+  if (typeof rawArgs === 'string') {
+    try {
+      parsed = JSON.parse(rawArgs);
+    } catch {
+      return '';
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return '';
+  const inner = parsed.tool_name || parsed.toolName || parsed.ToolName || parsed.name || parsed.tool;
+  return typeof inner === 'string' ? inner.trim() : '';
+}
+
 export function readTranscriptProgress(brainDir, conversationId) {
-  if (!brainDir || !conversationId) return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
+  const empty = { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false, mtimeMs: 0, byteLength: 0 };
+  if (!brainDir || !conversationId) return empty;
   const filePath = path.join(brainDir, String(conversationId), '.system_generated', 'logs', 'transcript.jsonl');
-  if (!fs.existsSync(filePath)) return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
+  if (!fs.existsSync(filePath)) return empty;
   try {
+    const stat = fs.statSync(filePath);
     const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
     const steps = [];
     let finalResponse = '';
@@ -87,7 +127,9 @@ export function readTranscriptProgress(brainDir, conversationId) {
         const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
         if (hasTools) {
           for (const tc of obj.tool_calls) {
-            const name = tc?.name || tc?.tool_name || 'tool';
+            const baseName = tc?.name || tc?.tool_name || 'tool';
+            const innerName = baseName === 'call_mcp_tool' ? unwrapMcpToolName(tc) : '';
+            const name = innerName ? `call_mcp_tool:${innerName}` : baseName;
             steps.push(`${name} (${obj.status || 'DONE'})`);
           }
         }
@@ -107,9 +149,16 @@ export function readTranscriptProgress(brainDir, conversationId) {
         }
       }
     }
-    return { steps, finalResponse: finalResponse || lastText, usage, hasFinalPlanner };
+    return {
+      steps,
+      finalResponse: finalResponse || lastText,
+      usage,
+      hasFinalPlanner,
+      mtimeMs: stat.mtimeMs || 0,
+      byteLength: stat.size || 0,
+    };
   } catch {
-    return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
+    return empty;
   }
 }
 
@@ -120,6 +169,7 @@ export class LoopExecutor extends EventEmitter {
     this.config = config;
     this.activeRuns = new Map(); // cycleId -> { kind, child?, pollTimer?, repo, rKey, iteration, stopped, finalizing }
     this.repoLocks = new Map(); // normalized repo -> cycleId
+    this.lingeringConversations = new Map(); // normalized repo -> Set<convId>
     this.pausedCycles = new Set();
     this._controlTimer = null;
   }
@@ -216,6 +266,23 @@ export class LoopExecutor extends EventEmitter {
     return this._launchViaCli(cycle, round, { prompt, resume, rKey });
   }
 
+  _markLingering(rKey, convId) {
+    if (!rKey || !convId) return;
+    let set = this.lingeringConversations.get(rKey);
+    if (!set) {
+      set = new Set();
+      this.lingeringConversations.set(rKey, set);
+    }
+    set.add(String(convId));
+  }
+
+  _clearLingering(rKey, convId) {
+    const set = this.lingeringConversations.get(rKey);
+    if (!set) return;
+    set.delete(String(convId));
+    if (set.size === 0) this.lingeringConversations.delete(rKey);
+  }
+
   async _callConversationApi(method, body) {
     const res = await fetch(`http://${this.config.lsAddress}/product.v1.ConversationService/${method}`, {
       method: 'POST',
@@ -236,6 +303,159 @@ export class LoopExecutor extends EventEmitter {
     return text ? JSON.parse(text) : {};
   }
 
+  async _callLanguageServerApi(method, body) {
+    const res = await fetch(`http://${this.config.lsAddress}/exa.language_server_pb.LanguageServerService/${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': this.config.csrfToken,
+        'x-antigravity-csrf-token': this.config.csrfToken,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      const err = new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+      err.status = res.status;
+      throw err;
+    }
+    return text ? JSON.parse(text) : {};
+  }
+
+  async _cancelRemoteConversation(convId, { drainMs } = {}) {
+    if (!convId || !this.hasConversationService()) {
+      return { stopped: true, runState: 'UNKNOWN' };
+    }
+    // product.v1.ConversationService has no cancel RPC (only Create/List/Get/Update/Delete);
+    // non-destructive cancellation is exposed on LanguageServerService on the same LS address.
+    try {
+      await this._callLanguageServerApi('CancelCascadeInvocation', {
+        cascadeId: String(convId),
+        killBackgroundTasks: true,
+      });
+    } catch {
+      try {
+        await this._callLanguageServerApi('ForceStopCascadeTree', {
+          conversationId: String(convId),
+        });
+      } catch {
+        // graceful fallback on mock/older servers or unreachable LS
+      }
+    }
+
+    const maxDrain = Math.max(0, Number(drainMs ?? this.config.cancelDrainMs ?? 8000));
+    const deadline = Date.now() + maxDrain;
+    const stepMs = Math.min(250, Math.max(25, this.config.pollIntervalMs || 250));
+    let lastRunState = 'UNKNOWN';
+    let networkErrors = 0;
+
+    while (true) {
+      try {
+        const conv = await this._callConversationApi('GetConversation', { conversationId: String(convId) });
+        networkErrors = 0;
+        const st = conv?.state || conv?.conversation?.state || {};
+        const rs = String(st.runState || '');
+        lastRunState = rs || 'RUN_STATE_IDLE';
+        if (rs !== 'RUN_STATE_RUNNING' && rs !== 'RUN_STATE_CANCELLING') {
+          return { stopped: true, runState: lastRunState };
+        }
+      } catch (err) {
+        const httpStatus = Number(err?.status) || 0;
+        if (httpStatus === 404) {
+          return { stopped: true, runState: 'NOT_FOUND' };
+        }
+        if (!httpStatus) {
+          networkErrors += 1;
+          if (networkErrors >= 2 || err?.cause?.code === 'ECONNREFUSED') {
+            return { stopped: false, runState: lastRunState === 'UNKNOWN' ? 'UNREACHABLE' : lastRunState };
+          }
+        }
+        if (Date.now() >= deadline) {
+          return { stopped: false, runState: lastRunState };
+        }
+      }
+      if (Date.now() >= deadline) {
+        return { stopped: false, runState: lastRunState };
+      }
+      await new Promise((r) => setTimeout(r, Math.min(stepMs, Math.max(10, deadline - Date.now()))));
+    }
+  }
+
+  async reconcileStartupState(reason = 'Server restarted while round was executing.') {
+    const reconciled = this.store.reconcileOrphanedCycles(reason);
+    if (!this.hasConversationService() || reconciled.length === 0) return reconciled;
+
+    const seen = new Set();
+    for (const entry of reconciled) {
+      const rKey = this._repoKey(entry.repo);
+      for (const cid of entry.conversationIds || []) {
+        if (!cid || seen.has(cid)) continue;
+        seen.add(cid);
+        const res = await this._cancelRemoteConversation(cid);
+        if (!res.stopped) {
+          this._markLingering(rKey, cid);
+        }
+      }
+    }
+    return reconciled;
+  }
+
+  async _ensureRepoConversationsIdle(cycle, rKey) {
+    const candidates = new Set();
+    const lingering = this.lingeringConversations.get(rKey);
+    if (lingering) {
+      for (const cid of lingering) candidates.add(cid);
+    }
+    for (const c of this.store.listCycles(30)) {
+      if (this._repoKey(c.repo) !== rKey) continue;
+      if (c.conversationId) candidates.add(String(c.conversationId));
+      if (Array.isArray(c.conversationIds)) {
+        for (const cid of c.conversationIds) if (cid) candidates.add(String(cid));
+      }
+      if (Array.isArray(c.rounds)) {
+        for (const r of c.rounds) if (r?.conversationId) candidates.add(String(r.conversationId));
+      }
+    }
+
+    for (const cid of candidates) {
+      let conv;
+      try {
+        conv = await this._callConversationApi('GetConversation', { conversationId: cid });
+      } catch (err) {
+        const httpStatus = Number(err?.status) || 0;
+        if (httpStatus === 404) {
+          this._clearLingering(rKey, cid);
+          continue;
+        }
+        // Network / connection failure (LS unreachable): rethrow so auto mode can fall back to CLI.
+        if (!httpStatus) throw err;
+        continue;
+      }
+
+      const st = conv?.state || conv?.conversation?.state || {};
+      const rs = String(st.runState || '');
+      if (rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_CANCELLING') {
+        const cancelRes = await this._cancelRemoteConversation(cid);
+        if (cancelRes.stopped) {
+          this._clearLingering(rKey, cid);
+          continue;
+        }
+        this._markLingering(rKey, cid);
+        return {
+          ok: false,
+          conversationId: cid,
+          runState: cancelRes.runState,
+          error: `Repository "${cycle.repoName}" still has active Antigravity conversation ${cid} (${cancelRes.runState}); stop it in Antigravity before launching a new round.`,
+        };
+      }
+      this._clearLingering(rKey, cid);
+    }
+
+    return { ok: true };
+  }
+
   _launchViaConversationService(cycle, round, { kind, prompt, rKey, resume }) {
     this.repoLocks.set(rKey, cycle.id);
 
@@ -245,12 +465,16 @@ export class LoopExecutor extends EventEmitter {
       rKey,
       iteration: round.iteration,
       stopped: false,
+      stopping: false,
       finalizing: false,
       conversationId: null,
       sawRunning: false,
       sawCancelling: false,
       startedAtMs: Date.now(),
       pollStartedAtMs: 0,
+      lastActivityAtMs: Date.now(),
+      lastTranscriptBytes: 0,
+      lastWaitingState: '',
       consecutivePollErrors: 0,
       lastStepCount: 0,
       pollTimer: null,
@@ -299,10 +523,40 @@ export class LoopExecutor extends EventEmitter {
     };
 
     runState.stopNow = () => {
-      void finalize({
-        status: 'stopped',
-        error: 'Stopped in Carbon Loop (if the Antigravity tab is still executing, click Stop inside it).',
-      });
+      if (runState.stopping || runState.finalizing) return;
+      runState.stopping = true;
+      if (runState.pollTimer) {
+        clearInterval(runState.pollTimer);
+        runState.pollTimer = null;
+      }
+      void (async () => {
+        const cid = runState.conversationId;
+        if (cid) {
+          const cancelRes = await this._cancelRemoteConversation(cid);
+          if (!cancelRes.stopped) {
+            this._markLingering(rKey, cid);
+          }
+          this.store.pushLiveStep(
+            cycle.id,
+            round.iteration,
+            cancelRes.stopped
+              ? 'Antigravity session stopped'
+              : `Antigravity session stop timed out (${cancelRes.runState})`,
+            { forceFlush: true },
+          );
+          await finalize({
+            status: 'stopped',
+            error: cancelRes.stopped
+              ? 'Stopped in Carbon Loop.'
+              : `Stopped in Carbon Loop (remote conversation ${cid} still ${cancelRes.runState}; stop it in Antigravity).`,
+          });
+        } else {
+          await finalize({
+            status: 'stopped',
+            error: 'Stopped in Carbon Loop before Antigravity session started.',
+          });
+        }
+      })();
     };
 
     const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap);
@@ -317,19 +571,35 @@ export class LoopExecutor extends EventEmitter {
 
     void (async () => {
       try {
+        const guard = await this._ensureRepoConversationsIdle(cycle, rKey);
+        if (runState.stopped || runState.finalizing) return;
+        if (!guard.ok) {
+          this.store.pushLiveStep(cycle.id, round.iteration, guard.error, { forceFlush: true });
+          await finalize({ status: 'failed', error: guard.error });
+          return;
+        }
+
         const created = await this._callConversationApi('CreateConversation', body);
         const convId = created?.conversation?.id;
         if (!convId) {
           throw new Error('CreateConversation returned no conversation.id');
         }
-        if (runState.stopped || runState.finalizing) return;
+        if (runState.stopped || runState.finalizing) {
+          this.store.setConversationId(cycle.id, convId, round.iteration);
+          void this._cancelRemoteConversation(convId).then((res) => {
+            if (!res.stopped) this._markLingering(rKey, convId);
+          });
+          return;
+        }
 
+        const nowMs = Date.now();
         runState.conversationId = convId;
-        runState.pollStartedAtMs = Date.now();
+        runState.pollStartedAtMs = nowMs;
+        runState.lastActivityAtMs = nowMs;
         if (created?.conversation?.state?.runState === 'RUN_STATE_RUNNING') {
           runState.sawRunning = true;
         }
-        this.store.setConversationId(cycle.id, convId);
+        this.store.setConversationId(cycle.id, convId, round.iteration);
         this.store.pushLiveStep(
           cycle.id,
           round.iteration,
@@ -337,39 +607,45 @@ export class LoopExecutor extends EventEmitter {
           { forceFlush: true },
         );
 
-        const timeoutMs = (this.config.printTimeoutSec || 600) * 1000;
+        const idleTimeoutSec = this.config.idleTimeoutSec || this.config.printTimeoutSec || 600;
+        const maxWallTimeoutSec = this.config.maxWallTimeoutSec || Math.max(idleTimeoutSec, 2400);
+        const idleTimeoutMs = idleTimeoutSec * 1000;
+        const maxWallTimeoutMs = maxWallTimeoutSec * 1000;
+
         const pollOnce = async () => {
-          if (runState.finalizing || runState.stopped || runState.inFlightPoll) return;
+          if (runState.finalizing || runState.stopped || runState.stopping || runState.inFlightPoll) return;
           runState.inFlightPoll = true;
           try {
-            if (Date.now() - runState.pollStartedAtMs > timeoutMs) {
-              await finalize({ status: 'failed', error: `Timed out after ${this.config.printTimeoutSec || 600}s.` });
-              return;
-            }
             const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
+            if (runState.finalizing || runState.stopped || runState.stopping) return;
+
             runState.consecutivePollErrors = 0;
             const st = conv?.state || conv?.conversation?.state || {};
             const rs = String(st.runState || '');
             const progress = readTranscriptProgress(this.config.brainDir, convId);
 
-            if (progress.steps.length > runState.lastStepCount) {
+            const hasNewSteps = progress.steps.length > runState.lastStepCount;
+            const hasMoreBytes = progress.byteLength > runState.lastTranscriptBytes;
+            if (hasNewSteps) {
               for (const s of progress.steps.slice(runState.lastStepCount)) {
                 this.store.pushLiveStep(cycle.id, round.iteration, s);
               }
               runState.lastStepCount = progress.steps.length;
             }
-
-            if (rs === 'RUN_STATE_RUNNING') {
-              runState.sawRunning = true;
-              return;
-            }
-            if (rs === 'RUN_STATE_CANCELLING') {
-              runState.sawRunning = true;
-              runState.sawCancelling = true;
-              return;
+            if (hasNewSteps || hasMoreBytes) {
+              runState.lastActivityAtMs = Date.now();
+              runState.lastTranscriptBytes = progress.byteLength;
             }
 
-            const elapsed = Date.now() - runState.pollStartedAtMs;
+            if (rs && !['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING', 'RUN_STATE_IDLE'].includes(rs)) {
+              if (runState.lastWaitingState !== rs) {
+                runState.lastWaitingState = rs;
+                this.store.pushLiveStep(cycle.id, round.iteration, `Antigravity state: ${rs}`, { forceFlush: true });
+              }
+            }
+
+            const now = Date.now();
+            const elapsed = now - runState.pollStartedAtMs;
             const settledIdle =
               rs === 'RUN_STATE_IDLE' &&
               (runState.sawRunning || progress.hasFinalPlanner || elapsed >= Math.max(6000, (this.config.pollIntervalMs || 2000) * 3));
@@ -388,12 +664,65 @@ export class LoopExecutor extends EventEmitter {
               const summary = progress.finalResponse || String(st.summary || '').trim() || 'Antigravity session completed.';
               this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
               await finalize({ status: 'completed', response: summary, usage: progress.usage });
+              return;
+            }
+
+            if (rs === 'RUN_STATE_RUNNING') {
+              runState.sawRunning = true;
+            } else if (rs === 'RUN_STATE_CANCELLING') {
+              runState.sawRunning = true;
+              runState.sawCancelling = true;
+            }
+
+            const lastStep = progress.steps[progress.steps.length - 1] || '';
+            const isWaitingOnQueueTool = rs === 'RUN_STATE_RUNNING' && isQueueWaitStep(lastStep);
+            const wallTimedOut = now - runState.pollStartedAtMs > maxWallTimeoutMs;
+            const idleTimedOut = !isWaitingOnQueueTool && now - runState.lastActivityAtMs > idleTimeoutMs;
+
+            if (wallTimedOut || idleTimedOut) {
+              runState.stopping = true;
+              if (runState.pollTimer) {
+                clearInterval(runState.pollTimer);
+                runState.pollTimer = null;
+              }
+              const cancelRes = await this._cancelRemoteConversation(convId);
+              if (!cancelRes.stopped) {
+                this._markLingering(rKey, convId);
+              }
+              this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled (timeout)', {
+                forceFlush: true,
+              });
+              const reason = wallTimedOut
+                ? `Timed out after max wall limit (${maxWallTimeoutSec}s).`
+                : `Timed out after ${idleTimeoutSec}s of inactivity.`;
+              await finalize({
+                status: 'failed',
+                response: progress.finalResponse,
+                usage: progress.usage,
+                error: cancelRes.stopped
+                  ? reason
+                  : `${reason} Remote conversation ${convId} still ${cancelRes.runState}.`,
+              });
+              return;
             }
           } catch (err) {
+            if (runState.finalizing || runState.stopped || runState.stopping) return;
             runState.consecutivePollErrors += 1;
             const httpStatus = Number(err?.status) || 0;
             const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
-            if (fatalHttp || runState.consecutivePollErrors >= 5 || Date.now() - runState.pollStartedAtMs > timeoutMs) {
+            const timedOut =
+              Date.now() - runState.pollStartedAtMs > maxWallTimeoutMs ||
+              Date.now() - runState.lastActivityAtMs > idleTimeoutMs;
+            if (fatalHttp || runState.consecutivePollErrors >= 5 || timedOut) {
+              runState.stopping = true;
+              if (runState.pollTimer) {
+                clearInterval(runState.pollTimer);
+                runState.pollTimer = null;
+              }
+              if (!fatalHttp) {
+                const cancelRes = await this._cancelRemoteConversation(convId);
+                if (!cancelRes.stopped) this._markLingering(rKey, convId);
+              }
               await finalize({ status: 'failed', error: err?.message || String(err) });
             }
           } finally {
@@ -448,7 +777,7 @@ export class LoopExecutor extends EventEmitter {
       '--output-format',
       'stream-json',
       '--print-timeout',
-      `${this.config.printTimeoutSec || 600}s`,
+      `${Math.max(1, Math.round(this.config.printTimeoutSec || 600))}s`,
     ];
     if (resume && cycle.conversationId) {
       args.push('--conversation', cycle.conversationId);
@@ -507,14 +836,14 @@ export class LoopExecutor extends EventEmitter {
 
       if (ev.event === 'init') {
         const cid = ev.conversation_id || ev.init?.conversation_id;
-        if (cid) this.store.setConversationId(cycle.id, cid);
+        if (cid) this.store.setConversationId(cycle.id, cid, round.iteration);
         this.store.pushLiveStep(cycle.id, round.iteration, `Started ${ev.init?.model || round.model}`);
         return;
       }
 
       if (ev.event === 'step_update' && ev.step_update) {
         const su = ev.step_update;
-        if (su.conversation_id) this.store.setConversationId(cycle.id, su.conversation_id);
+        if (su.conversation_id) this.store.setConversationId(cycle.id, su.conversation_id, round.iteration);
         if (su.text_delta) runState.textParts.push(String(su.text_delta));
         if (su.step_type && su.step_type !== 'system_message' && su.step_type !== 'user_input') {
           const label = su.tool_name || su.step_type;
@@ -526,7 +855,7 @@ export class LoopExecutor extends EventEmitter {
 
       if (ev.event === 'result' && ev.result) {
         runState.resultObj = ev.result;
-        if (ev.result.conversation_id) this.store.setConversationId(cycle.id, ev.result.conversation_id);
+        if (ev.result.conversation_id) this.store.setConversationId(cycle.id, ev.result.conversation_id, round.iteration);
         this.store.pushLiveStep(cycle.id, round.iteration, `Result: ${ev.result.status || 'DONE'}`);
       }
     };
@@ -690,6 +1019,25 @@ export class LoopExecutor extends EventEmitter {
         meta: { cycleId },
       });
       if (!run) {
+        if (this.hasConversationService()) {
+          const rKey = this._repoKey(cycle.repo);
+          const convIds = new Set();
+          if (cycle.conversationId) convIds.add(String(cycle.conversationId));
+          if (Array.isArray(cycle.conversationIds)) {
+            for (const cid of cycle.conversationIds) if (cid) convIds.add(String(cid));
+          }
+          if (Array.isArray(cycle.rounds)) {
+            for (const r of cycle.rounds) if (r?.conversationId) convIds.add(String(r.conversationId));
+          }
+          if (convIds.size > 0) {
+            void Promise.allSettled(
+              [...convIds].map(async (cid) => {
+                const res = await this._cancelRemoteConversation(cid);
+                if (res.stopped) this._clearLingering(rKey, cid);
+              }),
+            );
+          }
+        }
         this.emit('round_finished', { cycleId, status: 'stopped' });
       }
       return { ok: true, cycleId, action: 'stop', status: 'stopped' };
@@ -725,13 +1073,38 @@ export class LoopExecutor extends EventEmitter {
 
   shutdown() {
     this.stopControlWatcher();
-    for (const [cycleId, run] of this.activeRuns.entries()) {
+    const drainTasks = [];
+    for (const [cycleId, run] of [...this.activeRuns.entries()]) {
       run.stopped = true;
-      if (run.pollTimer) clearInterval(run.pollTimer);
+      run.stopping = true;
+      if (run.pollTimer) {
+        clearInterval(run.pollTimer);
+        run.pollTimer = null;
+      }
       if (run.child) killProcessTree(run.child);
-      this.store.setCycleStatus(cycleId, 'stopped');
+      this.store.finishRound(cycleId, run.iteration, {
+        status: 'stopped',
+        error: 'Server shut down.',
+      });
+
+      if (run.backend === 'conversation' && run.conversationId && this.hasConversationService()) {
+        const cid = run.conversationId;
+        const rKey = run.rKey;
+        const task = this._cancelRemoteConversation(cid)
+          .then((res) => {
+            if (!res.stopped) this._markLingering(rKey, cid);
+          })
+          .catch(() => {})
+          .finally(() => {
+            this.activeRuns.delete(cycleId);
+            if (this.repoLocks.get(rKey) === cycleId) this.repoLocks.delete(rKey);
+          });
+        drainTasks.push(task);
+      } else {
+        this.activeRuns.delete(cycleId);
+        if (this.repoLocks.get(run.rKey) === cycleId) this.repoLocks.delete(run.rKey);
+      }
     }
-    this.activeRuns.clear();
-    this.repoLocks.clear();
+    return drainTasks.length ? Promise.allSettled(drainTasks) : Promise.resolve();
   }
 }

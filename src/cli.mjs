@@ -51,6 +51,10 @@ async function runServe(opts) {
   const config = loadConfig(opts);
   const store = new OrchestratorStore(getOrchestratorDataDir());
   const executor = new LoopExecutor({ store, config });
+  const reconciled = await executor.reconcileStartupState();
+  if (reconciled.length > 0) {
+    console.log(`Reconciled ${reconciled.length} orphaned cycle(s) from previous server session.`);
+  }
   executor.startControlWatcher(1000);
 
   const { server, oauth } = createOrchestratorHttpServer({ config, store, executor });
@@ -65,24 +69,22 @@ async function runServe(opts) {
   const localUrl = `http://${config.host}:${actualPort}`;
   const mcpUrl = `${config.publicUrl || localUrl}/mcp`;
 
-  store.writeServerInfo({
+  const execBackend = executor.hasConversationService() ? 'conversation' : 'cli';
+  const serverInfo = {
     host: config.host,
     port: actualPort,
     publicUrl: config.publicUrl,
     pairingCode: config.noAuth ? '' : oauth.pairingCode,
     allowedRepos: config.allowedRepos,
     noAuth: config.noAuth,
-  });
+    execBackend,
+    orchestratorDir: process.cwd(),
+  };
+
+  store.writeServerInfo(serverInfo);
 
   const heartbeat = setInterval(() => {
-    store.writeServerInfo({
-      host: config.host,
-      port: actualPort,
-      publicUrl: config.publicUrl,
-      pairingCode: config.noAuth ? '' : oauth.pairingCode,
-      allowedRepos: config.allowedRepos,
-      noAuth: config.noAuth,
-    });
+    store.writeServerInfo(serverInfo);
   }, 15_000);
   heartbeat.unref?.();
 
@@ -103,11 +105,19 @@ async function runServe(opts) {
   console.log(`Allowed repos (${config.allowedRepos.length}):`);
   for (const r of config.allowedRepos) console.log(`  - ${r}`);
 
+  let shuttingDown = false;
   const cleanup = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     clearInterval(heartbeat);
-    executor.shutdown();
-    store.clearServerInfo();
-    server.close(() => process.exit(0));
+    const drain = Promise.race([
+      Promise.resolve(executor.shutdown()),
+      new Promise((r) => setTimeout(r, Math.min(3000, config.cancelDrainMs || 3000))),
+    ]);
+    void drain.finally(() => {
+      store.clearServerInfo();
+      server.close(() => process.exit(0));
+    });
   };
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);

@@ -7,9 +7,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 
-import { discoverAntigravityProjectMap, loadConfig, resolveProjectIdForRepo } from '../src/config.mjs';
+import { discoverAntigravityProjectMap, loadConfig, resolveExecutorModel, resolveProjectIdForRepo } from '../src/config.mjs';
 import { OrchestratorStore, writeJsonAtomic } from '../src/store.mjs';
-import { LoopExecutor, readTranscriptProgress } from '../src/executor.mjs';
+import { LoopExecutor, isQueueWaitStep, readTranscriptProgress } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import { listRepoFiles, readRepoFile, resolveAllowedRepo, resolveSafeFile, searchRepoCode } from '../src/workspace.mjs';
 
@@ -396,9 +396,14 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
   fs.writeFileSync(path.join(repo, 'new_file.js'), 'export const created = true;\n', 'utf8');
   const mockAgy = writeMockAgyScript(tmp);
 
-  // Invalid config flags rejected
+  // Invalid config flags & model/effort selection
   assert.throws(() => loadConfig({ allowedRepos: [repo], port: 'abc' }), /Invalid port/);
   assert.throws(() => loadConfig({ allowedRepos: [path.join(tmp, 'missing-dir')] }), /None of the specified/);
+  assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-xhigh');
+  assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-4-hydrogen-low');
+  assert.equal(resolveExecutorModel('orchestrator-neon'), 'gemini-pro-orchestrator-neon');
+  assert.throws(() => resolveExecutorModel('carbon', 'xhigh'), /does not support effort/);
+  assert.throws(() => resolveExecutorModel('neon', 'ultra'), /Unsupported effort/);
   // Invalid end_line rejected
   assert.throws(() => readRepoFile(repo, 'app.js', 1, 'abc'), /Invalid end_line/);
   // credentials.json blocked in search_code
@@ -598,6 +603,7 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
   const mockAgy = writeMockAgyScript(tmp);
 
   const createdReqs = [];
+  const cancelReqs = [];
   const convStates = new Map();
   let seq = 1;
 
@@ -605,7 +611,8 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     const chunks = [];
     for await (const ch of req) chunks.push(ch);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-    assert.equal(req.headers['x-antigravity-csrf-token'], 'csrf_test_tok');
+    const csrf = req.headers['x-antigravity-csrf-token'] || req.headers['x-codeium-csrf-token'];
+    assert.equal(csrf, 'csrf_test_tok');
 
     if (req.url === '/product.v1.ConversationService/CreateConversation') {
       createdReqs.push(body);
@@ -614,7 +621,7 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
       const isSlow = promptText.includes('STAY_RUNNING');
       const isCancel = promptText.includes('CANCEL_IN_IDE');
       const isNotFound = promptText.includes('DELETE_CONVERSATION');
-      convStates.set(id, { id, polls: 0, isSlow, isCancel, isNotFound });
+      convStates.set(id, { id, polls: 0, isSlow, isCancel, isNotFound, cancelled: false, cancelPolls: 0 });
 
       const logDir = path.join(brainDir, id, '.system_generated', 'logs');
       fs.mkdirSync(logDir, { recursive: true });
@@ -637,12 +644,33 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
       return;
     }
 
+    if (req.url === '/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation') {
+      cancelReqs.push({ method: 'CancelCascadeInvocation', body });
+      const rec = convStates.get(body.cascadeId);
+      if (rec) rec.cancelled = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+
     if (req.url === '/product.v1.ConversationService/GetConversation') {
       const rec = convStates.get(body.conversationId);
+      if (!rec) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found', message: 'unknown' }));
+        return;
+      }
       rec.polls += 1;
       if (rec.isNotFound) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: 'not_found', message: 'deleted' }));
+        return;
+      }
+      if (rec.cancelled) {
+        rec.cancelPolls += 1;
+        const rs = rec.cancelPolls === 1 ? 'RUN_STATE_CANCELLING' : 'RUN_STATE_IDLE';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: rec.id, state: { runState: rs } }));
         return;
       }
       if (rec.isCancel) {
@@ -694,6 +722,7 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     csrfToken: 'csrf_test_tok',
     brainDir,
     pollIntervalMs: 50,
+    cancelDrainMs: 600,
     projectMap,
     agyBin: [process.execPath, mockAgy],
   });
@@ -727,11 +756,15 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     const done2 = await executor.waitForCycle(cycle.id, 5);
     assert.equal(done2.status, 'awaiting_review');
     assert.equal(done2.conversationId, 'conv_ui_2');
+    assert.deepEqual(done2.conversationIds, ['conv_ui_1', 'conv_ui_2']);
+    assert.equal(done2.rounds[0].conversationId, 'conv_ui_1');
+    assert.equal(done2.rounds[1].conversationId, 'conv_ui_2');
     assert.equal(createdReqs[1].title, '[Carbon Fix #2] Fix math');
     assert.ok(createdReqs[1].prompt[0].text.includes('Use + instead of -'));
     assert.ok(createdReqs[1].prompt[0].text.includes('Check NaN'));
+    assert.ok(createdReqs[1].prompt[0].text.includes('Execute autonomously'));
 
-    // 3. Stop cleanly stops polling an active ConversationService session
+    // 3. Stop cleanly sends remote cancel RPC, drains to IDLE, and releases repo lock
     const slow = store.createCycle({
       title: 'Slow UI run',
       repo,
@@ -745,6 +778,9 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     const stopped = await executor.waitForCycle(slow.id, 3);
     assert.equal(stopped.status, 'stopped');
     assert.equal(executor.isRunning(slow.id), false);
+    assert.equal(executor.getRepoLockOwner(repo), null);
+    assert.ok(cancelReqs.some((c) => c.body.cascadeId === stopped.conversationId && c.body.killBackgroundTasks === true));
+    assert.ok(stopped.rounds[0].liveSteps.some((s) => s.includes('Antigravity session stopped')));
 
     // 3b. Cancelling inside Antigravity tab marks round stopped (NOT completed)
     const cancelled = store.createCycle({
@@ -805,7 +841,310 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
     assert.equal(fbDone.status, 'awaiting_review');
     assert.ok(fbDone.rounds[0].response.includes('Fixed add() operator to +'));
   } finally {
-    executor.shutdown();
+    await executor.shutdown();
+    try {
+      await new Promise((r) => mockLs.close(r));
+    } catch {
+      // already closed
+    }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('7. ConversationService remote cancel on timeout/shutdown, anti-duplicate pre-launch guard, startup reconciliation, and activity/queue-aware timeouts', async () => {
+  const tmp = makeTempDir('orch-conv-hardening-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  const createdReqs = [];
+  const cancelCalls = [];
+  const convStates = new Map();
+  let seq = 1;
+
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      createdReqs.push(body);
+      const id = `conv_h_${seq++}`;
+      const promptText = String(body.prompt?.[0]?.text || '');
+      const refuseCancel = promptText.includes('REFUSE_CANCEL');
+      const queueWait = promptText.includes('QUEUE_WAIT');
+      convStates.set(id, { id, runState: 'RUN_STATE_RUNNING', refuseCancel, cancelDrains: 0 });
+
+      const logDir = path.join(brainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const transcriptLines = queueWait
+        ? [
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'RUNNING',
+              content: 'Queued build...',
+              tool_calls: [{ name: 'mcp_agy-toolkit_lab_build_and_test' }],
+            }),
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              content: 'Running perf_compare via call_mcp_tool...',
+              tool_calls: [
+                {
+                  name: 'call_mcp_tool',
+                  arguments: JSON.stringify({ server_name: 'perfhelper', tool_name: 'perf_compare' }),
+                },
+              ],
+            }),
+          ]
+        : [
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'RUNNING',
+              content: 'Working...',
+              tool_calls: [{ name: 'read_file' }],
+            }),
+          ];
+      fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), transcriptLines.join('\n') + '\n', 'utf8');
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }));
+      return;
+    }
+
+    if (req.url === '/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation') {
+      cancelCalls.push({ method: 'CancelCascadeInvocation', id: body.cascadeId, killBg: body.killBackgroundTasks });
+      const rec = convStates.get(body.cascadeId);
+      if (rec && !rec.refuseCancel) {
+        rec.runState = 'RUN_STATE_CANCELLING';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+
+    if (req.url === '/exa.language_server_pb.LanguageServerService/ForceStopCascadeTree') {
+      cancelCalls.push({ method: 'ForceStopCascadeTree', id: body.conversationId });
+      const rec = convStates.get(body.conversationId);
+      if (rec && !rec.refuseCancel) {
+        rec.runState = 'RUN_STATE_IDLE';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ stoppedConversationIds: [body.conversationId] }));
+      return;
+    }
+
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      const rec = convStates.get(body.conversationId);
+      if (!rec) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+        return;
+      }
+      if (rec.runState === 'RUN_STATE_CANCELLING') {
+        rec.cancelDrains += 1;
+        if (rec.cancelDrains >= 2) rec.runState = 'RUN_STATE_IDLE';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: rec.id, state: { runState: rec.runState } }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${mockLs.address().port}`;
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'conversation',
+    lsAddress: lsAddr,
+    csrfToken: 'csrf_h_tok',
+    brainDir,
+    pollIntervalMs: 50,
+    printTimeoutSec: 0.25,
+    maxWallTimeoutSec: 0.9,
+    cancelDrainMs: 250,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+
+  try {
+    // 1. Idle timeout cancels remote conversation, drains to IDLE, and releases repoLock
+    const cTimeout = store.createCycle({
+      title: 'Idle timeout test',
+      repo,
+      plan: 'DO_NOTHING_IDLE',
+      executorModel: 'gemini-4-neon-high',
+      maxIterations: 2,
+    });
+    executor.startImplementation(cTimeout.id);
+    const doneTimeout = await executor.waitForCycle(cTimeout.id, 4);
+    assert.equal(doneTimeout.status, 'failed');
+    assert.match(doneTimeout.rounds[0].error || '', /inactivity/i);
+    assert.equal(executor.getRepoLockOwner(repo), null);
+    assert.equal(convStates.get(doneTimeout.conversationId).runState, 'RUN_STATE_IDLE');
+    assert.ok(cancelCalls.some((c) => c.id === doneTimeout.conversationId));
+    assert.ok(doneTimeout.rounds[0].liveSteps.some((s) => s.includes('cancelled (timeout)')));
+
+    // 2. If previous conversation refuses cancel and stays RUNNING, next round / startFix aborts BEFORE CreateConversation
+    const cStubborn = store.createCycle({
+      title: 'Stubborn tab',
+      repo,
+      plan: 'REFUSE_CANCEL',
+      executorModel: 'gemini-4-neon-high',
+      maxIterations: 3,
+    });
+    executor.startImplementation(cStubborn.id);
+    const stubbornDone = await executor.waitForCycle(cStubborn.id, 4);
+    assert.equal(stubbornDone.status, 'failed');
+    assert.equal(convStates.get(stubbornDone.conversationId).runState, 'RUN_STATE_RUNNING');
+
+    const createdBeforeFix = createdReqs.length;
+    store.recordReview(cStubborn.id, {
+      verdict: 'changes_requested',
+      summary: 'Try round 2',
+      feedback: 'Should be blocked by active conv guard',
+    });
+    executor.startFix(cStubborn.id, store.getCycle(cStubborn.id).rounds[0].review);
+    const blockedFix = await executor.waitForCycle(cStubborn.id, 4);
+    assert.equal(blockedFix.status, 'failed');
+    assert.equal(createdReqs.length, createdBeforeFix, 'Must NOT call CreateConversation while prior conversation is still RUNNING');
+    assert.match(blockedFix.rounds[1].error || '', /still has active Antigravity conversation/);
+
+    // Post-timeout applyControl(id, 'stop') when !run cancels lingering conversation & clears lingering state
+    const stubbornConvId = stubbornDone.conversationId;
+    const cancelCountBeforeStop = cancelCalls.length;
+    convStates.get(stubbornConvId).refuseCancel = false;
+    const stopLingering = executor.applyControl(cStubborn.id, 'stop');
+    assert.equal(stopLingering.ok, true);
+    const stopDeadline = Date.now() + 1500;
+    while (
+      Date.now() < stopDeadline &&
+      (convStates.get(stubbornConvId).runState !== 'RUN_STATE_IDLE' ||
+        executor.lingeringConversations.has(executor._repoKey(repo)))
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(cancelCalls.length > cancelCountBeforeStop, 'stop on inactive cycle must send remote cancel RPC');
+    assert.equal(convStates.get(stubbornConvId).runState, 'RUN_STATE_IDLE');
+    assert.equal(executor.lingeringConversations.has(executor._repoKey(repo)), false);
+
+    // 3. Continuous transcript activity prevents premature idleTimeout and enforces maxWallTimeoutSec
+    const cActive = store.createCycle({
+      title: 'Active transcript then wall timeout',
+      repo,
+      plan: 'ACTIVE_STREAM',
+      executorModel: 'gemini-4-neon-high',
+    });
+    const startActiveMs = Date.now();
+    executor.startImplementation(cActive.id);
+    // Keep appending transcript bytes every 80ms so idleTimeout (250ms) does not fire prematurely
+    const heartbeat = setInterval(() => {
+      const cur = store.getCycle(cActive.id);
+      if (!cur?.conversationId) return;
+      const logFile = path.join(brainDir, cur.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (fs.existsSync(logFile)) {
+        fs.appendFileSync(logFile, JSON.stringify({ type: 'GENERIC', content: 'progress tick ' + Date.now() }) + '\n', 'utf8');
+      }
+    }, 80);
+    let doneActive;
+    try {
+      doneActive = await executor.waitForCycle(cActive.id, 4);
+    } finally {
+      clearInterval(heartbeat);
+    }
+    const elapsedActiveMs = Date.now() - startActiveMs;
+    assert.equal(doneActive.status, 'failed');
+    assert.match(doneActive.rounds[0].error || '', /max wall limit/i);
+    assert.ok(elapsedActiveMs >= 750, `Expected wall timeout (~900ms), got ${elapsedActiveMs}ms`);
+    assert.equal(convStates.get(doneActive.conversationId).runState, 'RUN_STATE_IDLE');
+
+    // 4. Waiting on a fila-build/queue tool (including unwrapped call_mcp_tool:perf_compare) does NOT trip idleTimeout
+    assert.equal(isQueueWaitStep('mcp_agy-toolkit_lab_build_and_test (RUNNING)'), true);
+    assert.equal(isQueueWaitStep('call_mcp_tool:perf_compare (DONE)'), true);
+    assert.equal(isQueueWaitStep('call_mcp_tool:perf_sweep (DONE)'), true);
+    assert.equal(isQueueWaitStep('call_mcp_tool:perf_validate (DONE)'), true);
+    assert.equal(isQueueWaitStep('call_mcp_tool (DONE)'), false);
+
+    const cQueue = store.createCycle({
+      title: 'Queue build wait',
+      repo,
+      plan: 'QUEUE_WAIT',
+      executorModel: 'gemini-4-neon-high',
+    });
+    const startQueueMs = Date.now();
+    executor.startImplementation(cQueue.id);
+    // Wait 420ms (> idleTimeoutSec 250ms, < maxWallTimeoutSec 900ms), then complete cleanly
+    await new Promise((r) => setTimeout(r, 420));
+    const qCid = store.getCycle(cQueue.id).conversationId;
+    const qProg = readTranscriptProgress(brainDir, qCid);
+    assert.ok(qProg.steps.includes('call_mcp_tool:perf_compare (DONE)'), `Expected unwrapped step, got: ${qProg.steps}`);
+    assert.equal(isQueueWaitStep(qProg.steps[qProg.steps.length - 1]), true);
+    assert.equal(executor.isRunning(cQueue.id), true, 'Must stay alive past idleTimeout while waiting on call_mcp_tool:perf_compare');
+    const qLog = path.join(brainDir, qCid, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.appendFileSync(
+      qLog,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Build finished cleanly' }) + '\n',
+      'utf8',
+    );
+    convStates.get(qCid).runState = 'RUN_STATE_IDLE';
+    const doneQueue = await executor.waitForCycle(cQueue.id, 3);
+    assert.equal(doneQueue.status, 'awaiting_review');
+    assert.ok(Date.now() - startQueueMs >= 400);
+    assert.ok(doneQueue.rounds[0].response.includes('Build finished cleanly'));
+
+    // 5. Startup reconciliation cleans orphaned executing cycles & cancels their remote conversations
+    convStates.set('conv_orphan_99', { id: 'conv_orphan_99', runState: 'RUN_STATE_RUNNING', refuseCancel: false, cancelDrains: 0 });
+    const orphanStore = new OrchestratorStore(path.join(tmp, 'orphan-data'));
+    const orphanCycle = orphanStore.createCycle({
+      title: 'Interrupted by restart',
+      repo,
+      plan: 'Was executing before crash',
+      executorModel: 'gemini-4-neon-high',
+    });
+    orphanStore.beginRound(orphanCycle.id, { kind: 'implement', prompt: 'hi', model: 'gemini-4-neon-high' });
+    orphanStore.setConversationId(orphanCycle.id, 'conv_orphan_99', 1);
+    // Simulate fresh server boot loading persisted state from disk
+    const rebootedStore = new OrchestratorStore(path.join(tmp, 'orphan-data'));
+    const rebootedExec = new LoopExecutor({ store: rebootedStore, config });
+    const reconciled = await rebootedExec.reconcileStartupState();
+    assert.equal(reconciled.length, 1);
+    assert.equal(reconciled[0].cycleId, orphanCycle.id);
+    const afterReconcile = rebootedStore.getCycle(orphanCycle.id);
+    assert.equal(afterReconcile.status, 'failed');
+    assert.equal(afterReconcile.rounds[0].status, 'failed');
+    assert.equal(afterReconcile.rounds[0].conversationId, 'conv_orphan_99');
+    assert.deepEqual(afterReconcile.conversationIds, ['conv_orphan_99']);
+    assert.equal(convStates.get('conv_orphan_99').runState, 'RUN_STATE_IDLE');
+
+    // 6. shutdown() cancels active ConversationService session and drains before releasing repoLocks
+    const cShut = store.createCycle({
+      title: 'Shutdown drain',
+      repo,
+      plan: 'SHUTDOWN_TEST',
+      executorModel: 'gemini-4-neon-high',
+    });
+    executor.startImplementation(cShut.id);
+    await new Promise((r) => setTimeout(r, 100));
+    const shutCid = store.getCycle(cShut.id).conversationId;
+    assert.ok(shutCid);
+    const shutPromise = executor.shutdown();
+    assert.equal(executor.getRepoLockOwner(repo), cShut.id, 'repoLock must remain held while shutdown drains');
+    await shutPromise;
+    assert.equal(executor.getRepoLockOwner(repo), null);
+    assert.equal(convStates.get(shutCid).runState, 'RUN_STATE_IDLE');
+    assert.equal(store.getCycle(cShut.id).status, 'stopped');
+  } finally {
+    await executor.shutdown();
     try {
       await new Promise((r) => mockLs.close(r));
     } catch {

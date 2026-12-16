@@ -82,7 +82,7 @@ export const TOOLS = [
   {
     name: 'start_cycle',
     description:
-      'Submits Carbon’s implementation plan and launches Antigravity (Neon/Hydrogen) to execute it. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
+      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Carbon MUST choose the optimal executor model and effort per task complexity (hydrogen low/medium/high for simple/UI/docs/small fixes; neon medium/high/xhigh for multi-file features, debugging, systems/Vulkan/concurrency; orchestrator-neon/argon for broad multi-module orchestration; reserve carbon for rare deep local architecture). Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,7 +96,16 @@ export const TOOLS = [
         },
         executor: {
           type: 'string',
-          description: `Executor model alias (${Object.keys(MODEL_ALIASES).join(', ')}). Default: neon.`,
+          description: `Executor model alias chosen by Carbon (${Object.keys(MODEL_ALIASES).join(', ')}). Choose based on task difficulty.`,
+        },
+        effort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high', 'xhigh'],
+          description: 'Optional reasoning effort level combined with executor family (e.g. executor="neon", effort="xhigh" -> gemini-4-neon-xhigh).',
+        },
+        model_reason: {
+          type: 'string',
+          description: 'Optional 1-line justification for the chosen executor model & effort (shown in AGY Toolkit).',
         },
         max_iterations: {
           type: 'integer',
@@ -108,7 +117,7 @@ export const TOOLS = [
         },
         auto_start: {
           type: 'boolean',
-          description: 'Start Neon/Hydrogen immediately (default true).',
+          description: 'Start execution immediately (default true).',
         },
       },
       required: ['title', 'repo', 'plan'],
@@ -218,6 +227,7 @@ function summarizeCycleForPoll(cycle, running) {
       ? {
           iteration: latest.iteration,
           kind: latest.kind,
+          conversation_id: latest.conversationId || null,
           status: latest.status,
           duration_ms: latest.durationMs,
           live_steps: latest.liveSteps,
@@ -248,11 +258,18 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           return okJson({
             workflow: [
               '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
-              '2. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor="neon"|"hydrogen").',
-              '3. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review".',
-              '4. Review the executor summary and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
-              '5. If verdict="changes_requested", auto_fix dispatches Neon/Hydrogen on the same conversation; keep polling with poll_cycle until approved or max_iterations reached.',
+              '2. Decide the best executor model + effort for the task complexity (e.g. hydrogen + low/medium for small fixes/docs/UI, neon + high/xhigh for multi-file features/systems/bugs, orchestrator-neon/argon for broad refactors).',
+              '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, effort, model_reason).',
+              '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review".',
+              '5. Review the executor summary and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
+              '6. If verdict="changes_requested", auto_fix dispatches the next round; keep polling with poll_cycle until approved or max_iterations reached.',
             ],
+            model_selection_policy: {
+              'hydrogen (low|medium|high|xhigh)': 'Fast & economical: docs, CSS/UI tweaks, simple fixes, small unit tests.',
+              'neon (low|medium|high|xhigh)': 'Strong coding & debugging: multi-file features, bug fixes, Vulkan/C++/Rust/concurrency.',
+              'orchestrator-neon / orchestrator-argon': 'Broad multi-module orchestration tasks.',
+              'carbon (low|medium|high)': 'Reserve only for rare heavy local architecture tasks (prefer hydrogen/neon to conserve Antigravity Carbon quota).',
+            },
             default_executor: config.defaultExecutor,
             executor_aliases: MODEL_ALIASES,
             max_iterations_default: config.maxIterations,
@@ -290,7 +307,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             return errText('start_cycle is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
           }
           const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
-          const executorModel = resolveExecutorModel(args.executor || config.defaultExecutor);
+          const executorModel = resolveExecutorModel(args.executor || config.defaultExecutor, args.effort || '');
           const maxIterations = Math.max(
             1,
             Math.min(5, Number(args.max_iterations ?? config.maxIterations) || config.maxIterations),
@@ -305,6 +322,14 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             }
           }
 
+          const modelReason = String(args.model_reason || '').trim();
+          const combinedNotes = [
+            modelReason ? `Model choice (${executorModel}): ${modelReason}` : '',
+            String(args.carbon_notes || '').trim(),
+          ]
+            .filter(Boolean)
+            .join('\n');
+
           const cycle = store.createCycle({
             title: args.title,
             repo,
@@ -312,7 +337,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             acceptanceCriteria: args.acceptance_criteria,
             executorModel,
             maxIterations,
-            carbonNotes: args.carbon_notes,
+            carbonNotes: combinedNotes,
           });
 
           let launch = { started: false };
