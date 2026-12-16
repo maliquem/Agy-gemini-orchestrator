@@ -18,6 +18,7 @@ function parseArgs(argv) {
     else if (a === '--repos' && args[i + 1]) opts.allowedRepos = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--executor' && args[i + 1]) opts.defaultExecutor = args[++i];
     else if (a === '--max-iterations' && args[i + 1]) opts.maxIterations = Number(args[++i]);
+    else if (a === '--backend' && args[i + 1]) opts.executionBackend = args[++i];
     else if (a === '--agy-bin' && args[i + 1]) opts.agyBin = args[++i];
     else if (a === '--no-auth') opts.noAuth = true;
     else if (a === '-h' || a === '--help') return { cmd: 'help', opts };
@@ -41,6 +42,7 @@ Options:
   --repos <a,b>          Comma-separated allowed repository paths
   --executor <alias>     Default executor (neon|neon-high|hydrogen|hydrogen-high)
   --max-iterations <1-5> Max execute/fix rounds per cycle (default: 3)
+  --backend <mode>       Execution backend: auto|conversation|cli (default: auto)
   --no-auth              Disable OAuth ONLY for local 127.0.0.1 testing
 `);
 }
@@ -92,6 +94,9 @@ async function runServe(opts) {
     console.log(`Auth         : DISABLED (loopback test mode only)`);
   }
   console.log(`Default exec : ${config.defaultExecutor} (max ${config.maxIterations} rounds)`);
+  console.log(
+    `Exec backend : ${executor.hasConversationService() ? `Antigravity UI (ConversationService @ ${config.lsAddress})` : 'agy CLI fallback'} [mode=${config.executionBackend}]`,
+  );
   console.log(`Allowed repos (${config.allowedRepos.length}):`);
   for (const r of config.allowedRepos) console.log(`  - ${r}`);
 

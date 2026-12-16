@@ -1,5 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { resolveProjectIdForRepo } from './config.mjs';
 import { getGitSnapshot, redactSecrets } from './workspace.mjs';
 import { appendToolkitActivity } from './store.mjs';
 
@@ -16,11 +19,11 @@ function buildImplementPrompt(cycle) {
     ? `\n\nAcceptance Criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
     : '';
   return clipPrompt(
-    `You are executing an implementation plan authored by Carbon (architect/reviewer) in repository "${cycle.repoName}".\n` +
+    `You are executing an implementation plan authored by Carbon (architect/reviewer) in repository "${cycle.repoName}" (${cycle.repo}).\n` +
       `Task: ${cycle.title}\n\n` +
       `Plan:\n${cycle.plan}${criteria}\n\n` +
       `Instructions:\n` +
-      `- Implement the plan cleanly in the current workspace.\n` +
+      `- Implement the plan cleanly in "${cycle.repo}".\n` +
       `- Run relevant build/tests to verify your changes.\n` +
       `- Do NOT push to remote.\n` +
       `- End with a concise summary of changed files, test results, and any remaining risk so Carbon can review your work.`,
@@ -28,17 +31,20 @@ function buildImplementPrompt(cycle) {
 }
 
 function buildFixPrompt(cycle, review, isResume) {
+  const latestRound = cycle.rounds[cycle.rounds.length - 1];
+  const prevDiffBlock = !isResume && latestRound?.diffStat ? `\n\nPrevious Round Diff Stat:\n${latestRound.diffStat}` : '';
   const header = isResume
     ? `Carbon reviewed your previous round (#${cycle.iteration}) and requested fixes.`
-    : `You are continuing task "${cycle.title}" in "${cycle.repoName}". Carbon reviewed round #${cycle.iteration} and requested fixes.\n\nOriginal Plan:\n${cycle.plan}`;
+    : `You are continuing task "${cycle.title}" in repository "${cycle.repoName}" (${cycle.repo}). Carbon reviewed round #${cycle.iteration} and requested fixes.\n\nOriginal Plan:\n${cycle.plan}${prevDiffBlock}`;
   return clipPrompt(
     `${header}\n\n` +
       `Review Verdict: ${review.verdict}\n` +
       (review.summary ? `Review Summary:\n${review.summary}\n\n` : '') +
       (review.feedback ? `Required Fixes:\n${review.feedback}\n\n` : '') +
       `Instructions:\n` +
-      `- Fix every confirmed issue above cleanly.\n` +
+      `- Fix every confirmed issue above cleanly in "${cycle.repo}".\n` +
       `- Re-run relevant build/tests to verify.\n` +
+      `- Do NOT push to remote.\n` +
       `- End with a concise summary of fixes and verification results.`,
   );
 }
@@ -58,15 +64,63 @@ function killProcessTree(child) {
   }
 }
 
+export function readTranscriptProgress(brainDir, conversationId) {
+  if (!brainDir || !conversationId) return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
+  const filePath = path.join(brainDir, String(conversationId), '.system_generated', 'logs', 'transcript.jsonl');
+  if (!fs.existsSync(filePath)) return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
+  try {
+    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
+    const steps = [];
+    let finalResponse = '';
+    let usage = null;
+    let hasFinalPlanner = false;
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (obj?.type === 'PLANNER_RESPONSE') {
+        if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+          for (const tc of obj.tool_calls) {
+            const name = tc?.name || tc?.tool_name || 'tool';
+            steps.push(`${name} (${obj.status || 'DONE'})`);
+          }
+        } else if (typeof obj.content === 'string' && obj.content.trim()) {
+          finalResponse = obj.content.trim();
+          hasFinalPlanner = true;
+        }
+        if (obj.input_tokens != null || obj.output_tokens != null) {
+          usage = {
+            input_tokens: Number(obj.input_tokens) || 0,
+            output_tokens: Number(obj.output_tokens) || 0,
+            cache_read_tokens: Number(obj.cache_read_tokens) || 0,
+          };
+        }
+      }
+    }
+    return { steps, finalResponse, usage, hasFinalPlanner };
+  } catch {
+    return { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false };
+  }
+}
+
 export class LoopExecutor extends EventEmitter {
   constructor({ store, config }) {
     super();
     this.store = store;
     this.config = config;
-    this.activeRuns = new Map(); // cycleId -> { child, repo, iteration, stopped }
+    this.activeRuns = new Map(); // cycleId -> { kind, child?, pollTimer?, repo, rKey, iteration, stopped, finalizing }
     this.repoLocks = new Map(); // normalized repo -> cycleId
     this.pausedCycles = new Set();
     this._controlTimer = null;
+  }
+
+  hasConversationService() {
+    const mode = this.config.executionBackend || 'auto';
+    if (mode === 'cli') return false;
+    return Boolean(this.config.lsAddress && this.config.csrfToken);
   }
 
   startControlWatcher(intervalMs = 1000) {
@@ -120,7 +174,8 @@ export class LoopExecutor extends EventEmitter {
     if (this.pausedCycles.has(cycleId) || cycle.status === 'paused' || cycle.status === 'stopped') {
       return { started: false, reason: `Cycle is ${cycle.status}.` };
     }
-    const resume = Boolean(cycle.conversationId);
+    const useConversationApi = this.hasConversationService();
+    const resume = !useConversationApi && Boolean(cycle.conversationId);
     const prompt = buildFixPrompt(cycle, review, resume);
     return this._launchRound(cycle, { kind: 'fix', prompt, resume });
   }
@@ -141,6 +196,214 @@ export class LoopExecutor extends EventEmitter {
       model: cycle.executorModel,
     });
 
+    if (this.hasConversationService()) {
+      return this._launchViaConversationService(cycle, round, { kind, prompt, rKey, resume });
+    }
+    if (this.config.executionBackend === 'conversation') {
+      this.store.finishRound(cycle.id, round.iteration, {
+        status: 'failed',
+        error: 'executionBackend="conversation" requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.',
+      });
+      throw new Error('executionBackend="conversation" requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.');
+    }
+    return this._launchViaCli(cycle, round, { prompt, resume, rKey });
+  }
+
+  async _callConversationApi(method, body) {
+    const res = await fetch(`http://${this.config.lsAddress}/product.v1.ConversationService/${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': this.config.csrfToken,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    return text ? JSON.parse(text) : {};
+  }
+
+  _launchViaConversationService(cycle, round, { kind, prompt, rKey, resume }) {
+    this.repoLocks.set(rKey, cycle.id);
+
+    const runState = {
+      backend: 'conversation',
+      repo: cycle.repo,
+      rKey,
+      iteration: round.iteration,
+      stopped: false,
+      finalizing: false,
+      conversationId: null,
+      sawRunning: false,
+      startedAtMs: Date.now(),
+      lastStepCount: 0,
+      pollTimer: null,
+      inFlightPoll: false,
+    };
+    this.activeRuns.set(cycle.id, runState);
+
+    const finalize = async ({ status, response = '', usage = null, error = null }) => {
+      if (runState.finalizing) return;
+      runState.finalizing = true;
+      if (runState.pollTimer) {
+        clearInterval(runState.pollTimer);
+        runState.pollTimer = null;
+      }
+      let finalStatus = status;
+      try {
+        const git = await getGitSnapshot(cycle.repo).catch(() => ({
+          status: '',
+          diffStat: '',
+          diff: '',
+        }));
+        this.store.finishRound(cycle.id, round.iteration, {
+          status: finalStatus,
+          response,
+          diffStat: git.diffStat,
+          diffPreview: git.diff,
+          gitStatus: git.status,
+          usage,
+          error,
+        });
+        if (this.pausedCycles.has(cycle.id) && finalStatus === 'completed') {
+          this.store.setCycleStatus(cycle.id, 'paused');
+        }
+      } catch {
+        finalStatus = 'failed';
+        try {
+          this.store.setCycleStatus(cycle.id, 'failed');
+        } catch {
+          // non-fatal
+        }
+      } finally {
+        this.activeRuns.delete(cycle.id);
+        if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
+        this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: finalStatus });
+      }
+    };
+
+    runState.stopNow = () => {
+      void finalize({
+        status: 'stopped',
+        error: 'Stopped in Carbon Loop (if the Antigravity tab is still executing, click Stop inside it).',
+      });
+    };
+
+    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap);
+    const titlePrefix = kind === 'fix' ? `[Carbon Fix #${round.iteration}]` : `[Carbon #${round.iteration}]`;
+    const body = {
+      title: `${titlePrefix} ${cycle.title}`.slice(0, 140),
+      model: round.model,
+      tags: ['carbon-loop', cycle.id],
+      prompt: [{ text: prompt }],
+      ...(projectId ? { projectId } : {}),
+    };
+
+    void (async () => {
+      try {
+        const created = await this._callConversationApi('CreateConversation', body);
+        const convId = created?.conversation?.id;
+        if (!convId) {
+          throw new Error('CreateConversation returned no conversation.id');
+        }
+        if (runState.stopped || runState.finalizing) return;
+
+        runState.conversationId = convId;
+        this.store.setConversationId(cycle.id, convId);
+        this.store.pushLiveStep(
+          cycle.id,
+          round.iteration,
+          `Antigravity session opened (${convId.slice(0, 8)})`,
+          { forceFlush: true },
+        );
+
+        const timeoutMs = (this.config.printTimeoutSec || 600) * 1000;
+        const pollOnce = async () => {
+          if (runState.finalizing || runState.stopped || runState.inFlightPoll) return;
+          runState.inFlightPoll = true;
+          try {
+            if (Date.now() - runState.startedAtMs > timeoutMs) {
+              await finalize({ status: 'failed', error: `Timed out after ${this.config.printTimeoutSec || 600}s.` });
+              return;
+            }
+            const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
+            const st = conv?.state || conv?.conversation?.state || {};
+            const rs = String(st.runState || '');
+            const progress = readTranscriptProgress(this.config.brainDir, convId);
+
+            if (progress.steps.length > runState.lastStepCount) {
+              for (const s of progress.steps.slice(runState.lastStepCount)) {
+                this.store.pushLiveStep(cycle.id, round.iteration, s);
+              }
+              runState.lastStepCount = progress.steps.length;
+            }
+
+            if (rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_CANCELLING') {
+              runState.sawRunning = true;
+              return;
+            }
+
+            const elapsed = Date.now() - runState.startedAtMs;
+            const settledIdle =
+              rs === 'RUN_STATE_IDLE' &&
+              (runState.sawRunning || progress.hasFinalPlanner || elapsed >= Math.max(6000, (this.config.pollIntervalMs || 2000) * 3));
+
+            if (settledIdle) {
+              const summary = progress.finalResponse || String(st.summary || '').trim() || 'Antigravity session completed.';
+              this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
+              await finalize({ status: 'completed', response: summary, usage: progress.usage });
+            }
+          } catch (err) {
+            if (Date.now() - runState.startedAtMs > timeoutMs) {
+              await finalize({ status: 'failed', error: err?.message || String(err) });
+            }
+          } finally {
+            runState.inFlightPoll = false;
+          }
+        };
+
+        runState.pollTimer = setInterval(() => {
+          void pollOnce();
+        }, this.config.pollIntervalMs || 2000);
+        runState.pollTimer.unref?.();
+        void pollOnce();
+      } catch (err) {
+        if (runState.stopped || runState.finalizing) return;
+        // Auto-fallback to agy CLI if Antigravity LS is unreachable in auto mode
+        if ((this.config.executionBackend || 'auto') === 'auto') {
+          this.activeRuns.delete(cycle.id);
+          if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
+          this.store.pushLiveStep(
+            cycle.id,
+            round.iteration,
+            `ConversationService unavailable (${err?.message || err}); falling back to agy CLI`,
+            { forceFlush: true },
+          );
+          try {
+            this._launchViaCli(cycle, round, { prompt, resume, rKey });
+          } catch {
+            // _launchViaCli already marked failed and emitted round_finished
+          }
+          return;
+        }
+        await finalize({ status: 'failed', error: err?.message || String(err) });
+      }
+    })();
+
+    return {
+      started: true,
+      backend: 'conversation',
+      cycleId: cycle.id,
+      iteration: round.iteration,
+      model: round.model,
+    };
+  }
+
+  _launchViaCli(cycle, round, { prompt, resume, rKey }) {
     const args = [
       '--model',
       round.model,
@@ -182,6 +445,7 @@ export class LoopExecutor extends EventEmitter {
     }
 
     const runState = {
+      backend: 'cli',
       child,
       repo: cycle.repo,
       rKey,
@@ -289,7 +553,7 @@ export class LoopExecutor extends EventEmitter {
         if (this.pausedCycles.has(cycle.id) && status === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
-      } catch (err) {
+      } catch {
         status = 'failed';
         try {
           this.store.setCycleStatus(cycle.id, 'failed');
@@ -310,7 +574,13 @@ export class LoopExecutor extends EventEmitter {
       void finalize(code ?? 1, null);
     });
 
-    return { started: true, cycleId: cycle.id, iteration: round.iteration, model: round.model };
+    return {
+      started: true,
+      backend: 'cli',
+      cycleId: cycle.id,
+      iteration: round.iteration,
+      model: round.model,
+    };
   }
 
   applyControl(cycleId, action) {
@@ -370,14 +640,18 @@ export class LoopExecutor extends EventEmitter {
       const run = this.activeRuns.get(cycleId);
       if (run) {
         run.stopped = true;
-        killProcessTree(run.child);
+        if (run.backend === 'conversation' && typeof run.stopNow === 'function') {
+          run.stopNow();
+        } else if (run.child) {
+          killProcessTree(run.child);
+        }
       }
       this.store.setCycleStatus(cycleId, 'stopped');
       appendToolkitActivity({
         action: 'loop_stopped',
         status: 'warn',
         title: `Parado · ${cycle.title}`,
-        detail: run ? 'Processo agy encerrado' : 'Ciclo encerrado',
+        detail: run ? 'Execução encerrada' : 'Ciclo encerrado',
         meta: { cycleId },
       });
       if (!run) {
@@ -418,7 +692,8 @@ export class LoopExecutor extends EventEmitter {
     this.stopControlWatcher();
     for (const [cycleId, run] of this.activeRuns.entries()) {
       run.stopped = true;
-      killProcessTree(run.child);
+      if (run.pollTimer) clearInterval(run.pollTimer);
+      if (run.child) killProcessTree(run.child);
       this.store.setCycleStatus(cycleId, 'stopped');
     }
     this.activeRuns.clear();

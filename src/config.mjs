@@ -50,32 +50,55 @@ export function resolveExecutorModel(input) {
   );
 }
 
-export function discoverAntigravityProjects(homeDir = os.homedir()) {
+export function discoverAntigravityProjectMap(homeDir = os.homedir()) {
   const dir = path.join(homeDir, '.gemini', 'config', 'projects');
-  if (!fs.existsSync(dir)) return [];
-  const repos = [];
-  const seen = new Set();
+  const map = new Map();
+  if (!fs.existsSync(dir)) return map;
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith('.json')) continue;
     try {
       const data = JSON.parse(stripBom(fs.readFileSync(path.join(dir, name), 'utf8')));
+      const id = String(data?.id || '').trim();
+      const projName = String(data?.name || '').trim();
       const resources = data?.projectResources?.resources;
-      if (!Array.isArray(resources)) continue;
+      if (!id || !Array.isArray(resources)) continue;
       for (const res of resources) {
         const uri = res?.folderUri || res?.gitFolder?.folderUri;
         if (!uri || typeof uri !== 'string') continue;
         const p = folderUriToPath(uri);
         if (!p || !fs.existsSync(p)) continue;
         const key = process.platform === 'win32' ? p.toLowerCase() : p;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        repos.push(p);
+        if (!map.has(key)) {
+          map.set(key, { id, name: projName || path.basename(p), folderPath: p });
+        }
       }
     } catch {
       // ignore malformed project files
     }
   }
-  return repos.sort();
+  return map;
+}
+
+export function discoverAntigravityProjects(homeDir = os.homedir()) {
+  const map = discoverAntigravityProjectMap(homeDir);
+  return [...map.values()].map((x) => x.folderPath).sort();
+}
+
+export function resolveProjectIdForRepo(repoPath, projectMap = null) {
+  const map = projectMap || discoverAntigravityProjectMap();
+  if (!repoPath || map.size === 0) return null;
+  let resolved;
+  try {
+    resolved = fs.realpathSync(repoPath);
+  } catch {
+    resolved = path.resolve(repoPath);
+  }
+  const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  if (map.has(key)) return map.get(key).id;
+  // Also try path.resolve without realpath in case of junction/case difference
+  const rawKey = process.platform === 'win32' ? path.resolve(repoPath).toLowerCase() : path.resolve(repoPath);
+  if (map.has(rawKey)) return map.get(rawKey).id;
+  return null;
 }
 
 export function folderUriToPath(rawUri) {
@@ -157,6 +180,22 @@ export function loadConfig(overrides = {}) {
   const printTimeoutSec = Math.max(30, Math.min(1800, Number(overrides.printTimeoutSec ?? fileCfg.printTimeoutSec ?? 600) || 600));
   const noAuth = Boolean(overrides.noAuth ?? false);
 
+  const rawBackend = String(
+    overrides.executionBackend ?? process.env.AGY_ORCHESTRATOR_BACKEND ?? fileCfg.executionBackend ?? 'auto',
+  )
+    .trim()
+    .toLowerCase();
+  if (!['auto', 'conversation', 'cli'].includes(rawBackend)) {
+    throw new Error(`Invalid executionBackend "${rawBackend}". Use auto, conversation, or cli.`);
+  }
+  const lsAddress = String(overrides.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? '').trim();
+  const csrfToken = String(overrides.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
+  const brainDir = path.resolve(
+    String(overrides.brainDir ?? process.env.AGY_BRAIN_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain')),
+  );
+  const pollIntervalMs = Math.max(50, Math.min(10_000, Number(overrides.pollIntervalMs ?? 2000) || 2000));
+  const projectMap = overrides.projectMap || null;
+
   if (noAuth && (publicUrl || (host !== '127.0.0.1' && host !== 'localhost'))) {
     throw new Error('Refusing --no-auth when publicUrl is set or host is non-loopback.');
   }
@@ -172,5 +211,11 @@ export function loadConfig(overrides = {}) {
     agyMode,
     printTimeoutSec,
     noAuth,
+    executionBackend: rawBackend,
+    lsAddress,
+    csrfToken,
+    brainDir,
+    pollIntervalMs,
+    projectMap,
   };
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -252,6 +253,7 @@ test('3. full automated Carbon -> Neon -> Carbon review -> Neon fix (--conversat
     host: '127.0.0.1',
     port: 0,
     noAuth: true,
+    executionBackend: 'cli',
     agyBin: [process.execPath, mockAgy],
   });
   const store = new OrchestratorStore(dataDir);
@@ -351,6 +353,7 @@ test('4. control.json stop command terminates a long-running execution cleanly',
     host: '127.0.0.1',
     port: 0,
     noAuth: true,
+    executionBackend: 'cli',
     agyBin: [process.execPath, mockAgy],
   });
   const store = new OrchestratorStore(dataDir);
@@ -407,6 +410,7 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
     host: '127.0.0.1',
     port: 0,
     noAuth: false,
+    executionBackend: 'cli',
     agyBin: [process.execPath, mockAgy],
   });
   const store = new OrchestratorStore(dataDir);
@@ -579,6 +583,166 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
   } finally {
     executor.shutdown();
     await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('6. ConversationService backend opens Antigravity sessions with projectId, reads transcript, handles fix round, stop, and CLI fallback', async () => {
+  const tmp = makeTempDir('orch-conv-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+  const mockAgy = writeMockAgyScript(tmp);
+
+  const createdReqs = [];
+  const convStates = new Map();
+  let seq = 1;
+
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    assert.equal(req.headers['x-antigravity-csrf-token'], 'csrf_test_tok');
+
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      createdReqs.push(body);
+      const id = `conv_ui_${seq++}`;
+      const isSlow = String(body.prompt?.[0]?.text || '').includes('STAY_RUNNING');
+      convStates.set(id, { id, polls: 0, isSlow });
+
+      const logDir = path.join(brainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logDir, 'transcript.jsonl'),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'edit_file' }] }) + '\n',
+        'utf8',
+      );
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }));
+      return;
+    }
+
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      const rec = convStates.get(body.conversationId);
+      rec.polls += 1;
+      if (!rec.isSlow && rec.polls >= 2) {
+        // Simulate Antigravity editing repo & writing final transcript reply
+        fs.writeFileSync(path.join(repo, 'app.js'), `export function add(a, b) {\n  return a + b; // conv ${rec.id}\n}\n`, 'utf8');
+        const logFile = path.join(brainDir, rec.id, '.system_generated', 'logs', 'transcript.jsonl');
+        fs.appendFileSync(
+          logFile,
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: `Completed inside Antigravity session ${rec.id}`,
+            input_tokens: 500,
+            output_tokens: 90,
+          }) + '\n',
+          'utf8',
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_IDLE', summary: 'Done' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_RUNNING' } }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${mockLs.address().port}`;
+  const realRepo = fs.realpathSync(repo);
+  const projectMap = new Map([[process.platform === 'win32' ? realRepo.toLowerCase() : realRepo, { id: 'proj_abc_123', name: 'repo', folderPath: realRepo }]]);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'auto',
+    lsAddress: lsAddr,
+    csrfToken: 'csrf_test_tok',
+    brainDir,
+    pollIntervalMs: 50,
+    projectMap,
+    agyBin: [process.execPath, mockAgy],
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+
+  try {
+    // 1. Round 1 opens real Antigravity conversation with projectId and returns transcript content + diff
+    const cycle = store.createCycle({
+      title: 'Fix math',
+      repo,
+      plan: 'Use + instead of -',
+      executorModel: 'gemini-4-neon-high',
+      maxIterations: 3,
+    });
+    const r1 = executor.startImplementation(cycle.id);
+    assert.equal(r1.backend, 'conversation');
+    const done1 = await executor.waitForCycle(cycle.id, 5);
+    assert.equal(done1.status, 'awaiting_review');
+    assert.equal(done1.conversationId, 'conv_ui_1');
+    assert.equal(createdReqs[0].projectId, 'proj_abc_123');
+    assert.equal(createdReqs[0].title, '[Carbon #1] Fix math');
+    assert.ok(done1.rounds[0].response.includes('Completed inside Antigravity session conv_ui_1'));
+    assert.ok(done1.rounds[0].diffPreview.includes('conv conv_ui_1'));
+    assert.ok(done1.rounds[0].liveSteps.some((s) => s.includes('edit_file')));
+
+    // 2. Fix round opens [Carbon Fix #2] with full original plan + review feedback
+    store.recordReview(cycle.id, { verdict: 'changes_requested', summary: 'Add validation', feedback: 'Check NaN' });
+    const latest = store.getCycle(cycle.id).rounds[0].review;
+    executor.startFix(cycle.id, latest);
+    const done2 = await executor.waitForCycle(cycle.id, 5);
+    assert.equal(done2.status, 'awaiting_review');
+    assert.equal(done2.conversationId, 'conv_ui_2');
+    assert.equal(createdReqs[1].title, '[Carbon Fix #2] Fix math');
+    assert.ok(createdReqs[1].prompt[0].text.includes('Use + instead of -'));
+    assert.ok(createdReqs[1].prompt[0].text.includes('Check NaN'));
+
+    // 3. Stop cleanly stops polling an active ConversationService session
+    const slow = store.createCycle({
+      title: 'Slow UI run',
+      repo,
+      plan: 'STAY_RUNNING',
+      executorModel: 'gemini-4-hydrogen-high',
+    });
+    executor.startImplementation(slow.id);
+    await new Promise((r) => setTimeout(r, 120));
+    const stopRes = executor.applyControl(slow.id, 'stop');
+    assert.equal(stopRes.ok, true);
+    const stopped = await executor.waitForCycle(slow.id, 3);
+    assert.equal(stopped.status, 'stopped');
+    assert.equal(executor.isRunning(slow.id), false);
+
+    // 4. Auto-fallback to CLI when ConversationService becomes unreachable
+    await new Promise((r) => mockLs.close(r));
+    const fb = store.createCycle({
+      title: 'Fallback test',
+      repo,
+      plan: 'Change add operator',
+      executorModel: 'gemini-4-neon-high',
+    });
+    executor.startImplementation(fb.id);
+    const fbDone = await executor.waitForCycle(fb.id, 5);
+    assert.equal(fbDone.status, 'awaiting_review');
+    assert.ok(fbDone.rounds[0].response.includes('Fixed add() operator to +'));
+  } finally {
+    executor.shutdown();
+    try {
+      await new Promise((r) => mockLs.close(r));
+    } catch {
+      // already closed
+    }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
