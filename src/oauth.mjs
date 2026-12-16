@@ -1,0 +1,292 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { writeJsonAtomic } from './store.mjs';
+
+const CODE_TTL_MS = 5 * 60 * 1000;
+const TOKEN_TTL_SEC = 24 * 3600;
+const REFRESH_TTL_MS = 30 * 24 * 3600 * 1000;
+
+function base64url(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function sha256Base64url(text) {
+  return base64url(crypto.createHash('sha256').update(text).digest());
+}
+
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function generatePairingCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+    if (i === 3) out += '-';
+  }
+  return out;
+}
+
+export class OAuth2Server {
+  constructor({ dataDir, getBaseUrl }) {
+    this.dataDir = path.resolve(dataDir);
+    this.getBaseUrl = getBaseUrl;
+    this.authStatePath = path.join(this.dataDir, 'oauth.json');
+    this.pairingCode = generatePairingCode();
+
+    const saved = this._loadSaved();
+    this.secret = saved.secret || crypto.randomBytes(32).toString('hex');
+    this.clients = new Map(Object.entries(saved.clients || {}));
+    this.refreshTokens = new Map(Object.entries(saved.refreshTokens || {}));
+    this.authCodes = new Map(); // code -> { clientId, redirectUri, codeChallenge, expiresAt }
+    this.csrfTokens = new Map(); // csrf -> expiresAt
+    this._persist();
+  }
+
+  _loadSaved() {
+    try {
+      if (!fs.existsSync(this.authStatePath)) return {};
+      return JSON.parse(fs.readFileSync(this.authStatePath, 'utf8')) || {};
+    } catch {
+      return {};
+    }
+  }
+
+  _persist() {
+    writeJsonAtomic(this.authStatePath, {
+      secret: this.secret,
+      clients: Object.fromEntries(this.clients.entries()),
+      refreshTokens: Object.fromEntries(this.refreshTokens.entries()),
+    });
+  }
+
+  getProtectedResourceMetadata(req) {
+    const base = this.getBaseUrl(req);
+    return {
+      resource: `${base}/mcp`,
+      authorization_servers: [base],
+      bearer_methods_supported: ['header'],
+    };
+  }
+
+  getAuthorizationServerMetadata(req) {
+    const base = this.getBaseUrl(req);
+    return {
+      issuer: base,
+      authorization_endpoint: `${base}/oauth/authorize`,
+      token_endpoint: `${base}/oauth/token`,
+      registration_endpoint: `${base}/oauth/register`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      token_endpoint_auth_methods_supported: ['none'],
+      code_challenge_methods_supported: ['S256'],
+      scopes_supported: ['mcp'],
+    };
+  }
+
+  registerClient(body) {
+    const redirectUris = Array.isArray(body?.redirect_uris) ? body.redirect_uris.filter((u) => typeof u === 'string') : [];
+    if (redirectUris.length === 0) {
+      throw new Error('redirect_uris is required.');
+    }
+    for (const uri of redirectUris) {
+      const parsed = new URL(uri);
+      if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+        throw new Error(`Invalid redirect_uri: ${uri}`);
+      }
+    }
+    const clientId = `cli_${crypto.randomBytes(12).toString('hex')}`;
+    const record = {
+      client_id: clientId,
+      client_name: String(body?.client_name || 'MCP Client').slice(0, 80),
+      redirect_uris: redirectUris,
+      token_endpoint_auth_method: 'none',
+      created_at: Date.now(),
+    };
+    this.clients.set(clientId, record);
+    this._persist();
+    return record;
+  }
+
+  renderAuthorizePage(query, errorMsg = '') {
+    const clientId = String(query.get('client_id') || '');
+    const redirectUri = String(query.get('redirect_uri') || '');
+    const state = String(query.get('state') || '');
+    const codeChallenge = String(query.get('code_challenge') || '');
+    const codeChallengeMethod = String(query.get('code_challenge_method') || 'S256');
+    const responseType = String(query.get('response_type') || '');
+
+    const client = this.clients.get(clientId);
+    if (!client || !client.redirect_uris.includes(redirectUri)) {
+      return { status: 400, html: '<h1>Invalid client_id or redirect_uri</h1>' };
+    }
+    if (responseType !== 'code' || codeChallengeMethod !== 'S256' || !codeChallenge) {
+      return { status: 400, html: '<h1>OAuth 2.1 requires response_type=code and PKCE S256</h1>' };
+    }
+
+    const csrf = crypto.randomBytes(16).toString('hex');
+    this.csrfTokens.set(csrf, Date.now() + CODE_TTL_MS);
+
+    const errBlock = errorMsg ? `<p class="err">${escHtml(errorMsg)}</p>` : '';
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Authorize Carbon Loop MCP</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111318; color: #eef1f6; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 16px; }
+    .card { background: #171a21; border: 1px solid #282e3b; border-radius: 12px; padding: 24px; max-width: 420px; width: 100%; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #a4aec0; margin: 0 0 14px; }
+    .err { color: #fca5a5; background: rgba(239,68,68,.15); padding: 8px 10px; border-radius: 8px; }
+    label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+    input[type=text] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #343c4d; background: #111318; color: #eef1f6; font-family: monospace; font-size: 16px; letter-spacing: .08em; text-transform: uppercase; }
+    button { margin-top: 14px; width: 100%; padding: 10px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="/oauth/authorize">
+    <h1>Authorize ${escHtml(client.client_name)}</h1>
+    <p>Enter the pairing code shown in your local AGY Orchestrator terminal or AGY Toolkit monitor.</p>
+    ${errBlock}
+    <input type="hidden" name="csrf" value="${escHtml(csrf)}" />
+    <input type="hidden" name="client_id" value="${escHtml(clientId)}" />
+    <input type="hidden" name="redirect_uri" value="${escHtml(redirectUri)}" />
+    <input type="hidden" name="state" value="${escHtml(state)}" />
+    <input type="hidden" name="code_challenge" value="${escHtml(codeChallenge)}" />
+    <input type="hidden" name="code_challenge_method" value="${escHtml(codeChallengeMethod)}" />
+    <input type="hidden" name="response_type" value="code" />
+    <label for="code">Pairing Code</label>
+    <input id="code" name="pairing_code" type="text" placeholder="XXXX-XXXX" required autofocus />
+    <button type="submit">Approve Connection</button>
+  </form>
+</body>
+</html>`;
+    return { status: 200, html };
+  }
+
+  handleAuthorizePost(params) {
+    const csrf = String(params.get('csrf') || '');
+    const csrfExp = this.csrfTokens.get(csrf);
+    this.csrfTokens.delete(csrf);
+    if (!csrfExp || csrfExp < Date.now()) {
+      return this.renderAuthorizePage(params, 'Session expired. Reload and try again.');
+    }
+
+    const clientId = String(params.get('client_id') || '');
+    const redirectUri = String(params.get('redirect_uri') || '');
+    const state = String(params.get('state') || '');
+    const codeChallenge = String(params.get('code_challenge') || '');
+    const submitted = String(params.get('pairing_code') || '').trim().toUpperCase();
+
+    const client = this.clients.get(clientId);
+    if (!client || !client.redirect_uris.includes(redirectUri)) {
+      return { status: 400, html: '<h1>Invalid client_id or redirect_uri</h1>' };
+    }
+    if (!timingSafeEqualStr(submitted, this.pairingCode)) {
+      return this.renderAuthorizePage(params, 'Invalid pairing code.');
+    }
+
+    const code = base64url(crypto.randomBytes(24));
+    this.authCodes.set(code, {
+      clientId,
+      redirectUri,
+      codeChallenge,
+      expiresAt: Date.now() + CODE_TTL_MS,
+    });
+    const dest = new URL(redirectUri);
+    dest.searchParams.set('code', code);
+    if (state) dest.searchParams.set('state', state);
+    return { status: 302, redirect: dest.toString() };
+  }
+
+  exchangeToken(params) {
+    const grantType = String(params.get('grant_type') || '');
+    const clientId = String(params.get('client_id') || '');
+
+    if (grantType === 'authorization_code') {
+      const code = String(params.get('code') || '');
+      const redirectUri = String(params.get('redirect_uri') || '');
+      const codeVerifier = String(params.get('code_verifier') || '');
+      const rec = this.authCodes.get(code);
+      this.authCodes.delete(code);
+      if (!rec || rec.expiresAt < Date.now()) {
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'Expired or unknown code.' } };
+      }
+      if (rec.clientId !== clientId || rec.redirectUri !== redirectUri) {
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'Client or redirect mismatch.' } };
+      }
+      const computed = sha256Base64url(codeVerifier);
+      if (!timingSafeEqualStr(computed, rec.codeChallenge)) {
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'PKCE verification failed.' } };
+      }
+      return { status: 200, json: this._mintTokens(clientId) };
+    }
+
+    if (grantType === 'refresh_token') {
+      const rt = String(params.get('refresh_token') || '');
+      const rec = this.refreshTokens.get(rt);
+      if (!rec || rec.expiresAt < Date.now() || (clientId && rec.clientId !== clientId)) {
+        this.refreshTokens.delete(rt);
+        this._persist();
+        return { status: 400, json: { error: 'invalid_grant', error_description: 'Invalid refresh token.' } };
+      }
+      this.refreshTokens.delete(rt);
+      return { status: 200, json: this._mintTokens(rec.clientId) };
+    }
+
+    return { status: 400, json: { error: 'unsupported_grant_type' } };
+  }
+
+  _mintTokens(clientId) {
+    const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SEC;
+    const payload = base64url(JSON.stringify({ sub: clientId, exp, scope: 'mcp' }));
+    const sig = base64url(crypto.createHmac('sha256', this.secret).update(payload).digest());
+    const accessToken = `agy1.${payload}.${sig}`;
+    const refreshToken = `agyr_${base64url(crypto.randomBytes(24))}`;
+    this.refreshTokens.set(refreshToken, { clientId, expiresAt: Date.now() + REFRESH_TTL_MS });
+    this._persist();
+    return {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: TOKEN_TTL_SEC,
+      refresh_token: refreshToken,
+      scope: 'mcp',
+    };
+  }
+
+  verifyBearerToken(authHeader) {
+    const raw = String(authHeader || '').trim();
+    if (!raw.toLowerCase().startsWith('bearer ')) return null;
+    const token = raw.slice(7).trim();
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts[0] !== 'agy1') return null;
+    const expectedSig = base64url(crypto.createHmac('sha256', this.secret).update(parts[1]).digest());
+    if (!timingSafeEqualStr(parts[2], expectedSig)) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+      if (!payload || typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) {
+        return null;
+      }
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+}

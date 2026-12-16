@@ -1,0 +1,18 @@
+{
+  "name": "agy-gemini-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Official MCP bridge for the Carbon (Gemini Web) <-> Antigravity (Neon/Hydrogen) automated plan-execute-review-fix loop.",
+  "bin": {
+    "agy-orchestrator": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/cli.mjs serve",
+    "stdio": "node ./src/cli.mjs stdio",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
