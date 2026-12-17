@@ -239,6 +239,7 @@ export function readBuildQueueSnapshot() {
         tipo: String(raw.tipo ?? raw.Tipo ?? raw.type ?? ''),
         peso,
         pid,
+        cwd: String(raw.cwd ?? raw.Cwd ?? raw.repo ?? raw.Repo ?? raw.workdir ?? raw.dir ?? '').slice(0, 260),
         cmd: String(raw.cmd ?? raw.Cmd ?? raw.command ?? '').slice(0, 120),
         inicio: raw.inicio ?? raw.Inicio ?? raw.startedAt ?? raw.criado ?? raw.Criado ?? null,
       };
@@ -264,6 +265,112 @@ export function readBuildQueueSnapshot() {
     running,
     waiting,
   };
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normQueuePath(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrInsidePath(candidatePath, rootPath) {
+  const cand = normQueuePath(candidatePath);
+  const root = normQueuePath(rootPath);
+  if (cand === root) return true;
+  const sep = path.sep;
+  return cand.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+function queueItemBelongsToCycleRepo(item, cycle) {
+  if (!item || !cycle) return false;
+  const cycleRepo = String(cycle.repo || '').trim();
+  const cycleRepoName = String(cycle.repoName || (cycleRepo ? path.basename(cycleRepo) : '')).trim();
+  const itemCwd = String(item.cwd || '').trim();
+  const itemCmd = String(item.cmd || '').trim();
+  const itemNome = String(item.nome || '').trim();
+
+  const hasAbsoluteCwd = Boolean(itemCwd && path.isAbsolute(itemCwd));
+  if (hasAbsoluteCwd && cycleRepo) {
+    try {
+      return isSameOrInsidePath(itemCwd, cycleRepo);
+    } catch {
+      return false;
+    }
+  }
+
+  if (cycleRepo) {
+    const resolvedRepo = path.resolve(cycleRepo);
+    const repoVariants = new Set([
+      cycleRepo,
+      resolvedRepo,
+      resolvedRepo.replace(/\\/g, '/'),
+      resolvedRepo.replace(/\//g, '\\'),
+    ]);
+    for (const variant of repoVariants) {
+      if (!variant) continue;
+      const cleanVariant = variant.replace(/[\\/]+$/, '');
+      if (!cleanVariant) continue;
+      const pathRe = new RegExp(`(?:^|[\\s"'=:])${escapeRegExp(cleanVariant)}(?:$|[\\\\/\\s"'=,:;)])`, 'i');
+      for (const hay of [itemCwd, itemCmd, itemNome]) {
+        if (hay && pathRe.test(hay)) return true;
+      }
+    }
+  }
+
+  if (cycleRepoName) {
+    const nameRe = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(cycleRepoName)}(?:$|[^a-z0-9_-])`, 'i');
+    for (const hay of [itemCwd, itemCmd, itemNome]) {
+      if (hay && nameRe.test(hay)) return true;
+    }
+  }
+
+  return false;
+}
+
+export function isBuildQueueBlockedByOtherRepo(buildQueue, cycle, running = false) {
+  if (
+    !running ||
+    !buildQueue ||
+    !cycle ||
+    (cycle.status && cycle.status !== 'executing') ||
+    !Array.isArray(buildQueue.running) ||
+    buildQueue.running.length === 0
+  ) {
+    return false;
+  }
+  const ownRunning = [];
+  const otherRunning = [];
+  for (const item of buildQueue.running) {
+    if (queueItemBelongsToCycleRepo(item, cycle)) ownRunning.push(item);
+    else otherRunning.push(item);
+  }
+  if (otherRunning.length === 0 || ownRunning.length > 0) {
+    return false;
+  }
+
+  const capacity = Number(buildQueue.capacity) || 4;
+  const usedPoints = Number(buildQueue.used_points) || 0;
+  if (usedPoints >= capacity) return true;
+
+  const waitingItems = Array.isArray(buildQueue.waiting) ? buildQueue.waiting : null;
+  if (waitingItems && waitingItems.length > 0) {
+    const hasOwnOrUnattributedWaiting = waitingItems.some((item) => {
+      if (queueItemBelongsToCycleRepo(item, cycle)) return true;
+      const wCwd = String(item?.cwd || '').trim();
+      return !(wCwd && path.isAbsolute(wCwd));
+    });
+    if (hasOwnOrUnattributedWaiting) return true;
+  } else if (!waitingItems && (Number(buildQueue.waiting_count) || 0) > 0) {
+    return true;
+  }
+
+  const latest = Array.isArray(cycle.rounds) ? cycle.rounds[cycle.rounds.length - 1] : null;
+  const lastStep = Array.isArray(latest?.liveSteps) ? latest.liveSteps[latest.liveSteps.length - 1] || '' : '';
+  if (isQueueWaitStep(lastStep)) return true;
+  return false;
 }
 
 function processTranscriptLine(line, state) {
@@ -2008,27 +2115,41 @@ export class LoopExecutor extends EventEmitter {
     return { ok: false, error: `Unknown control action: ${action}` };
   }
 
-  async waitForCycle(cycleId, waitSeconds = 20) {
+  async waitForCycle(cycleId, waitSeconds = 20, { maxWaitSeconds = 45, signal = null } = {}) {
+    const rawMax = Number(maxWaitSeconds);
+    const cap = Number.isFinite(rawMax) && rawMax >= 0 ? Math.min(45, rawMax) : 45;
     const num = Number(waitSeconds);
-    const clamped = Number.isFinite(num) ? Math.max(0, Math.min(45, num)) : 20;
-    if (clamped === 0 || !this.activeRuns.has(cycleId)) {
+    const fallback = Math.min(20, cap);
+    const clamped = Number.isFinite(num) ? Math.max(0, Math.min(cap, num)) : fallback;
+    if (clamped === 0 || !this.activeRuns.has(cycleId) || signal?.aborted) {
       return this.store.getCycle(cycleId);
     }
 
     await new Promise((resolve) => {
-      const onDone = (ev) => {
-        if (ev.cycleId === cycleId) {
-          clearTimeout(timer);
-          this.off('round_finished', onDone);
-          resolve();
-        }
-      };
-      const timer = setTimeout(() => {
+      let settled = false;
+      let timer = null;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
         this.off('round_finished', onDone);
+        if (signal) signal.removeEventListener('abort', onAbort);
         resolve();
-      }, clamped * 1000);
+      };
+      const onDone = (ev) => {
+        if (ev.cycleId === cycleId) cleanup();
+      };
+      const onAbort = () => cleanup();
+      timer = setTimeout(cleanup, clamped * 1000);
       timer.unref?.();
       this.on('round_finished', onDone);
+      if (signal) {
+        if (signal.aborted) {
+          cleanup();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
 
     return this.store.getCycle(cycleId);

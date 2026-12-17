@@ -4,3 +4,6 @@ node_modules/
 *.log
 scratch/
 data/
+oauth.json
+*.oauth.json
+*.tmp

@@ -113,37 +113,49 @@ export function resolveSafeFile(repoRoot, relPath) {
   return realTarget;
 }
 
-async function runGit(repoRoot, args, maxBuffer = 2 * 1024 * 1024) {
+async function runGit(repoRoot, args, opts = {}) {
+  const normalized = typeof opts === 'number' ? { maxBuffer: opts } : opts || {};
+  const timeoutMs = Number(normalized.timeoutMs) > 0 ? Number(normalized.timeoutMs) : 5_000;
+  const maxBuffer = Number(normalized.maxBuffer) > 0 ? Number(normalized.maxBuffer) : 2 * 1024 * 1024;
   try {
-    const { stdout } = await execFileAsync('git', args, {
+    const { stdout } = await execFileAsync('git', ['--no-optional-locks', ...args], {
       cwd: repoRoot,
       windowsHide: true,
-      timeout: 15_000,
+      timeout: timeoutMs,
       maxBuffer,
     });
     return stdout;
-  } catch (err) {
+  } catch {
     return null;
   }
 }
 
 export async function listAllowedReposInfo(allowedRepos) {
-  const out = [];
-  for (const r of allowedRepos) {
-    if (!fs.existsSync(r)) continue;
-    const real = fs.realpathSync(r);
-    const branch = (await runGit(real, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim() || null;
-    const status = await runGit(real, ['status', '--porcelain']);
-    const dirtyCount = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
-    out.push({
-      name: path.basename(real),
-      path: real,
-      isGit: branch !== null,
-      branch,
-      dirtyCount,
-    });
-  }
-  return out;
+  const entries = await Promise.all(
+    allowedRepos.map(async (r) => {
+      if (!fs.existsSync(r)) return null;
+      let real;
+      try {
+        real = fs.realpathSync(r);
+      } catch {
+        return null;
+      }
+      const [branchRaw, status] = await Promise.all([
+        runGit(real, ['rev-parse', '--abbrev-ref', 'HEAD']),
+        runGit(real, ['status', '--porcelain']),
+      ]);
+      const branch = branchRaw?.trim() || null;
+      const dirtyCount = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
+      return {
+        name: path.basename(real),
+        path: real,
+        isGit: branch !== null,
+        branch,
+        dirtyCount,
+      };
+    }),
+  );
+  return entries.filter(Boolean);
 }
 
 export function listRepoFiles(repoRoot, subpath = '', maxEntries = 200) {
@@ -397,7 +409,7 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false, paths = [] 
   let deferredLockFiles = [];
 
   if (cleanPaths.length > 0) {
-    diff = (await runGit(realRoot, [...diffArgs, ...pathArgs])) || '';
+    diff = (await runGit(realRoot, [...diffArgs, ...pathArgs], { timeoutMs: 8_000 })) || '';
   } else {
     const nameOnlyRaw = (await runGit(realRoot, ['-c', 'core.quotepath=false', ...diffArgs, '--name-only'])) || '';
     const changedFiles = nameOnlyRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -407,9 +419,9 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false, paths = [] 
       else normalFiles.push(f);
     }
     if (deferredLockFiles.length === 0) {
-      diff = (await runGit(realRoot, diffArgs)) || '';
+      diff = (await runGit(realRoot, diffArgs, { timeoutMs: 8_000 })) || '';
     } else if (normalFiles.length > 0) {
-      diff = (await runGit(realRoot, [...diffArgs, '--', ...normalFiles])) || '';
+      diff = (await runGit(realRoot, [...diffArgs, '--', ...normalFiles], { timeoutMs: 8_000 })) || '';
     }
   }
 
@@ -455,7 +467,7 @@ export async function getGitSnapshot(repoRoot, { stagedOnly = false, paths = [] 
   if (deferredLockFiles.length > 0) {
     const currentBytes = Buffer.byteLength(diff, 'utf8');
     if (currentBytes < MAX_DIFF_BYTES) {
-      const lockDiff = await runGit(realRoot, [...diffArgs, '--', ...deferredLockFiles]);
+      const lockDiff = await runGit(realRoot, [...diffArgs, '--', ...deferredLockFiles], { timeoutMs: 8_000 });
       if (lockDiff === null) {
         truncated = true;
       } else if (lockDiff && currentBytes + Buffer.byteLength(lockDiff, 'utf8') <= MAX_DIFF_BYTES) {
@@ -529,7 +541,7 @@ export async function getAnaliseSnapshot(repoRoot, { maxBytes = 128 * 1024 } = {
 
   let diff = '';
   if (trackedFiles.length > 0) {
-    diff = (await runGit(realRoot, [...diffBaseArgs, '--', ...trackedFiles], 4 * 1024 * 1024)) || '';
+    diff = (await runGit(realRoot, [...diffBaseArgs, '--', ...trackedFiles], { timeoutMs: 8_000, maxBuffer: 4 * 1024 * 1024 })) || '';
   }
 
   const untracked = status

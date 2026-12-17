@@ -9,6 +9,7 @@ const DEFAULT_TOKEN_TTL_SEC = 30 * 24 * 3600;
 const REFRESH_TTL_MS = 90 * 24 * 3600 * 1000;
 const DEFAULT_REFRESH_GRACE_MS = 60 * 1000;
 const MAX_CLIENTS = 50;
+const MAX_ACCESS_TOKENS = 500;
 const MAX_REFRESH_TOKENS = 200;
 const MAX_FAILED_PAIRING_ATTEMPTS = 10;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{32,256}$/;
@@ -102,9 +103,13 @@ export class OAuth2Server {
     this.failedPairingAttempts = 0;
 
     const saved = this._loadSaved();
-    this.secret = saved.secret || crypto.randomBytes(32).toString('hex');
-    this.clients = new Map(Object.entries(saved.clients || {}));
-    this.refreshTokens = new Map(Object.entries(saved.refreshTokens || {}));
+    const toMap = (val) => (val && typeof val === 'object' && !Array.isArray(val) ? new Map(Object.entries(val)) : new Map());
+    const loadedSecret = saved.signingSecret || saved.secret;
+    this.signingSecret = loadedSecret || crypto.randomBytes(32).toString('hex');
+    this.secret = this.signingSecret;
+    this.clients = toMap(saved.clients);
+    this.accessTokens = toMap(saved.accessTokens);
+    this.refreshTokens = toMap(saved.refreshTokens);
     this.authCodes = new Map(); // code -> { clientId, redirectUri, codeChallenge, expiresAt }
     this.csrfTokens = new Map(); // csrf -> expiresAt
     this._persist();
@@ -121,6 +126,12 @@ export class OAuth2Server {
 
   _pruneExpired(now = Date.now()) {
     let removed = false;
+    for (const [k, v] of this.accessTokens.entries()) {
+      if (!v || typeof v.expiresAt !== 'number' || v.expiresAt < now) {
+        this.accessTokens.delete(k);
+        removed = true;
+      }
+    }
     for (const [k, v] of this.refreshTokens.entries()) {
       if (
         !v ||
@@ -141,6 +152,30 @@ export class OAuth2Server {
     return removed;
   }
 
+  _enforceAccessCap() {
+    while (this.accessTokens.size > MAX_ACCESS_TOKENS) {
+      const oldestKey = this.accessTokens.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.accessTokens.delete(oldestKey);
+    }
+  }
+
+  _registerAccessToken(accessToken, clientId, now = Date.now(), expiresAtMs = null) {
+    const tokKey = sha256Base64url(accessToken);
+    const expMs =
+      typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs)
+        ? expiresAtMs
+        : (Math.floor(now / 1000) + this.tokenTtlSec) * 1000 + 999;
+    this.accessTokens.delete(tokKey);
+    this.accessTokens.set(tokKey, {
+      clientId: String(clientId || ''),
+      issuedAt: now,
+      expiresAt: expMs,
+      scope: 'mcp',
+    });
+    this._enforceAccessCap();
+  }
+
   _enforceRefreshCap() {
     if (this.refreshTokens.size <= MAX_REFRESH_TOKENS) return;
     for (const [k, v] of this.refreshTokens.entries()) {
@@ -158,12 +193,15 @@ export class OAuth2Server {
 
   _persist(now = Date.now()) {
     this._pruneExpired(now);
+    this._enforceAccessCap();
     this._enforceRefreshCap();
     writeJsonAtomic(
       this.authStatePath,
       {
-        secret: this.secret,
+        signingSecret: this.signingSecret,
+        secret: this.signingSecret,
         clients: Object.fromEntries(this.clients.entries()),
+        accessTokens: Object.fromEntries(this.accessTokens.entries()),
         refreshTokens: Object.fromEntries(this.refreshTokens.entries()),
       },
       { mode: 0o600 },
@@ -409,10 +447,13 @@ export class OAuth2Server {
           activeNext.expiresAt >= now &&
           activeNext.clientId === rec.clientId
         ) {
+          const graceAccessToken = this._signAccessToken(rec.clientId, now);
+          this._registerAccessToken(graceAccessToken, rec.clientId, now);
+          this._persist(now);
           return {
             status: 200,
             json: {
-              access_token: this._signAccessToken(rec.clientId, now),
+              access_token: graceAccessToken,
               token_type: 'Bearer',
               expires_in: this.tokenTtlSec,
               refresh_token: rec.rotatedRefreshToken,
@@ -445,14 +486,16 @@ export class OAuth2Server {
 
   _signAccessToken(clientId, now = Date.now()) {
     const exp = Math.floor(now / 1000) + this.tokenTtlSec;
-    const payload = base64url(JSON.stringify({ sub: clientId, exp, scope: 'mcp' }));
-    const sig = base64url(crypto.createHmac('sha256', this.secret).update(payload).digest());
+    const jti = base64url(crypto.randomBytes(8));
+    const payload = base64url(JSON.stringify({ sub: clientId, exp, scope: 'mcp', jti }));
+    const sig = base64url(crypto.createHmac('sha256', this.signingSecret).update(payload).digest());
     return `agy1.${payload}.${sig}`;
   }
 
   _mintTokens(clientId, now = Date.now(), { skipPersist = false } = {}) {
     const accessToken = this._signAccessToken(clientId, now);
     const refreshToken = `agyr_${base64url(crypto.randomBytes(24))}`;
+    this._registerAccessToken(accessToken, clientId, now);
     this.refreshTokens.set(refreshToken, { clientId, expiresAt: now + REFRESH_TTL_MS });
     if (!skipPersist) {
       this._persist(now);
@@ -472,14 +515,35 @@ export class OAuth2Server {
     const token = raw.slice(7).trim();
     const parts = token.split('.');
     if (parts.length !== 3 || parts[0] !== 'agy1') return null;
-    const expectedSig = base64url(crypto.createHmac('sha256', this.secret).update(parts[1]).digest());
+    const expectedSig = base64url(crypto.createHmac('sha256', this.signingSecret).update(parts[1]).digest());
     if (!timingSafeEqualStr(parts[2], expectedSig)) return null;
     try {
       const payload = JSON.parse(Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
-      if (!payload || typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) {
+      const now = Date.now();
+      if (!payload || typeof payload.exp !== 'number' || payload.exp < Math.floor(now / 1000)) {
         return null;
       }
-      return payload;
+      const tokKey = sha256Base64url(token);
+      const rec = this.accessTokens.get(tokKey);
+      if (rec) {
+        if (typeof rec.expiresAt !== 'number' || rec.expiresAt < now) {
+          this.accessTokens.delete(tokKey);
+          return null;
+        }
+        return payload;
+      }
+      // Accept valid HMAC tokens issued before accessTokens persistence (or evicted past cap) when client is valid
+      const clientId = String(payload.sub || '');
+      if (clientId && (this.clients.has(clientId) || this.clients.size === 0)) {
+        this._registerAccessToken(token, clientId, now, Math.max(now, payload.exp * 1000 + 999));
+        try {
+          this._persist(now);
+        } catch {
+          // non-fatal: token signature is already valid and tracked in memory
+        }
+        return payload;
+      }
+      return null;
     } catch {
       return null;
     }

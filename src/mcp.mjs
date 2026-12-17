@@ -1,5 +1,6 @@
 import { PARETO_EXECUTOR_ALIASES, resolveExecutorModel, resolveLiveCycleDefaults } from './config.mjs';
-import { readBuildQueueSnapshot } from './executor.mjs';
+import { isBuildQueueBlockedByOtherRepo, readBuildQueueSnapshot } from './executor.mjs';
+import { TERMINAL_STATUSES } from './store.mjs';
 import {
   getGitSnapshot,
   listAllowedReposInfo,
@@ -15,6 +16,8 @@ export const SERVER_INFO = Object.freeze({
 });
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+export const MAX_JSON_POLL_WAIT_SEC = 14;
+export const MAX_SSE_POLL_WAIT_SEC = 45;
 
 export const TOOLS = [
   {
@@ -208,10 +211,19 @@ function errText(message) {
   };
 }
 
-function summarizeCycleForPoll(cycle, running) {
+export function summarizeCycleForPoll(
+  cycle,
+  running,
+  { blockedStreak = 0, acceptsSse = false, buildQueue = undefined } = {},
+) {
   const latest = cycle.rounds[cycle.rounds.length - 1] || null;
-  const nextAction = running
-    ? 'Execution still running. Call poll_cycle again (wait_seconds=20) until status becomes "awaiting_review".'
+  const isExecuting = Boolean(running) && (!cycle.status || cycle.status === 'executing');
+  const queueSnap = buildQueue === undefined ? readBuildQueueSnapshot() : buildQueue;
+  const queueBlocked = isExecuting && isBuildQueueBlockedByOtherRepo(queueSnap, cycle, running);
+  const consecutiveBlocked = queueBlocked ? Math.max(0, Number(blockedStreak) || 0) : 0;
+
+  let nextAction = running
+    ? `Execution still running. Call poll_cycle again (wait_seconds=${acceptsSse ? 20 : MAX_JSON_POLL_WAIT_SEC}) until status becomes "awaiting_review".`
     : cycle.status === 'awaiting_review'
       ? 'Review the executor response and git diff below, then call submit_review(verdict="approved"|"changes_requested", summary=..., feedback=...).'
       : cycle.status === 'approved'
@@ -222,7 +234,11 @@ function summarizeCycleForPoll(cycle, running) {
             ? 'Cycle was stopped.'
             : 'Inspect error and decide next step.';
 
-  const buildQueue = readBuildQueueSnapshot();
+  if (isExecuting && queueBlocked && consecutiveBlocked >= 3) {
+    nextAction =
+      'Build queue has been blocked by another repository for multiple consecutive polls. Stop polling in this turn and notify the user before burning the 120 tool-call budget.';
+  }
+
   return {
     cycle_id: cycle.id,
     title: cycle.title,
@@ -234,7 +250,9 @@ function summarizeCycleForPoll(cycle, running) {
     executor_model: cycle.executorModel,
     conversation_id: cycle.conversationId,
     next_action: nextAction,
-    ...(buildQueue ? { build_queue: buildQueue } : {}),
+    queue_blocked_by_other_repo: queueBlocked,
+    queue_blocked_consecutive_polls: consecutiveBlocked,
+    ...(queueSnap ? { build_queue: queueSnap } : {}),
     latest_round: latest
       ? {
           iteration: latest.iteration,
@@ -256,7 +274,24 @@ function summarizeCycleForPoll(cycle, running) {
 }
 
 export function createMcpDispatcher({ config, store, executor, readOnly = false }) {
-  async function callTool(name, args = {}) {
+  const blockedPollStreaks = new Map(); // cycleId -> consecutive poll count
+
+  const updateBlockedStreak = (cycle, running, buildQueue) => {
+    const blocked = isBuildQueueBlockedByOtherRepo(buildQueue, cycle, running);
+    if (!running || !blocked || TERMINAL_STATUSES.has(cycle.status) || (cycle.status && cycle.status !== 'executing')) {
+      blockedPollStreaks.delete(cycle.id);
+      return 0;
+    }
+    const next = (blockedPollStreaks.get(cycle.id) || 0) + 1;
+    if (blockedPollStreaks.size >= 64 && !blockedPollStreaks.has(cycle.id)) {
+      const oldest = blockedPollStreaks.keys().next().value;
+      if (oldest !== undefined) blockedPollStreaks.delete(oldest);
+    }
+    blockedPollStreaks.set(cycle.id, next);
+    return next;
+  };
+
+  async function callTool(name, args = {}, rpcCtx = {}) {
     try {
       switch (name) {
         case 'orchestrator_guide': {
@@ -393,12 +428,35 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           if (!cycleId) return errText('cycle_id is required.');
           const existing = store.getCycle(cycleId, { fresh: readOnly });
           if (!existing) return errText(`Cycle not found: ${cycleId}`);
+          const acceptsSse = Boolean(rpcCtx?.acceptsSse);
           if (readOnly) {
-            return okJson(summarizeCycleForPoll(existing, existing.status === 'executing'));
+            const running = existing.status === 'executing';
+            const buildQueue = readBuildQueueSnapshot();
+            const blockedStreak = updateBlockedStreak(existing, running, buildQueue);
+            return okJson(summarizeCycleForPoll(existing, running, { blockedStreak, acceptsSse, buildQueue }));
           }
-          const waitSec = args.wait_seconds === undefined ? 20 : Number(args.wait_seconds);
-          const updated = await executor.waitForCycle(cycleId, waitSec);
-          return okJson(summarizeCycleForPoll(updated, executor.isRunning(cycleId)));
+          const maxWaitSeconds = acceptsSse ? MAX_SSE_POLL_WAIT_SEC : MAX_JSON_POLL_WAIT_SEC;
+          const rawWait = args.wait_seconds === undefined ? (acceptsSse ? 20 : MAX_JSON_POLL_WAIT_SEC) : Number(args.wait_seconds);
+          const waitSec = Number.isFinite(rawWait)
+            ? Math.max(0, Math.min(maxWaitSeconds, rawWait))
+            : Math.min(20, maxWaitSeconds);
+          const updated = await executor.waitForCycle(cycleId, waitSec, {
+            maxWaitSeconds,
+            signal: rpcCtx?.signal || null,
+          });
+          const running = executor.isRunning(cycleId);
+          if (rpcCtx?.signal?.aborted) {
+            return okJson(
+              summarizeCycleForPoll(updated, running, {
+                blockedStreak: blockedPollStreaks.get(cycleId) || 0,
+                acceptsSse,
+                buildQueue: null,
+              }),
+            );
+          }
+          const buildQueue = readBuildQueueSnapshot();
+          const blockedStreak = updateBlockedStreak(updated, running, buildQueue);
+          return okJson(summarizeCycleForPoll(updated, running, { blockedStreak, acceptsSse, buildQueue }));
         }
 
         case 'submit_review': {
@@ -482,7 +540,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
     }
   }
 
-  async function handleJsonRpc(msg) {
+  async function handleJsonRpc(msg, rpcCtx = {}) {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     }
@@ -518,7 +576,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
     }
 
     if (method === 'tools/call') {
-      const toolResult = await callTool(params?.name, params?.arguments || {});
+      const toolResult = await callTool(params?.name, params?.arguments || {}, rpcCtx);
       return isNotification ? null : { jsonrpc: '2.0', id, result: toolResult };
     }
 

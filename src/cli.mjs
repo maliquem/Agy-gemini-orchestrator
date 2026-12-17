@@ -92,7 +92,7 @@ async function runServe(opts) {
   }
   executor.startControlWatcher(1000);
 
-  const { server, oauth } = createOrchestratorHttpServer({ config, store, executor });
+  const { server, oauth, stopKeepalive } = createOrchestratorHttpServer({ config, store, executor });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -147,6 +147,9 @@ async function runServe(opts) {
       ? 'ConversationService unavailable (missing ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN)'
       : 'agy CLI fallback';
   console.log(`Exec backend : ${backendLabel} [mode=${config.executionBackend}]`);
+  if (config.publicUrl && config.selfKeepaliveMs > 0) {
+    console.log(`Keepalive    : every ${Math.round(config.selfKeepaliveMs / 1000)}s -> ${config.publicUrl}`);
+  }
   console.log(`Allowed repos (${config.allowedRepos.length}):`);
   for (const r of config.allowedRepos) console.log(`  - ${r}`);
 
@@ -155,6 +158,7 @@ async function runServe(opts) {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(heartbeat);
+    stopKeepalive?.();
     const drain = Promise.race([
       Promise.resolve(executor.shutdown()),
       new Promise((r) => setTimeout(r, Math.min(3000, config.cancelDrainMs || 3000))),

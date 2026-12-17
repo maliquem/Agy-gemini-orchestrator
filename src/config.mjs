@@ -405,6 +405,40 @@ export function loadConfig(overrides = {}) {
     String(overrides.brainDir ?? process.env.AGY_BRAIN_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain')),
   );
   const pollIntervalMs = Math.max(50, Math.min(10_000, Number(overrides.pollIntervalMs ?? 2000) || 2000));
+  const rawSseKeepalive =
+    overrides.sseKeepaliveMs ??
+    process.env.AGY_ORCHESTRATOR_SSE_KEEPALIVE_MS ??
+    fileCfg.sseKeepaliveMs ??
+    8_000;
+  const parsedSseKeepalive = Number(rawSseKeepalive);
+  const sseKeepaliveMs = Math.max(
+    25,
+    Number.isFinite(parsedSseKeepalive) && parsedSseKeepalive > 0 ? Math.floor(parsedSseKeepalive) : 8_000,
+  );
+  const rawSelfKeepalive =
+    overrides.selfKeepaliveMs ??
+    process.env.AGY_ORCHESTRATOR_SELF_KEEPALIVE_MS ??
+    fileCfg.selfKeepaliveMs;
+  const defaultSelfKeepaliveMs = publicUrl ? 25_000 : 0;
+  let selfKeepaliveMs;
+  if (rawSelfKeepalive === undefined || rawSelfKeepalive === null || rawSelfKeepalive === '') {
+    selfKeepaliveMs = defaultSelfKeepaliveMs;
+  } else {
+    const parsedSelfKeepalive = Number(rawSelfKeepalive);
+    selfKeepaliveMs =
+      Number.isFinite(parsedSelfKeepalive) && parsedSelfKeepalive >= 0
+        ? parsedSelfKeepalive === 0
+          ? 0
+          : Math.max(25, Math.floor(parsedSelfKeepalive))
+        : defaultSelfKeepaliveMs;
+  }
+  const rawSlowMcp =
+    overrides.slowMcpMs ??
+    process.env.AGY_ORCHESTRATOR_SLOW_MCP_MS ??
+    fileCfg.slowMcpMs ??
+    500;
+  const parsedSlowMcp = Number(rawSlowMcp);
+  const slowMcpMs = Number.isFinite(parsedSlowMcp) && parsedSlowMcp > 0 ? Math.floor(parsedSlowMcp) : 500;
   const projectMap = overrides.projectMap || null;
 
   if (noAuth && (publicUrl || (host !== '127.0.0.1' && host !== 'localhost'))) {
@@ -438,6 +472,9 @@ export function loadConfig(overrides = {}) {
     explicitLsAddress,
     brainDir,
     pollIntervalMs,
+    sseKeepaliveMs,
+    selfKeepaliveMs,
+    slowMcpMs,
     projectMap,
   };
 }

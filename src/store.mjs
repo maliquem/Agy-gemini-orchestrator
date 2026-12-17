@@ -8,11 +8,6 @@ const MAX_CYCLES = 30;
 const MAX_LIVE_STEPS = 14;
 const LIVE_STEP_FLUSH_MS = 400;
 export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed']);
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSync(ms) {
-  Atomics.wait(SLEEP_BUF, 0, 0, Math.max(1, ms));
-}
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -22,21 +17,34 @@ function writeTextAtomic(filePath, text, { mode } = {}) {
   ensureDir(path.dirname(filePath));
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, text, mode ? { encoding: 'utf8', mode } : 'utf8');
-  for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      fs.renameSync(tmp, filePath);
-      return;
-    } catch (err) {
-      if (attempt === 4 || (err?.code !== 'EPERM' && err?.code !== 'EBUSY' && err?.code !== 'EACCES')) {
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+      try {
+        fs.copyFileSync(tmp, filePath);
+        if (mode) {
+          try {
+            fs.chmodSync(filePath, mode);
+          } catch {
+            // ignore chmod errors on platforms that do not support POSIX modes
+          }
+        }
+        return;
+      } finally {
         try {
           fs.rmSync(tmp, { force: true });
         } catch {
           // ignore
         }
-        throw err;
       }
-      sleepSync(15 * (attempt + 1));
     }
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore
+    }
+    throw err;
   }
 }
 

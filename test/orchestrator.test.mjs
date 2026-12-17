@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import test, { after } from 'node:test';
 import { execFileSync } from 'node:child_process';
 
@@ -39,15 +40,23 @@ import {
   buildAnaliseFixPrompt,
   buildAnalisePrompt,
   detectAnaliseGuides,
+  isBuildQueueBlockedByOtherRepo,
   isQueueWaitStep,
   readBuildQueueSnapshot,
   readTranscriptProgress,
 } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
+import {
+  MAX_JSON_POLL_WAIT_SEC,
+  MAX_SSE_POLL_WAIT_SEC,
+  createMcpDispatcher,
+  summarizeCycleForPoll,
+} from '../src/mcp.mjs';
 import { OAuth2Server } from '../src/oauth.mjs';
 import {
   getAnaliseSnapshot,
   getGitSnapshot,
+  listAllowedReposInfo,
   listRepoFiles,
   readRepoFile,
   resolveAllowedRepo,
@@ -1611,7 +1620,7 @@ test('11. HTTP Mcp-Session-Id 404/DELETE, X-Forwarded trust, OAuth PKCE/LRU/429 
   const base = `http://127.0.0.1:${server.address().port}`;
 
   try {
-    // 1. Mcp-Session-Id lifecycle: initialize -> valid call -> unknown ID 404 -> no header 200 -> DELETE -> 404
+    // 1. Mcp-Session-Id lifecycle: initialize -> valid call -> unknown ID 404 -> no header 200 -> DELETE -> rehydrate 200
     const initRes = await fetch(`${base}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1655,7 +1664,8 @@ test('11. HTTP Mcp-Session-Id 404/DELETE, X-Forwarded trust, OAuth PKCE/LRU/429 
       headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
       body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' }),
     });
-    assert.equal(afterDel.status, 404);
+    assert.equal(afterDel.status, 200);
+    assert.equal(afterDel.headers.get('mcp-session-id'), sid);
 
     // 2. X-Forwarded-* trusted on loopback, ignored when remoteAddress is non-loopback and trustProxy=false
     const metaLoopback = oauth.getAuthorizationServerMetadata({
@@ -2813,12 +2823,20 @@ test('16. OAuth 30d TTL, concurrent refresh_token grace window, Basic client_id 
     assert.equal(badFormat.status, 404);
     assert.equal((await badFormat.json()).error.code, -32001);
 
-    // Explicit DELETE revokes session on instance #2 -> subsequent POST returns 404 (-32001)
+    // Explicit DELETE on instance #2 -> subsequent authenticated POST with valid mcp_<24hex> rehydrates transparently (200)
     const del2 = await fetch(`${base2}/mcp`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${refA.access_token}`, 'Mcp-Session-Id': sid1 },
     });
     assert.equal(del2.status, 204);
+
+    // Unauthenticated POST after DELETE still rejected with 401
+    const unauthAfterDel2 = await fetch(`${base2}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid1 },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'ping' }),
+    });
+    assert.equal(unauthAfterDel2.status, 401);
 
     const afterDel2 = await fetch(`${base2}/mcp`, {
       method: 'POST',
@@ -2827,10 +2845,12 @@ test('16. OAuth 30d TTL, concurrent refresh_token grace window, Basic client_id 
         Authorization: `Bearer ${refA.access_token}`,
         'Mcp-Session-Id': sid1,
       },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'ping' }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 24, method: 'ping' }),
     });
-    assert.equal(afterDel2.status, 404);
-    assert.equal((await afterDel2.json()).error.code, -32001);
+    assert.equal(afterDel2.status, 200);
+    assert.equal(afterDel2.headers.get('mcp-session-id'), sid1);
+    const afterDelBody = await afterDel2.json();
+    assert.deepEqual(afterDelBody.result, {});
   } finally {
     s1.executor.shutdown();
     await new Promise((r) => s1.server.close(r));
@@ -2838,6 +2858,796 @@ test('16. OAuth 30d TTL, concurrent refresh_token grace window, Basic client_id 
       s2.executor.shutdown();
       await new Promise((r) => s2.server.close(r));
     }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('17. SSE keepalive on POST /mcp poll_cycle, 14s JSON vs 45s SSE clamping, and abort cleanup without listener leaks', async () => {
+  const tmp = makeTempDir('orch-sse-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    sseKeepaliveMs: 40,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, mcp } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    assert.equal(server.keepAliveTimeout, 65_000);
+    assert.equal(server.headersTimeout, 70_000);
+
+    const cycle = store.createCycle({
+      title: 'SSE keepalive cycle',
+      repo,
+      plan: 'Wait and emit keepalives',
+      executorModel: 'gemini-4-neon-high',
+      maxIterations: 2,
+    });
+    const round = store.beginRound(cycle.id, { kind: 'implement', prompt: 'work', model: cycle.executorModel });
+    executor.activeRuns.set(cycle.id, { backend: 'cli', repo, rKey: executor._repoKey(repo), iteration: round.iteration });
+
+    // Finish the fake active run after ~200ms so multiple 40ms SSE keepalives are flushed first
+    const finishTimer = setTimeout(() => {
+      executor.activeRuns.delete(cycle.id);
+      store.finishRound(cycle.id, round.iteration, { status: 'completed', response: 'Done over SSE' });
+      executor.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: 'completed' });
+    }, 200);
+
+    const sseRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 30 } },
+      }),
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/i);
+    assert.equal(sseRes.headers.get('cache-control'), 'no-cache');
+    assert.equal(sseRes.headers.get('x-accel-buffering'), 'no');
+
+    const bodyText = await sseRes.text();
+    clearTimeout(finishTimer);
+    const keepaliveMatches = bodyText.match(/: keepalive\n\n/g) || [];
+    assert.ok(keepaliveMatches.length >= 2, `Expected >= 2 SSE keepalive comments, got ${keepaliveMatches.length}: ${JSON.stringify(bodyText)}`);
+    const dataMatch = bodyText.match(/event: message\ndata: (.+)\n\n$/);
+    assert.ok(dataMatch, `Expected trailing SSE message event, got: ${JSON.stringify(bodyText)}`);
+    const parsed = JSON.parse(dataMatch[1]);
+    assert.equal(parsed.id, 101);
+    assert.equal(parsed.result.structuredContent.status, 'awaiting_review');
+    assert.equal(parsed.result.structuredContent.latest_round.response, 'Done over SSE');
+
+    // Non-poll_cycle fast tools/call with Accept: text/event-stream stays application/json
+    const fastToolRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 105,
+        method: 'tools/call',
+        params: { name: 'list_cycles', arguments: { limit: 5 } },
+      }),
+    });
+    assert.equal(fastToolRes.status, 200);
+    assert.match(fastToolRes.headers.get('content-type') || '', /application\/json/i);
+    const fastToolBody = await fastToolRes.json();
+    assert.equal(fastToolBody.id, 105);
+    assert.equal(fastToolBody.result.structuredContent.count, 1);
+
+    // Non-poll_cycle slow tools/call (> sseKeepaliveMs) upgrades to text/event-stream with : keepalive + event: message
+    const origHandleJsonRpc = mcp.handleJsonRpc;
+    mcp.handleJsonRpc = async (msg, ctx) => {
+      if (msg?.id === 106) {
+        await new Promise((r) => setTimeout(r, 140));
+      }
+      return origHandleJsonRpc(msg, ctx);
+    };
+    let slowToolRes;
+    try {
+      slowToolRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 106,
+          method: 'tools/call',
+          params: { name: 'list_cycles', arguments: { limit: 5 } },
+        }),
+      });
+    } finally {
+      mcp.handleJsonRpc = origHandleJsonRpc;
+    }
+    assert.equal(slowToolRes.status, 200);
+    assert.match(slowToolRes.headers.get('content-type') || '', /text\/event-stream/i);
+    const slowToolText = await slowToolRes.text();
+    const slowKeepalives = slowToolText.match(/: keepalive\n\n/g) || [];
+    assert.ok(slowKeepalives.length >= 2, `Expected >= 2 keepalives on late SSE upgrade, got ${slowKeepalives.length}: ${JSON.stringify(slowToolText)}`);
+    const slowDataMatch = slowToolText.match(/event: message\ndata: (.+)\n\n$/);
+    assert.ok(slowDataMatch, `Expected trailing SSE message on late upgrade, got: ${JSON.stringify(slowToolText)}`);
+    const slowParsed = JSON.parse(slowDataMatch[1]);
+    assert.equal(slowParsed.id, 106);
+    assert.equal(slowParsed.result.structuredContent.count, 1);
+
+    // Clamp verification: JSON-only caps wait_seconds at 14s, SSE allows up to 45s
+    const waitCalls = [];
+    const origWait = executor.waitForCycle.bind(executor);
+    executor.waitForCycle = async (cid, waitSec, opts) => {
+      waitCalls.push({ cid, waitSec, opts });
+      return store.getCycle(cid);
+    };
+    const mcpDisp = createMcpDispatcher({ config, store, executor });
+    await mcpDisp.handleJsonRpc(
+      { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 45 } } },
+      { acceptsSse: false },
+    );
+    await mcpDisp.handleJsonRpc(
+      { jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 45 } } },
+      { acceptsSse: true },
+    );
+    executor.waitForCycle = origWait;
+
+    assert.equal(waitCalls.length, 2);
+    assert.equal(waitCalls[0].waitSec, MAX_JSON_POLL_WAIT_SEC);
+    assert.equal(waitCalls[0].opts.maxWaitSeconds, 14);
+    assert.equal(waitCalls[1].waitSec, MAX_SSE_POLL_WAIT_SEC);
+    assert.equal(waitCalls[1].opts.maxWaitSeconds, 45);
+
+    // AbortSignal cleanup on waitForCycle: resolves promptly with zero leaked round_finished listeners
+    executor.activeRuns.set(cycle.id, { backend: 'cli', repo, rKey: executor._repoKey(repo), iteration: round.iteration });
+    const ac = new AbortController();
+    const beforeListeners = executor.listenerCount('round_finished');
+    const t0 = performance.now();
+    setTimeout(() => ac.abort(), 35);
+    await executor.waitForCycle(cycle.id, 30, { maxWaitSeconds: 45, signal: ac.signal });
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 500, `Expected quick abort resolution, took ${elapsed.toFixed(1)}ms`);
+    assert.equal(executor.listenerCount('round_finished'), beforeListeners);
+
+    // HTTP client disconnect mid-SSE poll aborts waitForCycle and cleans up listeners
+    const fetchAc = new AbortController();
+    const disconnectTimer = setTimeout(() => fetchAc.abort(), 70);
+    await assert.rejects(async () => {
+      const r = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 104,
+          method: 'tools/call',
+          params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 30 } },
+        }),
+        signal: fetchAc.signal,
+      });
+      await r.text();
+    });
+    clearTimeout(disconnectTimer);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(executor.listenerCount('round_finished'), 0, 'Expected zero leaked round_finished listeners after client disconnect');
+    executor.activeRuns.delete(cycle.id);
+  } finally {
+    executor.activeRuns.clear();
+    executor.shutdown();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('18. Fast-path < 5ms for MCP control methods + zero sync git/Atomics.wait in src/ + parallel listAllowedReposInfo', async () => {
+  const tmp = makeTempDir('orch-fastpath-');
+  const repoA = path.join(tmp, 'repo-a');
+  const repoB = path.join(tmp, 'repo-b');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+
+  const config = loadConfig({
+    allowedRepos: [repoA, repoB],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, mcp } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. In-memory dispatcher fast-path < 5ms
+    const fastMsgs = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } },
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+    ];
+    for (const msg of fastMsgs) {
+      const t0 = performance.now();
+      const out = await mcp.handleJsonRpc(msg);
+      const dt = performance.now() - t0;
+      assert.ok(dt < 5, `Fast-path ${msg.method} took ${dt.toFixed(2)}ms (>= 5ms)`);
+      if (msg.id === undefined) assert.equal(out, null);
+      else assert.equal(out.id, msg.id);
+    }
+
+    // 2. HTTP fast-path (< 25ms after warm-up) + 202 for notifications
+    const warm = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+    });
+    assert.equal(warm.status, 200);
+    const sid = warm.headers.get('mcp-session-id');
+
+    const tNotif = performance.now();
+    const notifRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.ok(performance.now() - tNotif < 50);
+
+    const tPing = performance.now();
+    const pingRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping' }),
+    });
+    assert.equal(pingRes.status, 200);
+    assert.ok(performance.now() - tPing < 50);
+
+    const tList = performance.now();
+    const listRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/list' }),
+    });
+    assert.equal(listRes.status, 200);
+    assert.ok(performance.now() - tList < 50);
+    const listBody = await listRes.json();
+    assert.ok(Array.isArray(listBody.result.tools) && listBody.result.tools.length >= 10);
+
+    // 3. Static scan of src/*.mjs: zero execFileSync, spawnSync, Atomics.wait, sleepSync
+    const srcDir = path.resolve(import.meta.dirname, '..', 'src');
+    const srcFiles = fs.readdirSync(srcDir).filter((f) => f.endsWith('.mjs'));
+    assert.ok(srcFiles.length >= 6);
+    for (const f of srcFiles) {
+      const content = fs.readFileSync(path.join(srcDir, f), 'utf8');
+      assert.doesNotMatch(content, /\bexecFileSync\b/, `Forbidden execFileSync found in src/${f}`);
+      assert.doesNotMatch(content, /\bspawnSync\b/, `Forbidden spawnSync found in src/${f}`);
+      assert.doesNotMatch(content, /\bAtomics\.wait\b/, `Forbidden Atomics.wait found in src/${f}`);
+      assert.doesNotMatch(content, /\bsleepSync\b/, `Forbidden sleepSync found in src/${f}`);
+    }
+    const workspaceSrc = fs.readFileSync(path.join(srcDir, 'workspace.mjs'), 'utf8');
+    assert.match(workspaceSrc, /'--no-optional-locks'/);
+
+    // 4. Parallel listAllowedReposInfo preserves original order
+    const reposInfo = await listAllowedReposInfo([repoA, repoB]);
+    assert.equal(reposInfo.length, 2);
+    assert.equal(reposInfo[0].name, 'repo-a');
+    assert.equal(reposInfo[1].name, 'repo-b');
+    assert.equal(reposInfo[0].isGit, true);
+    assert.equal(reposInfo[1].isGit, true);
+  } finally {
+    executor.shutdown();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('19. Self-keepalive interval, /health + /healthz, and HTTP diagnostics for 401/404/slow /mcp', async () => {
+  const tmp = makeTempDir('orch-keepalive-diag-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  // Verify default selfKeepaliveMs=25_000 when publicUrl is configured, and 0 disables
+  const cfgDefault = loadConfig({
+    allowedRepos: [repo],
+    publicUrl: 'https://example.tailnet.ts.net',
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  assert.equal(cfgDefault.selfKeepaliveMs, 25_000);
+  const cfgDisabled = loadConfig({
+    allowedRepos: [repo],
+    publicUrl: 'https://example.tailnet.ts.net',
+    selfKeepaliveMs: 0,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  assert.equal(cfgDisabled.selfKeepaliveMs, 0);
+
+  // Local mock target server simulating Tailscale Funnel publicUrl
+  let keepaliveHits = 0;
+  const keepaliveTarget = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/.well-known/oauth-authorization-server' && req.headers['x-orchestrator-keepalive'] === '1') {
+      keepaliveHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ issuer: 'ok' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => keepaliveTarget.listen(0, '127.0.0.1', r));
+  const targetUrl = `http://127.0.0.1:${keepaliveTarget.address().port}`;
+
+  const diagnostics = [];
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    publicUrl: targetUrl,
+    selfKeepaliveMs: 60,
+    slowMcpMs: 50,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, oauth } = createOrchestratorHttpServer({
+    config,
+    store,
+    executor,
+    onDiagnostic: (ev) => diagnostics.push(ev),
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // /health and /healthz both respond 200 OK
+    for (const ep of ['/health', '/healthz']) {
+      const hRes = await fetch(`${base}${ep}`);
+      assert.equal(hRes.status, 200);
+      const hJson = await hRes.json();
+      assert.equal(hJson.ok, true);
+      assert.equal(hJson.service, 'agy-gemini-orchestrator');
+    }
+
+    // Wait for automatic periodic keepalive pings
+    await new Promise((r) => setTimeout(r, 230));
+    assert.ok(keepaliveHits >= 2, `Expected >= 2 self-keepalive pings, got ${keepaliveHits}`);
+
+    // Issue a real OAuth token for authenticated /mcp diagnostic tests
+    const redirectUri = 'http://127.0.0.1/cb';
+    const client = oauth.registerClient({ redirect_uris: [redirectUri] });
+    const verifier = 'v'.repeat(48);
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const authPage = oauth.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    const csrf = authPage.html.match(/name="csrf" value="([^"]+)"/)[1];
+    const authPost = oauth.handleAuthorizePost(
+      new URLSearchParams({
+        csrf,
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        response_type: 'code',
+        pairing_code: oauth.pairingCode,
+      }),
+    );
+    const code = new URL(authPost.redirect).searchParams.get('code');
+    const tok = oauth.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: verifier,
+      }),
+    );
+    assert.equal(tok.status, 200);
+    const accessToken = tok.json.access_token;
+
+    // 1. Trigger 401 diagnostic
+    const r401 = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(r401.status, 401);
+
+    // 2. Trigger 404 diagnostics (unknown route + invalid session ID)
+    const r404Route = await fetch(`${base}/does-not-exist`);
+    assert.equal(r404Route.status, 404);
+
+    const r404Sid = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        'Mcp-Session-Id': 'bad_sid',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+    });
+    assert.equal(r404Sid.status, 404);
+
+    // 3. Trigger slow /mcp diagnostic (> 50ms)
+    const cycle = store.createCycle({
+      title: 'Slow poll test',
+      repo,
+      plan: 'Wait 110ms',
+      executorModel: 'gemini-4-neon-high',
+      maxIterations: 1,
+    });
+    const round = store.beginRound(cycle.id, { kind: 'implement', prompt: 'slow', model: cycle.executorModel });
+    executor.activeRuns.set(cycle.id, { backend: 'cli', repo, rKey: executor._repoKey(repo), iteration: round.iteration });
+    setTimeout(() => {
+      executor.activeRuns.delete(cycle.id);
+      store.finishRound(cycle.id, round.iteration, { status: 'completed', response: 'ok' });
+      executor.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: 'completed' });
+    }, 110);
+
+    const slowRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 5 } },
+      }),
+    });
+    assert.equal(slowRes.status, 200);
+
+    // Verify all 3 diagnostic categories fired without leaking bearer token
+    const serialized = JSON.stringify(diagnostics);
+    assert.ok(!serialized.includes(accessToken), 'Diagnostics must NEVER contain raw bearer tokens');
+    const d401 = diagnostics.find((d) => d.kind === 'http_401');
+    assert.ok(d401 && d401.pathname === '/mcp' && d401.hasAuthHeader === false);
+    const d404s = diagnostics.filter((d) => d.kind === 'http_404');
+    assert.ok(d404s.some((d) => d.reason === 'unknown_route' && d.pathname === '/does-not-exist'));
+    assert.ok(d404s.some((d) => d.reason === 'invalid_session_id' && d.sessionId === 'bad_sid'));
+    const dSlow = diagnostics.find((d) => d.kind === 'mcp_slow');
+    assert.ok(dSlow && dSlow.rpcMethod === 'tools/call' && dSlow.toolName === 'poll_cycle' && dSlow.durationMs > 50);
+
+    // Closing server stops self-keepalive timer cleanly
+    await new Promise((r) => server.close(r));
+    const hitsAfterClose = keepaliveHits;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(keepaliveHits, hitsAfterClose, 'Self-keepalive must stop immediately when server closes');
+  } finally {
+    executor.activeRuns.clear();
+    executor.shutdown();
+    if (server.listening) await new Promise((r) => server.close(r));
+    await new Promise((r) => keepaliveTarget.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('20. OAuth full disk persistence (signingSecret/clients/accessTokens/refreshTokens + legacy secret migration) & queue_blocked_by_other_repo', async () => {
+  const tmp = makeTempDir('orch-oauth-queue-');
+  const repoA = path.join(tmp, 'repo-alpha');
+  const repoB = path.join(tmp, 'repo-beta');
+  const dataDir = path.join(tmp, 'data');
+  const filaDir = path.join(tmp, 'fila-build');
+  const fichasDir = path.join(filaDir, 'fichas');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(fichasDir, { recursive: true });
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+
+  const prevFilaDir = process.env.FILA_BUILD_DIR;
+  try {
+    // 1. Verify .gitignore covers oauth.json, *.oauth.json, *.tmp
+    const gitignore = fs.readFileSync(path.resolve(import.meta.dirname, '..', '.gitignore'), 'utf8');
+    assert.match(gitignore, /^oauth\.json$/m);
+    assert.match(gitignore, /^\*\.oauth\.json$/m);
+    assert.match(gitignore, /^\*\.tmp$/m);
+
+    // 2. Legacy oauth.json (only `secret`, no `signingSecret` or `accessTokens`) migrates seamlessly without invalidating existing token
+    const legacySecret = crypto.randomBytes(32).toString('hex');
+    const legacyClientId = 'cli_legacy0011223344556677';
+    const oauthPath = path.join(dataDir, 'oauth.json');
+    writeJsonAtomic(oauthPath, {
+      secret: legacySecret,
+      clients: {
+        [legacyClientId]: {
+          client_id: legacyClientId,
+          client_name: 'Legacy Gemini',
+          redirect_uris: ['https://gemini.google.com/cb'],
+          token_endpoint_auth_method: 'none',
+          created_at: Date.now(),
+        },
+      },
+      refreshTokens: {},
+    });
+    const legacyPayload = Buffer.from(
+      JSON.stringify({ sub: legacyClientId, exp: Math.floor(Date.now() / 1000) + 3600, scope: 'mcp' }),
+    ).toString('base64url');
+    const legacySig = crypto.createHmac('sha256', legacySecret).update(legacyPayload).digest('base64url');
+    const legacyAccessToken = `agy1.${legacyPayload}.${legacySig}`;
+
+    const oauth1 = new OAuth2Server({ dataDir, getBaseUrl: () => 'http://127.0.0.1:4877' });
+    assert.equal(oauth1.signingSecret, legacySecret);
+    assert.equal(oauth1.secret, legacySecret);
+
+    // Pre-upgrade HMAC token verifies and auto-rehydrates into accessTokens on disk
+    const verifiedLegacy = oauth1.verifyBearerToken(`Bearer ${legacyAccessToken}`);
+    assert.equal(verifiedLegacy?.sub, legacyClientId);
+
+    // Mint a new token + grace-window refresh token, verify disk persistence (hashed accessTokens, no raw bearer strings)
+    const verifier = 'q'.repeat(48);
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const redirectUri = 'https://gemini.google.com/cb';
+    const page = oauth1.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: legacyClientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    const csrf = page.html.match(/name="csrf" value="([^"]+)"/)[1];
+    const post = oauth1.handleAuthorizePost(
+      new URLSearchParams({
+        csrf,
+        client_id: legacyClientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        response_type: 'code',
+        pairing_code: oauth1.pairingCode,
+      }),
+    );
+    const code = new URL(post.redirect).searchParams.get('code');
+    const minted = oauth1.exchangeToken(
+      new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: legacyClientId,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: verifier,
+      }),
+    );
+    assert.equal(minted.status, 200);
+    const newAccessToken = minted.json.access_token;
+
+    // Trigger refresh + grace-window replay so grace access_token is also persisted
+    const rot1 = oauth1.exchangeToken(
+      new URLSearchParams({ grant_type: 'refresh_token', client_id: legacyClientId, refresh_token: minted.json.refresh_token }),
+    );
+    assert.equal(rot1.status, 200);
+    const rotGrace = oauth1.exchangeToken(
+      new URLSearchParams({ grant_type: 'refresh_token', client_id: legacyClientId, refresh_token: minted.json.refresh_token }),
+    );
+    assert.equal(rotGrace.status, 200);
+    const graceAccessToken = rotGrace.json.access_token;
+
+    const rawDisk = fs.readFileSync(oauthPath, 'utf8');
+    const diskJson = JSON.parse(rawDisk);
+    assert.equal(diskJson.signingSecret, legacySecret);
+    assert.equal(diskJson.secret, legacySecret);
+    assert.ok(diskJson.clients[legacyClientId]);
+    assert.ok(Object.keys(diskJson.accessTokens).length >= 3);
+    assert.ok(Object.keys(diskJson.refreshTokens).length >= 1);
+    assert.ok(!rawDisk.includes(newAccessToken), 'Raw access token must NOT be stored verbatim in oauth.json');
+    assert.ok(!rawDisk.includes(graceAccessToken), 'Raw grace access token must NOT be stored verbatim in oauth.json');
+
+    // Recreate OAuth2Server from disk (simulating restart) -> all tokens remain valid
+    const oauth2 = new OAuth2Server({ dataDir, getBaseUrl: () => 'http://127.0.0.1:4877' });
+    assert.equal(oauth2.verifyBearerToken(`Bearer ${legacyAccessToken}`)?.sub, legacyClientId);
+    assert.equal(oauth2.verifyBearerToken(`Bearer ${newAccessToken}`)?.sub, legacyClientId);
+    assert.equal(oauth2.verifyBearerToken(`Bearer ${graceAccessToken}`)?.sub, legacyClientId);
+
+    // 3. queue_blocked_by_other_repo detection & consecutive poll counter + next_action warning
+    process.env.FILA_BUILD_DIR = filaDir;
+    const fichaPath = path.join(fichasDir, 'other-job.json');
+    fs.writeFileSync(
+      fichaPath,
+      JSON.stringify({
+        id: 'job_other_1',
+        nome: 'repo-beta heavy build',
+        tipo: 'Build',
+        peso: 4,
+        pid: process.pid,
+        estado: 'rodando',
+        cwd: repoB,
+        cmd: 'cargo build --release',
+      }),
+      'utf8',
+    );
+
+    const snap = readBuildQueueSnapshot();
+    assert.equal(snap.used_points, 4);
+    assert.equal(snap.running[0].cwd, repoB);
+
+    const config = loadConfig({
+      allowedRepos: [repoA, repoB],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const store = new OrchestratorStore(path.join(tmp, 'store'));
+    const executor = new LoopExecutor({ store, config });
+    const mcp = createMcpDispatcher({ config, store, executor });
+
+    const cycle = store.createCycle({
+      title: 'Repo A task',
+      repo: repoA,
+      plan: 'Build repo A',
+      executorModel: 'gemini-4-neon-high',
+      maxIterations: 2,
+    });
+    const round = store.beginRound(cycle.id, { kind: 'implement', prompt: 'build', model: cycle.executorModel });
+    executor.activeRuns.set(cycle.id, { backend: 'cli', repo: repoA, rKey: executor._repoKey(repoA), iteration: round.iteration });
+
+    assert.equal(isBuildQueueBlockedByOtherRepo(snap, cycle, true), true);
+
+    const p1 = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(p1.queue_blocked_by_other_repo, true);
+    assert.equal(p1.queue_blocked_consecutive_polls, 1);
+    assert.doesNotMatch(p1.next_action, /120 tool-call budget/);
+
+    const p2 = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(p2.queue_blocked_by_other_repo, true);
+    assert.equal(p2.queue_blocked_consecutive_polls, 2);
+
+    const p3 = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(p3.queue_blocked_by_other_repo, true);
+    assert.equal(p3.queue_blocked_consecutive_polls, 3);
+    assert.match(p3.next_action, /Stop polling in this turn/i);
+    assert.match(p3.next_action, /120 tool-call budget/i);
+
+    // Aborted client poll does NOT increment blockedPollStreaks (stays at 3)
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    await mcp.handleJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 5 } },
+      },
+      { acceptsSse: true, signal: abortedAc.signal },
+    );
+    const pAfterAbort = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(pAfterAbort.queue_blocked_consecutive_polls, 4, 'Aborted poll must not have incremented streak');
+
+    // Sibling repo with prefix match (repo-alpha-extra vs repo-alpha) is still treated as OTHER repo, not own repo
+    const repoAlphaSibling = path.join(tmp, 'repo-alpha-extra');
+    assert.equal(
+      isBuildQueueBlockedByOtherRepo(
+        {
+          paused: false,
+          used_points: 4,
+          capacity: 4,
+          running_count: 1,
+          waiting_count: 0,
+          running: [{ id: 'sib', nome: 'sibling build', peso: 4, pid: process.pid, cwd: repoAlphaSibling, cmd: 'cargo test' }],
+          waiting: [],
+        },
+        cycle,
+        true,
+      ),
+      true,
+      'Sibling path prefix must not be misclassified as cycle own repo',
+    );
+
+    // Waiting job explicitly from a 3rd repo (repo-gamma) while repo-beta uses 2/4 pts does NOT block repo-alpha
+    const repoGamma = path.join(tmp, 'repo-gamma');
+    assert.equal(
+      isBuildQueueBlockedByOtherRepo(
+        {
+          paused: false,
+          used_points: 2,
+          capacity: 4,
+          running_count: 1,
+          waiting_count: 1,
+          running: [{ id: 'b2', nome: 'beta', peso: 2, pid: process.pid, cwd: repoB, cmd: 'ninja' }],
+          waiting: [{ id: 'g4', nome: 'gamma', peso: 4, pid: process.pid, cwd: repoGamma, cmd: 'cargo build' }],
+        },
+        cycle,
+        true,
+      ),
+      false,
+      'Waiting job from unrelated 3rd repo must not falsely mark cycle blocked when capacity is not full',
+    );
+
+    // Switch queue job to repoA (own repo) -> no longer blocked, streak resets to 0
+    fs.writeFileSync(
+      fichaPath,
+      JSON.stringify({
+        id: 'job_own_1',
+        nome: 'repo-alpha build',
+        tipo: 'Build',
+        peso: 4,
+        pid: process.pid,
+        estado: 'rodando',
+        cwd: repoA,
+        cmd: 'node --test',
+      }),
+      'utf8',
+    );
+    const p4 = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(p4.queue_blocked_by_other_repo, false);
+    assert.equal(p4.queue_blocked_consecutive_polls, 0);
+    assert.equal(summarizeCycleForPoll(cycle, true, { blockedStreak: 5 }).queue_blocked_by_other_repo, false);
+
+    // Completed (awaiting_review) and paused cycles must NEVER be marked queue-blocked or lose next_action even if another repo holds 4/4 pts
+    fs.writeFileSync(
+      fichaPath,
+      JSON.stringify({
+        id: 'job_other_2',
+        nome: 'repo-beta heavy build',
+        tipo: 'Build',
+        peso: 4,
+        pid: process.pid,
+        estado: 'rodando',
+        cwd: repoB,
+        cmd: 'cargo build --release',
+      }),
+      'utf8',
+    );
+    executor.activeRuns.delete(cycle.id);
+    store.finishRound(cycle.id, round.iteration, { status: 'completed', response: 'All done' });
+    const pDone = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(pDone.status, 'awaiting_review');
+    assert.equal(pDone.running, false);
+    assert.equal(pDone.queue_blocked_by_other_repo, false);
+    assert.equal(pDone.queue_blocked_consecutive_polls, 0);
+    assert.match(pDone.next_action, /submit_review/i);
+    assert.doesNotMatch(pDone.next_action, /120 tool-call budget/);
+    assert.equal(isBuildQueueBlockedByOtherRepo(readBuildQueueSnapshot(), store.getCycle(cycle.id), false), false);
+
+    store.setCycleStatus(cycle.id, 'paused');
+    const pPaused = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(pPaused.status, 'paused');
+    assert.equal(pPaused.queue_blocked_by_other_repo, false);
+    assert.equal(pPaused.queue_blocked_consecutive_polls, 0);
+    assert.match(pPaused.next_action, /paused/i);
+
+    executor.activeRuns.clear();
+    executor.shutdown();
+  } finally {
+    if (prevFilaDir === undefined) delete process.env.FILA_BUILD_DIR;
+    else process.env.FILA_BUILD_DIR = prevFilaDir;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
