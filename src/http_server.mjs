@@ -2,13 +2,15 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { OAuth2Server } from './oauth.mjs';
-import { createMcpDispatcher } from './mcp.mjs';
+import { createMcpDispatcher, SUPPORTED_PROTOCOL_VERSIONS } from './mcp.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const BODY_TIMEOUT_MS = 15_000;
 const MCP_SESSION_MAX = 256;
 const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MCP_SESSION_ID_RE = /^mcp_[0-9a-f]{24}$/;
+const MAX_GET_SSE_STREAMS = 64;
+const MCP_ALLOW_METHODS = 'GET, HEAD, POST, DELETE, OPTIONS';
 
 function readBody(req, timeoutMs = BODY_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
@@ -52,14 +54,17 @@ function isLoopbackRemote(addr) {
   return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
 
-function sendJson(res, status, data, extraHeaders = {}) {
-  const body = JSON.stringify(data);
+function sendJson(res, status, data, extraHeaders = {}, headOnly = res.req?.method === 'HEAD') {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     ...extraHeaders,
   });
-  res.end(body);
+  if (headOnly) {
+    res.end();
+    return;
+  }
+  res.end(JSON.stringify(data));
 }
 
 function sendHtml(res, status, html) {
@@ -73,6 +78,7 @@ function sendHtml(res, status, html) {
 export function createOrchestratorHttpServer({ config, store, executor, onDiagnostic = null }) {
   const mcp = createMcpDispatcher({ config, store, executor });
   const mcpSessions = new Map(); // sessionId -> expiresAt
+  const activeSseResponses = new Map(); // ServerResponse -> cleanup fn
   const sseKeepaliveMs = Math.max(25, Number(config.sseKeepaliveMs) || 8_000);
   const slowMcpMs = Number(config.slowMcpMs) > 0 ? Number(config.slowMcpMs) : 500;
   const selfKeepaliveMs =
@@ -81,6 +87,41 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
       : config.publicUrl
         ? 25_000
         : 0;
+
+  const closeSseResponse = (r, { closingServer = false } = {}) => {
+    const cleanup = activeSseResponses.get(r);
+    activeSseResponses.delete(r);
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // non-fatal cleanup error
+      }
+    }
+    try {
+      if (!r.writableEnded && !r.destroyed) {
+        if (closingServer) {
+          r.once('finish', () => {
+            setImmediate(() => {
+              if (!server.listening) {
+                server.closeIdleConnections?.();
+              }
+            });
+          });
+        }
+        r.end();
+      }
+    } catch {
+      // socket already closed
+    }
+  };
+
+  const closeAllSseResponses = ({ closingServer = false } = {}) => {
+    for (const r of [...activeSseResponses.keys()]) {
+      closeSseResponse(r, { closingServer });
+    }
+    activeSseResponses.clear();
+  };
 
   const safeDiagnostic = (ev) => {
     try {
@@ -94,6 +135,28 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     for (const [k, exp] of mcpSessions.entries()) {
       if (exp < now) mcpSessions.delete(k);
     }
+  };
+
+  const validateOrRehydrateSession = (reqSessionId, extraHeaders, now = Date.now()) => {
+    if (!reqSessionId) return { ok: true };
+    pruneSessions(now);
+    const exp = mcpSessions.get(reqSessionId);
+    const isValidFormat = MCP_SESSION_ID_RE.test(reqSessionId);
+    if (!exp && !isValidFormat) {
+      return { ok: false, reason: 'invalid_session_id' };
+    }
+    const wasActive = Boolean(exp && exp >= now);
+    if (!wasActive) {
+      while (mcpSessions.size >= MCP_SESSION_MAX) {
+        const oldest = mcpSessions.keys().next().value;
+        if (oldest === undefined) break;
+        mcpSessions.delete(oldest);
+      }
+      extraHeaders['Mcp-Session-Id'] = reqSessionId;
+    }
+    mcpSessions.delete(reqSessionId);
+    mcpSessions.set(reqSessionId, now + MCP_SESSION_TTL_MS);
+    return { ok: true, rehydrated: !wasActive };
   };
 
   const getBaseUrl = (req) => {
@@ -156,7 +219,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           durationMs,
         });
       }
-      if (reqPath === '/mcp' && durationMs > slowMcpMs) {
+      if (reqPath === '/mcp' && diag.rpcMethod !== 'sse_stream' && durationMs > slowMcpMs) {
         events.push({
           kind: 'mcp_slow',
           method: req.method,
@@ -205,8 +268,10 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
       const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = url.pathname;
 
+      const isGetOrHead = req.method === 'GET' || req.method === 'HEAD';
+
       // Health check
-      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/health')) {
+      if (isGetOrHead && (pathname === '/healthz' || pathname === '/health')) {
         return sendJson(res, 200, {
           ok: true,
           service: 'agy-gemini-orchestrator',
@@ -215,11 +280,18 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         });
       }
 
-      // OAuth 2.1 Discovery & Registration
-      if (req.method === 'GET' && pathname === '/.well-known/oauth-protected-resource') {
+      // OAuth 2.1 Discovery (RFC 9728 root + path-suffixed /mcp, RFC 8414, OpenID Connect) & Registration
+      if (
+        isGetOrHead &&
+        (pathname === '/.well-known/oauth-protected-resource' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp')
+      ) {
         return sendJson(res, 200, oauth.getProtectedResourceMetadata(req));
       }
-      if (req.method === 'GET' && pathname === '/.well-known/oauth-authorization-server') {
+      if (
+        isGetOrHead &&
+        (pathname === '/.well-known/oauth-authorization-server' || pathname === '/.well-known/openid-configuration')
+      ) {
         return sendJson(res, 200, oauth.getAuthorizationServerMetadata(req));
       }
       if (req.method === 'POST' && pathname === '/oauth/register') {
@@ -271,6 +343,16 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
 
       // Streamable HTTP MCP Endpoint
       if (pathname === '/mcp') {
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, {
+            Allow: MCP_ALLOW_METHODS,
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Methods': MCP_ALLOW_METHODS,
+            'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID',
+          });
+          return res.end();
+        }
+
         if (!config.noAuth) {
           const payload = oauth.verifyBearerToken(req.headers.authorization);
           if (!payload) {
@@ -291,13 +373,124 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           return res.end();
         }
 
-        if (req.method === 'GET') {
-          res.writeHead(405, { Allow: 'POST, DELETE' });
-          return res.end();
+        if (isGetOrHead) {
+          const reqSessionId = String(req.headers['mcp-session-id'] || '').trim();
+          const extraHeaders = {};
+          const sess = validateOrRehydrateSession(reqSessionId, extraHeaders);
+          if (!sess.ok) {
+            diag.reason = sess.reason;
+            return sendJson(res, 404, {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32001, message: 'Unknown or expired Mcp-Session-Id; please re-initialize.' },
+            });
+          }
+
+          if (req.method === 'HEAD') {
+            return sendJson(res, 200, null, { Allow: MCP_ALLOW_METHODS, ...extraHeaders }, true);
+          }
+
+          const accept = String(req.headers.accept || '').trim();
+          if (/\btext\/event-stream\b(?!\s*;\s*q=0(?:\.0+)?(?:\s*[,;]|$))/i.test(accept)) {
+            if (!server.listening) {
+              return sendJson(
+                res,
+                503,
+                { error: 'server_closing', message: 'Server is shutting down.' },
+                { Connection: 'close', Allow: MCP_ALLOW_METHODS, ...extraHeaders },
+              );
+            }
+
+            diag.transport = 'sse';
+            diag.rpcMethod = 'sse_stream';
+
+            while (activeSseResponses.size >= MAX_GET_SSE_STREAMS) {
+              const oldestRes = activeSseResponses.keys().next().value;
+              if (!oldestRes) break;
+              closeSseResponse(oldestRes);
+            }
+
+            let getSseTimer = null;
+            const cleanupGetSse = () => {
+              if (getSseTimer) {
+                clearInterval(getSseTimer);
+                getSseTimer = null;
+              }
+              activeSseResponses.delete(res);
+              req.off('aborted', cleanupGetSse);
+              res.off('close', cleanupGetSse);
+              res.off('finish', cleanupGetSse);
+              res.off('error', cleanupGetSse);
+            };
+
+            activeSseResponses.set(res, cleanupGetSse);
+            req.on('aborted', cleanupGetSse);
+            res.on('close', cleanupGetSse);
+            res.on('finish', cleanupGetSse);
+            res.on('error', cleanupGetSse);
+
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+              Allow: MCP_ALLOW_METHODS,
+              ...extraHeaders,
+            });
+            res.flushHeaders?.();
+            try {
+              res.write(': keepalive\n\n');
+            } catch {
+              closeSseResponse(res);
+              return;
+            }
+            if (res.writableEnded || res.destroyed || !activeSseResponses.has(res)) {
+              cleanupGetSse();
+              return;
+            }
+            getSseTimer = setInterval(() => {
+              if (res.writableEnded || res.destroyed || !activeSseResponses.has(res)) {
+                cleanupGetSse();
+                return;
+              }
+              if (res.writableNeedDrain) {
+                if (res.writableLength > 64 * 1024) closeSseResponse(res);
+                return;
+              }
+              try {
+                res.write(': keepalive\n\n');
+              } catch {
+                closeSseResponse(res);
+              }
+            }, sseKeepaliveMs);
+            getSseTimer.unref?.();
+            return;
+          }
+
+          if (!accept || /\*\/\*|\bapplication\/(?:json\b(?!-)|\*(?!\w))/i.test(accept)) {
+            return sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                service: 'agy-gemini-orchestrator',
+                transport: 'streamable-http',
+                protocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
+              },
+              { Allow: MCP_ALLOW_METHODS, ...extraHeaders },
+            );
+          }
+
+          return sendJson(
+            res,
+            406,
+            { error: 'not_acceptable', message: 'Accept must include text/event-stream or application/json.' },
+            { Allow: MCP_ALLOW_METHODS, ...extraHeaders },
+          );
         }
 
         if (req.method !== 'POST') {
-          res.writeHead(405, { Allow: 'POST, DELETE' });
+          res.writeHead(405, { Allow: MCP_ALLOW_METHODS });
           return res.end();
         }
 
@@ -320,28 +513,15 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         const reqSessionId = String(req.headers['mcp-session-id'] || '').trim();
         const extraHeaders = {};
         if (msg?.method !== 'initialize' && reqSessionId) {
-          pruneSessions(now);
-          const exp = mcpSessions.get(reqSessionId);
-          const isValidFormat = MCP_SESSION_ID_RE.test(reqSessionId);
-          if (!exp && !isValidFormat) {
-            diag.reason = 'invalid_session_id';
+          const sess = validateOrRehydrateSession(reqSessionId, extraHeaders, now);
+          if (!sess.ok) {
+            diag.reason = sess.reason;
             return sendJson(res, 404, {
               jsonrpc: '2.0',
               id: msg?.id ?? null,
               error: { code: -32001, message: 'Unknown or expired Mcp-Session-Id; please re-initialize.' },
             });
           }
-          const wasActive = Boolean(exp && exp >= now);
-          if (!wasActive) {
-            while (mcpSessions.size >= MCP_SESSION_MAX) {
-              const oldest = mcpSessions.keys().next().value;
-              if (oldest === undefined) break;
-              mcpSessions.delete(oldest);
-            }
-            extraHeaders['Mcp-Session-Id'] = reqSessionId;
-          }
-          mcpSessions.delete(reqSessionId);
-          mcpSessions.set(reqSessionId, now + MCP_SESSION_TTL_MS);
         }
 
         if (msg?.method === 'initialize') {
@@ -548,13 +728,34 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     keepaliveTimer.unref?.();
   };
 
+  const openSockets = new Set();
+  server.on('connection', (socket) => {
+    openSockets.add(socket);
+    socket.once('close', () => openSockets.delete(socket));
+  });
+
   const origClose = server.close.bind(server);
   server.close = (...args) => {
     stopKeepalive();
-    return origClose(...args);
+    const ret = origClose(...args);
+    closeAllSseResponses({ closingServer: true });
+    for (const socket of openSockets) {
+      if (socket.bytesRead === 0 && !socket.destroyed) {
+        try {
+          socket.destroy();
+        } catch {
+          // socket already closed
+        }
+      }
+    }
+    server.closeIdleConnections?.();
+    return ret;
   };
   server.on('listening', startKeepalive);
-  server.on('close', stopKeepalive);
+  server.on('close', () => {
+    stopKeepalive();
+    closeAllSseResponses({ closingServer: true });
+  });
 
   return { server, oauth, mcp, stopKeepalive };
 }

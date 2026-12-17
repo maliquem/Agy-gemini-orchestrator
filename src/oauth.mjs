@@ -520,7 +520,7 @@ export class OAuth2Server {
     try {
       const payload = JSON.parse(Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
       const now = Date.now();
-      if (!payload || typeof payload.exp !== 'number' || payload.exp < Math.floor(now / 1000)) {
+      if (!payload || typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp < Math.floor(now / 1000)) {
         return null;
       }
       const tokKey = sha256Base64url(token);
@@ -532,9 +532,9 @@ export class OAuth2Server {
         }
         return payload;
       }
-      // Accept valid HMAC tokens issued before accessTokens persistence (or evicted past cap) when client is valid
-      const clientId = String(payload.sub || '');
-      if (clientId && (this.clients.has(clientId) || this.clients.size === 0)) {
+      // Accept and rehydrate valid HMAC tokens even if their client record was evicted past MAX_CLIENTS
+      const clientId = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+      if (clientId) {
         this._registerAccessToken(token, clientId, now, Math.max(now, payload.exp * 1000 + 999));
         try {
           this._persist(now);

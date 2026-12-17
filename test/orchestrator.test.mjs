@@ -49,6 +49,7 @@ import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import {
   MAX_JSON_POLL_WAIT_SEC,
   MAX_SSE_POLL_WAIT_SEC,
+  SUPPORTED_PROTOCOL_VERSIONS,
   createMcpDispatcher,
   summarizeCycleForPoll,
 } from '../src/mcp.mjs';
@@ -3648,6 +3649,312 @@ test('20. OAuth full disk persistence (signingSecret/clients/accessTokens/refres
   } finally {
     if (prevFilaDir === undefined) delete process.env.FILA_BUILD_DIR;
     else process.env.FILA_BUILD_DIR = prevFilaDir;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('21. Streamable HTTP GET/HEAD/OPTIONS /mcp, RFC 9728 /mcp discovery, SSE keepalive + clean close, and evicted-client HMAC resilience', async () => {
+  const tmp = makeTempDir('orch-streamable-http-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  const diagnostics = [];
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: false,
+    sseKeepaliveMs: 35,
+    slowMcpMs: 60,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, oauth } = createOrchestratorHttpServer({
+    config,
+    store,
+    executor,
+    onDiagnostic: (ev) => diagnostics.push(ev),
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  // Issue a valid OAuth token via standard PKCE flow
+  const redirectUri = 'http://127.0.0.1/cb';
+  const client = oauth.registerClient({ redirect_uris: [redirectUri], client_name: 'Streamable Test Client' });
+  const verifier = 's'.repeat(48);
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const authPage = oauth.renderAuthorizePage(
+    new URLSearchParams({
+      response_type: 'code',
+      client_id: client.client_id,
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+    }),
+  );
+  const csrf = authPage.html.match(/name="csrf" value="([^"]+)"/)[1];
+  const authPost = oauth.handleAuthorizePost(
+    new URLSearchParams({
+      csrf,
+      client_id: client.client_id,
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      response_type: 'code',
+      pairing_code: oauth.pairingCode,
+    }),
+  );
+  const code = new URL(authPost.redirect).searchParams.get('code');
+  const tok = oauth.exchangeToken(
+    new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: client.client_id,
+      redirect_uri: redirectUri,
+      code,
+      code_verifier: verifier,
+    }),
+  );
+  assert.equal(tok.status, 200);
+  const accessToken = tok.json.access_token;
+
+  try {
+    // 1. RFC 9728 /mcp path-suffixed discovery + openid-configuration + /health GET & HEAD
+    for (const ep of [
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/mcp',
+      '/.well-known/oauth-authorization-server',
+      '/.well-known/openid-configuration',
+      '/health',
+      '/healthz',
+    ]) {
+      const getRes = await fetch(`${base}${ep}`);
+      assert.equal(getRes.status, 200, `GET ${ep} must return 200`);
+      const json = await getRes.json();
+      if (ep.includes('oauth-protected-resource')) {
+        assert.equal(json.resource, `${base}/mcp`);
+        assert.deepEqual(json.authorization_servers, [base]);
+      } else if (ep.includes('oauth-authorization-server') || ep.includes('openid-configuration')) {
+        assert.equal(json.issuer, base);
+        assert.equal(json.token_endpoint, `${base}/oauth/token`);
+      } else {
+        assert.equal(json.ok, true);
+      }
+
+      const headRes = await fetch(`${base}${ep}`, { method: 'HEAD' });
+      assert.equal(headRes.status, 200, `HEAD ${ep} must return 200`);
+      assert.match(headRes.headers.get('content-type') || '', /application\/json/i);
+      assert.equal(headRes.headers.get('cache-control'), 'no-store');
+      assert.equal(await headRes.text(), '', `HEAD ${ep} must return empty body`);
+    }
+
+    // 2. OPTIONS /mcp without Authorization -> 204 + Allow + safe CORS/Cache-Control
+    const optRes = await fetch(`${base}/mcp`, { method: 'OPTIONS' });
+    assert.equal(optRes.status, 204);
+    assert.equal(optRes.headers.get('allow'), 'GET, HEAD, POST, DELETE, OPTIONS');
+    assert.equal(optRes.headers.get('cache-control'), 'no-store');
+    assert.equal(optRes.headers.get('access-control-allow-methods'), 'GET, HEAD, POST, DELETE, OPTIONS');
+    assert.equal(optRes.headers.get('access-control-allow-origin'), null);
+
+    // 3. HEAD /mcp without Bearer -> 401; with Bearer -> 200 + Mcp-Session-Id rehydration; malformed -> 404
+    const headUnauth = await fetch(`${base}/mcp`, { method: 'HEAD' });
+    assert.equal(headUnauth.status, 401);
+    assert.ok(headUnauth.headers.get('www-authenticate')?.includes('/.well-known/oauth-protected-resource'));
+    assert.equal(await headUnauth.text(), '');
+
+    const headOk = await fetch(`${base}/mcp`, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    assert.equal(headOk.status, 200);
+    assert.equal(headOk.headers.get('allow'), 'GET, HEAD, POST, DELETE, OPTIONS');
+    assert.equal(await headOk.text(), '');
+
+    const rehydrateSid = 'mcp_0123456789abcdef01234567';
+    const headRehydrate = await fetch(`${base}/mcp`, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Mcp-Session-Id': rehydrateSid },
+    });
+    assert.equal(headRehydrate.status, 200);
+    assert.equal(headRehydrate.headers.get('mcp-session-id'), rehydrateSid);
+    assert.equal(await headRehydrate.text(), '');
+
+    const headBadSid = await fetch(`${base}/mcp`, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Mcp-Session-Id': 'invalid_sid' },
+    });
+    assert.equal(headBadSid.status, 404);
+    assert.equal(await headBadSid.text(), '');
+
+    // 4. GET /mcp JSON probe (*/*, application/json, omitted Accept), 406 on incompatible Accept, 405 on PUT/PATCH
+    const getUnauth = await fetch(`${base}/mcp`, { headers: { Accept: 'application/json' } });
+    assert.equal(getUnauth.status, 401);
+
+    for (const acceptVal of ['*/*', 'application/json']) {
+      const probeRes = await fetch(`${base}/mcp`, {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: acceptVal },
+      });
+      assert.equal(probeRes.status, 200);
+      assert.equal(probeRes.headers.get('allow'), 'GET, HEAD, POST, DELETE, OPTIONS');
+      const body = await probeRes.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.service, 'agy-gemini-orchestrator');
+      assert.equal(body.transport, 'streamable-http');
+      assert.deepEqual(body.protocolVersions, SUPPORTED_PROTOCOL_VERSIONS);
+    }
+
+    // Truly omitted Accept header via raw http.request
+    const omittedAcceptRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/mcp',
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken}` },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(omittedAcceptRes.status, 200);
+    assert.equal(omittedAcceptRes.body.transport, 'streamable-http');
+
+    const get406 = await fetch(`${base}/mcp`, {
+      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'image/png' },
+    });
+    assert.equal(get406.status, 406);
+    const body406 = await get406.json();
+    assert.equal(body406.error, 'not_acceptable');
+
+    const getBadSid = await fetch(`${base}/mcp`, {
+      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'text/event-stream', 'Mcp-Session-Id': 'bad_sid' },
+    });
+    assert.equal(getBadSid.status, 404);
+    const bodyBadSid = await getBadSid.json();
+    assert.equal(bodyBadSid.error.code, -32001);
+
+    for (const verb of ['PUT', 'PATCH']) {
+      const r405 = await fetch(`${base}/mcp`, {
+        method: verb,
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      assert.equal(r405.status, 405);
+      assert.equal(r405.headers.get('allow'), 'GET, HEAD, POST, DELETE, OPTIONS');
+    }
+
+    // 5. Evicted clientId past MAX_CLIENTS still authenticates with valid HMAC token
+    const evictedClientId = client.client_id;
+    const evictedToken = accessToken;
+    oauth.clients.clear();
+    oauth.accessTokens.clear();
+    // Add another unrelated client so clients.size > 0 while evictedClientId is absent
+    oauth.registerClient({ redirect_uris: [redirectUri], client_name: 'Replacement Client' });
+    assert.equal(oauth.clients.has(evictedClientId), false);
+    const verifiedAfterEviction = oauth.verifyBearerToken(`Bearer ${evictedToken}`);
+    assert.equal(verifiedAfterEviction?.sub, evictedClientId);
+    const postEvictionProbe = await fetch(`${base}/mcp`, {
+      headers: { Authorization: `Bearer ${evictedToken}`, Accept: 'application/json' },
+    });
+    assert.equal(postEvictionProbe.status, 200);
+
+    // 6. GET /mcp SSE stream: immediate + periodic `: keepalive\n\n`, no mcp_slow false positive, clean abort & server.close()
+    const sseSid = 'mcp_fedcba9876543210fedcba98';
+    const ac1 = new AbortController();
+    const sse1 = await fetch(`${base}/mcp`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': sseSid,
+      },
+      signal: ac1.signal,
+    });
+    assert.equal(sse1.status, 200);
+    assert.match(sse1.headers.get('content-type') || '', /^text\/event-stream\b/i);
+    assert.equal(sse1.headers.get('cache-control'), 'no-cache');
+    assert.equal(sse1.headers.get('x-accel-buffering'), 'no');
+    assert.equal(sse1.headers.get('mcp-session-id'), sseSid);
+
+    const reader1 = sse1.body.getReader();
+    const decoder = new TextDecoder();
+    let sseText = '';
+    let keepaliveCount = 0;
+    const sseStart = performance.now();
+    while (keepaliveCount < 3 && performance.now() - sseStart < 1500) {
+      const { value, done } = await reader1.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+      keepaliveCount = (sseText.match(/: keepalive\n\n/g) || []).length;
+    }
+    assert.ok(keepaliveCount >= 3, `Expected >= 3 SSE keepalive comments, got ${keepaliveCount} (${JSON.stringify(sseText)})`);
+    // Ensure duration exceeded slowMcpMs (60ms) before aborting
+    if (performance.now() - sseStart < 75) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    ac1.abort();
+    await reader1.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Confirm no mcp_slow diagnostic fired for sse_stream
+    assert.equal(
+      diagnostics.some((d) => d.kind === 'mcp_slow' && d.rpcMethod === 'sse_stream'),
+      false,
+      'GET /mcp SSE stream must NOT trigger mcp_slow warnings',
+    );
+
+    // Open a second SSE stream and verify server.close() completes immediately without hanging
+    const sse2 = await fetch(`${base}/mcp`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'text/event-stream',
+      },
+    });
+    assert.equal(sse2.status, 200);
+    const reader2 = sse2.body.getReader();
+    const firstChunk2 = await reader2.read();
+    assert.equal(firstChunk2.done, false);
+    assert.ok(decoder.decode(firstChunk2.value).includes(': keepalive\n\n'));
+
+    const closeStart = performance.now();
+    await new Promise((resolve, reject) => {
+      const guard = setTimeout(() => reject(new Error('server.close() hung with active GET /mcp SSE stream')), 2000);
+      server.close((err) => {
+        clearTimeout(guard);
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    const closeMs = performance.now() - closeStart;
+    assert.ok(closeMs < 1000, `server.close() should finish quickly with active SSE stream (took ${closeMs.toFixed(1)}ms)`);
+
+    // Drain reader2 cleanly after server shutdown (tolerate extra keepalive chunks flushed before r.end())
+    let reachedEof2 = false;
+    let extraSse2 = '';
+    for (let i = 0; i < 8; i++) {
+      const chunk = await reader2.read().catch(() => ({ done: true }));
+      if (chunk.done) {
+        reachedEof2 = true;
+        break;
+      }
+      extraSse2 += decoder.decode(chunk.value, { stream: true });
+    }
+    extraSse2 += decoder.decode();
+    assert.equal(reachedEof2, true, 'Expected reader2 to reach EOF after server.close()');
+    assert.equal(extraSse2.replace(/: keepalive\n\n/g, ''), '', `Unexpected SSE chunk after close: ${JSON.stringify(extraSse2)}`);
+  } finally {
+    executor.shutdown();
+    if (server.listening) await new Promise((r) => server.close(r));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
