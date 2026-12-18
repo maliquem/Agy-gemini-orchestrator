@@ -1,4 +1,10 @@
-import { PARETO_EXECUTOR_ALIASES, resolveExecutorModel, resolveLiveCycleDefaults } from './config.mjs';
+import {
+  PARETO_EXECUTOR_ALIASES,
+  TRANSLATION_EXECUTOR_ALIASES,
+  resolveCycleExecutorModel,
+  resolveLiveAllowedRepos,
+  resolveLiveCycleDefaults,
+} from './config.mjs';
 import { isBuildQueueBlockedByOtherRepo, readBuildQueueSnapshot } from './executor.mjs';
 import { TERMINAL_STATUSES } from './store.mjs';
 import {
@@ -91,7 +97,7 @@ export const TOOLS = [
   {
     name: 'start_cycle',
     description:
-      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Carbon MUST choose strictly among the 3 Pareto-optimal combinations: hydrogen-medium (Hydrogen Mid: reads, searches, docs, simple CSS/UI, small 1-2 file fixes), hydrogen-high (Hydrogen High: multi-file features, parsers/algorithms, tests, CLI/scripts, medium refactors — faster/cheaper/more accurate than Neon Mid), or neon-high (Neon High: critical systems — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, OAuth/security, hard root-cause bugs, /analise reviews). When run_analise is enabled (default), an automatic clean-context /analise review (Neon High) runs after each round before Carbon evaluates. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
+      'Submits Carbon’s implementation plan and launches Antigravity to execute it. For non-translation tasks, Carbon MUST choose strictly among the 3 Pareto-optimal combinations: hydrogen-medium (Hydrogen Mid: reads, searches, docs, simple CSS/UI, small 1-2 file fixes), hydrogen-high (Hydrogen High: multi-file features, parsers/algorithms, tests, CLI/scripts, medium refactors — faster/cheaper/more accurate than Neon Mid), or neon-high (Neon High: critical systems — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, OAuth/security, hard root-cause bugs, /analise reviews). Literary translation / gametrans cycles may also use opus-high (Bible/Glossary/key scenes) or sonnet-high (batch Passo 1->2->3), with automatic quota fallback to neon-high/hydrogen-high. When run_analise is enabled (default), an automatic clean-context /analise review (Neon High) runs after each round before Carbon evaluates. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -105,7 +111,7 @@ export const TOOLS = [
         },
         executor: {
           type: 'string',
-          description: `Pareto-optimal executor chosen by Carbon: ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (prefer strictly hydrogen-medium, hydrogen-high, or neon-high).`,
+          description: `Executor chosen by Carbon. Non-translation tasks MUST strictly use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (hydrogen-medium, hydrogen-high, or neon-high). Literary translation / gametrans cycles may also use ${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')} (opus-high for Bible/Glossary/key scenes, sonnet-high for batch Passo 1->2->3 scene translation, with automatic runtime fallback to neon-high/hydrogen-high on Claude quota exhaustion; Opus/Sonnet are rejected on non-translation cycles).`,
         },
         effort: {
           type: 'string',
@@ -296,7 +302,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
       switch (name) {
         case 'orchestrator_guide': {
           const liveDefaults = resolveLiveCycleDefaults(config);
-          const repos = await listAllowedReposInfo(config.allowedRepos);
+          const repos = await listAllowedReposInfo(resolveLiveAllowedRepos(config));
           const recent = store.listCycles(5, { fresh: readOnly }).map((c) => ({
             cycle_id: c.id,
             title: c.title,
@@ -307,7 +313,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           return okJson({
             workflow: [
               '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
-              '2. Choose strictly among the 3 Pareto-optimal executor tiers: hydrogen-medium (Hydrogen Mid), hydrogen-high (Hydrogen High), or neon-high (Neon High).',
+              '2. For non-translation tasks, choose strictly among the 3 Pareto-optimal executor tiers: hydrogen-medium (Hydrogen Mid), hydrogen-high (Hydrogen High), or neon-high (Neon High). Literary translation / gametrans cycles may also use opus-high or sonnet-high (see translation_executors).',
               '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
               '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, a clean-context /analise gate in Neon High runs automatically before awaiting_review).',
               '5. Review the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
@@ -326,6 +332,15 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
               'hydrogen-high': PARETO_EXECUTOR_ALIASES['hydrogen-high'],
               'neon-high': PARETO_EXECUTOR_ALIASES['neon-high'],
             },
+            translation_executors: {
+              policy:
+                'Opus and Sonnet are reserved EXCLUSIVELY for literary translation / localization / glossary / Bible / gametrans cycles (rejected on non-translation tasks). Non-translation tasks MUST strictly use hydrogen-medium, hydrogen-high, or neon-high.',
+              'opus-high': `${TRANSLATION_EXECUTOR_ALIASES['opus-high']} — Bible, Glossary, and key literary scenes.`,
+              'sonnet-high': `${TRANSLATION_EXECUTOR_ALIASES['sonnet-high']} — Batch scene translation (Passo 1 -> 2 -> 3).`,
+              quota_fallback_chain:
+                'claude-opus-5-5-* -> claude-sonnet-5-5-high -> gemini-4-neon-high -> gemini-4-hydrogen-high (/analise stays strictly on gemini-4-neon-high).',
+              aliases: TRANSLATION_EXECUTOR_ALIASES,
+            },
             default_executor: liveDefaults.defaultExecutor,
             executor_aliases: PARETO_EXECUTOR_ALIASES,
             auto_analise_default: liveDefaults.autoAnalise,
@@ -336,26 +351,26 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
         }
 
         case 'list_repos': {
-          return okJson({ repos: await listAllowedReposInfo(config.allowedRepos) });
+          return okJson({ repos: await listAllowedReposInfo(resolveLiveAllowedRepos(config)) });
         }
 
         case 'list_files': {
-          const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
+          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
           return okJson(listRepoFiles(repo, args.subpath || '', args.max_entries));
         }
 
         case 'read_file': {
-          const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
+          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
           return okJson(readRepoFile(repo, args.path, args.start_line, args.end_line));
         }
 
         case 'search_code': {
-          const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
+          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
           return okJson(await searchRepoCode(repo, args.query, args.max_matches));
         }
 
         case 'git_diff': {
-          const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
+          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
           return okJson(
             await getGitSnapshot(repo, {
               stagedOnly: Boolean(args.staged_only),
@@ -369,14 +384,22 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             return errText('start_cycle is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
           }
           const liveDefaults = resolveLiveCycleDefaults(config);
-          const repo = resolveAllowedRepo(args.repo, config.allowedRepos);
-          const executorModel = resolveExecutorModel(args.executor || liveDefaults.defaultExecutor, args.effort || '');
+          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
+          const title = String(args.title || '').trim();
+          if (!title) return errText('title is required.');
+          const plan = String(args.plan || '').trim();
+          if (!plan) return errText('plan is required.');
+          const executorModel = resolveCycleExecutorModel({
+            executor: args.executor,
+            effort: args.effort || '',
+            defaultExecutor: liveDefaults.defaultExecutor,
+            title,
+            plan,
+          });
           const maxIterations = Math.max(
             1,
             Math.min(5, Number(args.max_iterations ?? liveDefaults.maxIterations) || liveDefaults.maxIterations),
           );
-          const plan = String(args.plan || '').trim();
-          if (!plan) return errText('plan is required.');
 
           if (args.auto_start !== false) {
             const busyOwner = executor.getRepoLockOwner(repo);
@@ -395,7 +418,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
 
           const autoAnalise = args.run_analise === undefined ? liveDefaults.autoAnalise : Boolean(args.run_analise);
           const cycle = store.createCycle({
-            title: args.title,
+            title,
             repo,
             plan,
             acceptanceCriteria: args.acceptance_criteria,

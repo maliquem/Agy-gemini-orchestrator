@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
+import { resolveLiveAllowedRepos } from './config.mjs';
 import { OAuth2Server } from './oauth.mjs';
 import { createMcpDispatcher, SUPPORTED_PROTOCOL_VERSIONS } from './mcp.mjs';
 
@@ -275,7 +276,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         return sendJson(res, 200, {
           ok: true,
           service: 'agy-gemini-orchestrator',
-          allowedRepos: config.allowedRepos.length,
+          allowedRepos: resolveLiveAllowedRepos(config).length,
           activeCycles: executor.activeRuns.size,
         });
       }

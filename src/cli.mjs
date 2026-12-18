@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { isPidAlive, loadConfig, getOrchestratorDataDir, stripBom } from './config.mjs';
+import { isPidAlive, loadConfig, getOrchestratorDataDir, resolveLiveAllowedRepos, stripBom } from './config.mjs';
 import { OrchestratorStore } from './store.mjs';
 import { LoopExecutor } from './executor.mjs';
 import { createMcpDispatcher } from './mcp.mjs';
@@ -24,6 +24,7 @@ export function parseArgs(argv) {
     else if (a === '--host') opts.host = needVal();
     else if (a === '--public-url') opts.publicUrl = needVal();
     else if (a === '--repos') opts.allowedRepos = needVal().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--repo-roots') opts.repoRoots = needVal().split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--exclude-repos') opts.excludedRepos = needVal().split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--executor') opts.defaultExecutor = needVal();
     else if (a === '--max-iterations') opts.maxIterations = Number(needVal());
@@ -52,6 +53,7 @@ Options:
   --host <addr>          Listen host (default: 127.0.0.1)
   --public-url <url>     External HTTPS URL (e.g. https://my-pc.ts.net)
   --repos <a,b>          Comma-separated allowed repository paths
+  --repo-roots <a,b>     Comma-separated workspace root directories to scan for Git repos
   --exclude-repos <a,b>  Comma-separated repository paths or names to exclude
   --executor <alias>     Default Pareto executor (hydrogen-medium|hydrogen-high|neon-high)
                          - hydrogen-medium (Hydrogen Mid): reads, docs, simple UI, 1-2 file fixes
@@ -118,6 +120,7 @@ async function runServe(opts) {
   };
 
   const refreshServerInfo = () => {
+    serverInfo.allowedRepos = resolveLiveAllowedRepos(config);
     serverInfo.execBackend = executor.hasConversationService() ? 'conversation' : 'cli';
     serverInfo.pairingCode = config.noAuth ? '' : oauth.pairingCode;
     store.writeServerInfo(serverInfo);

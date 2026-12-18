@@ -9,6 +9,19 @@ export const PARETO_EXECUTOR_ALIASES = Object.freeze({
   'neon-high': 'gemini-4-neon-high',
 });
 
+export const TRANSLATION_EXECUTOR_ALIASES = Object.freeze({
+  opus: 'claude-opus-5-5-high',
+  'opus-high': 'claude-opus-5-5-high',
+  'opus-medium': 'claude-opus-5-5-medium',
+  'opus-mid': 'claude-opus-5-5-medium',
+  'opus-low': 'claude-opus-5-5-low',
+  sonnet: 'claude-sonnet-5-5-high',
+  'sonnet-high': 'claude-sonnet-5-5-high',
+  'sonnet-medium': 'claude-sonnet-5-5-medium',
+  'sonnet-mid': 'claude-sonnet-5-5-medium',
+  'sonnet-low': 'claude-sonnet-5-5-low',
+});
+
 export const MODEL_ALIASES = Object.freeze({
   // 3 Pareto-optimal combinations (Hydrogen Mid, Hydrogen High, Neon High)
   'hydrogen-mid': 'gemini-4-hydrogen-medium',
@@ -36,6 +49,25 @@ export const MODEL_ALIASES = Object.freeze({
 
 export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES));
+export const ALLOWED_TRANSLATION_MODELS = new Set(Object.values(TRANSLATION_EXECUTOR_ALIASES));
+
+const TRANSLATION_EXCLUSIVITY_ERR =
+  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use hydrogen-medium, hydrogen-high, or neon-high for non-translation tasks.';
+
+const TRANSLATION_CYCLE_RE =
+  /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:scenes?|dialog(?:ue)?s?|lines?|script|strings)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
+
+export function isClaudeTranslationModel(modelId) {
+  return /^claude-(?:opus|sonnet)-/i.test(String(modelId || '').trim());
+}
+
+export function isTranslationCycle({ title = '', plan = '' } = {}) {
+  const normalized = `${String(title || '')}\n${String(plan || '')}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return TRANSLATION_CYCLE_RE.test(normalized);
+}
 
 export function stripBom(text) {
   return String(text ?? '').replace(/^\uFEFF/, '');
@@ -96,30 +128,58 @@ export function getActivityLogPath() {
   return path.join(getToolkitDataDir(), 'activity.jsonl');
 }
 
-export function resolveExecutorModel(input, effort = '') {
+export function resolveExecutorModel(input, effort = '', { allowTranslationModels = false } = {}) {
   const raw = String(input || 'neon').trim().toLowerCase();
   const eff = String(effort || '').trim().toLowerCase();
   if (eff && !VALID_EFFORTS.has(eff)) {
     throw new Error(`Unsupported effort "${effort}". Use one of: ${[...VALID_EFFORTS].join(', ')}`);
   }
+  const ownAlias = (map, key) => (Object.hasOwn(map, key) ? map[key] : null);
+
+  const claudeFamilyMatch = raw.match(/^(?:claude-)?(opus|sonnet)(?:-(?:5-5-)?(?:low|med|mid|medium|high|xhigh))?$/);
+  const directTranslationModel =
+    ownAlias(TRANSLATION_EXECUTOR_ALIASES, raw) || (ALLOWED_TRANSLATION_MODELS.has(raw) ? raw : null);
+  if (claudeFamilyMatch || directTranslationModel || isClaudeTranslationModel(raw)) {
+    if (!allowTranslationModels) {
+      throw new Error(TRANSLATION_EXCLUSIVITY_ERR);
+    }
+    if (eff && claudeFamilyMatch) {
+      const combined = `${claudeFamilyMatch[1]}-${eff}`;
+      const resolved = ownAlias(TRANSLATION_EXECUTOR_ALIASES, combined);
+      if (resolved) return resolved;
+      throw new Error(`Model family "${claudeFamilyMatch[1]}" does not support effort "${eff}".`);
+    }
+    if (directTranslationModel) return directTranslationModel;
+  }
+
   if (eff) {
     // Combine base family (neon/hydrogen/carbon or full model ID) with explicit effort onto Pareto tiers
     const familyMatch = raw.match(/^(?:gemini-4-)?(neon|hydrogen|carbon)(?:-(?:low|med|mid|medium|high|xhigh))?$/);
     if (familyMatch) {
       const combined = `${familyMatch[1]}-${eff}`;
-      if (MODEL_ALIASES[combined]) return MODEL_ALIASES[combined];
+      const resolved = ownAlias(MODEL_ALIASES, combined);
+      if (resolved) return resolved;
       throw new Error(`Model family "${familyMatch[1]}" does not support effort "${eff}".`);
     }
   }
-  if (MODEL_ALIASES[raw]) return MODEL_ALIASES[raw];
-  if (raw.startsWith('gemini-4-') && MODEL_ALIASES[raw.slice('gemini-4-'.length)]) {
-    return MODEL_ALIASES[raw.slice('gemini-4-'.length)];
+  const directAlias = ownAlias(MODEL_ALIASES, raw);
+  if (directAlias) return directAlias;
+  if (raw.startsWith('gemini-4-')) {
+    const prefixedAlias = ownAlias(MODEL_ALIASES, raw.slice('gemini-4-'.length));
+    if (prefixedAlias) return prefixedAlias;
   }
   if (ALLOWED_EXECUTOR_MODELS.has(raw)) return raw;
   throw new Error(
     `Unsupported executor model "${input}". Use one of: ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')}`,
   );
 }
+
+export function resolveCycleExecutorModel({ executor, effort = '', defaultExecutor, title = '', plan = '' } = {}) {
+  const translationCycle = isTranslationCycle({ title, plan });
+  return resolveExecutorModel(executor || defaultExecutor, effort, { allowTranslationModels: translationCycle });
+}
+
+export const resolveExecutorModelForCycle = resolveCycleExecutorModel;
 
 export function discoverAntigravityProjectMap(homeDir = os.homedir()) {
   const dir = path.join(homeDir, '.gemini', 'config', 'projects');
@@ -161,12 +221,20 @@ function normComparePath(p) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function tryRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 export function discoverAntigravityProjects(homeDir = os.homedir()) {
   const map = discoverAntigravityProjectMap(homeDir);
   const seen = new Set();
   const out = [];
   for (const x of map.values()) {
-    const k = normComparePath(x.folderPath);
+    const k = normComparePath(tryRealpath(x.folderPath));
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(x.folderPath);
@@ -187,8 +255,8 @@ export function discoverAntigravityProjects(homeDir = os.homedir()) {
     .sort();
 }
 
-export function resolveProjectIdForRepo(repoPath, projectMap = null) {
-  const map = projectMap || discoverAntigravityProjectMap();
+export function resolveProjectIdForRepo(repoPath, projectMap = null, homeDir = os.homedir()) {
+  const map = projectMap || discoverAntigravityProjectMap(homeDir);
   if (!repoPath || map.size === 0) return null;
   let resolved;
   try {
@@ -224,7 +292,7 @@ function dedupeExistingPaths(paths) {
   for (const raw of paths) {
     const resolved = path.resolve(raw);
     if (!fs.existsSync(resolved)) continue;
-    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const key = normComparePath(tryRealpath(resolved));
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(resolved);
@@ -232,7 +300,9 @@ function dedupeExistingPaths(paths) {
   return out;
 }
 
-function parseExcludeList(raw) {
+const WORKSPACE_ROOT_BASENAMES = new Set(['src', 'repos', 'projects', 'workspaces']);
+
+export function parsePathList(raw) {
   if (!raw) return [];
   if (Array.isArray(raw)) {
     return raw.map((s) => String(s ?? '').trim()).filter(Boolean);
@@ -244,12 +314,82 @@ function parseExcludeList(raw) {
     .filter(Boolean);
 }
 
+export function discoverSiblingGitRepos(seedRepos = [], extraRoots = [], { homeDir = os.homedir() } = {}) {
+  const candidateRoots = new Map();
+  for (const raw of parsePathList(extraRoots)) {
+    const resolved = path.resolve(raw);
+    candidateRoots.set(normComparePath(resolved), resolved);
+  }
+
+  const homeKey = normComparePath(homeDir);
+  const tmpKey = normComparePath(os.tmpdir());
+  const seenSeeds = new Set();
+  const parentCounts = new Map();
+
+  for (const rawSeed of Array.isArray(seedRepos) ? seedRepos : []) {
+    const s = String(rawSeed ?? '').trim();
+    if (!s) continue;
+    const resolvedSeed = path.resolve(s);
+    const seedKey = normComparePath(tryRealpath(resolvedSeed));
+    if (seenSeeds.has(seedKey)) continue;
+    seenSeeds.add(seedKey);
+
+    const parent = path.dirname(resolvedSeed);
+    const parentKey = normComparePath(parent);
+    const fsRootKey = normComparePath(path.parse(parent).root);
+    if (parentKey === fsRootKey || parentKey === homeKey || parentKey === tmpKey) continue;
+
+    const existing = parentCounts.get(parentKey);
+    parentCounts.set(parentKey, { dir: parent, count: (existing?.count || 0) + 1 });
+  }
+
+  for (const [parentKey, { dir: parent, count }] of parentCounts.entries()) {
+    if (fs.existsSync(path.join(parent, '.git'))) continue;
+    if (count >= 2 || WORKSPACE_ROOT_BASENAMES.has(path.basename(parent).toLowerCase())) {
+      candidateRoots.set(parentKey, parent);
+    }
+  }
+
+  const found = [];
+  for (const rootDir of candidateRoots.values()) {
+    let entries;
+    try {
+      entries = fs.readdirSync(rootDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || ent.name.toLowerCase() === 'node_modules') continue;
+      const childPath = path.join(rootDir, ent.name);
+      let isDir = ent.isDirectory();
+      if (!isDir && ent.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(childPath).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      if (!isDir) continue;
+      try {
+        if (fs.existsSync(path.join(childPath, '.git'))) {
+          found.push(childPath);
+        }
+      } catch {
+        // ignore unreadable entries
+      }
+    }
+  }
+
+  return dedupeExistingPaths(found).sort((a, b) => a.localeCompare(b));
+}
+
 function filterExcludedRepos(repos, excludedRepos) {
   if (!excludedRepos.length) return repos;
   const exPathKeys = new Set();
   const exBaseNames = new Set();
   for (const item of excludedRepos) {
     exPathKeys.add(normComparePath(item));
+    if (fs.existsSync(item)) exPathKeys.add(normComparePath(tryRealpath(item)));
     if (!item.includes('/') && !item.includes('\\')) {
       exBaseNames.add(process.platform === 'win32' ? item.toLowerCase() : item);
     }
@@ -257,15 +397,13 @@ function filterExcludedRepos(repos, excludedRepos) {
   return repos.filter((repoPath) => {
     const key = normComparePath(repoPath);
     if (exPathKeys.has(key)) return false;
-    try {
-      const realKey = normComparePath(fs.realpathSync(repoPath));
-      if (exPathKeys.has(realKey)) return false;
-    } catch {
-      // ignore realpath errors
+    const realPath = tryRealpath(repoPath);
+    if (exPathKeys.has(normComparePath(realPath))) return false;
+    for (const candidate of [repoPath, realPath]) {
+      const base = path.basename(candidate);
+      const baseKey = process.platform === 'win32' ? base.toLowerCase() : base;
+      if (exBaseNames.has(baseKey)) return false;
     }
-    const base = path.basename(repoPath);
-    const baseKey = process.platform === 'win32' ? base.toLowerCase() : base;
-    if (exBaseNames.has(baseKey)) return false;
     return true;
   });
 }
@@ -280,40 +418,69 @@ function parseBoolOption(val) {
   return undefined;
 }
 
-export function loadConfig(overrides = {}) {
+function readConfigFile(ignoreConfigFile = false) {
+  if (ignoreConfigFile === true) return {};
   const cfgPath = getConfigPath();
-  let fileCfg = {};
-  if (overrides.ignoreConfigFile !== true && fs.existsSync(cfgPath)) {
-    try {
-      const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        fileCfg = parsed;
-      }
-    } catch {
-      // keep defaults if unreadable
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
     }
+  } catch {
+    // keep defaults if unreadable
   }
+  return {};
+}
 
-  const envRepos = (process.env.AGY_ORCHESTRATOR_REPOS || '')
-    .split(path.delimiter)
-    .map((s) => s.trim())
-    .filter(Boolean);
+function resolveDynamicRepos({ fileCfg, homeDir, configRepoRoots, excludedRepos }) {
+  const configured = Array.isArray(fileCfg.allowedRepos) ? fileCfg.allowedRepos : [];
+  const agyProjects = discoverAntigravityProjects(homeDir);
+  const extraRoots = [
+    ...parsePathList(fileCfg.repoRoots),
+    ...parsePathList(process.env.AGY_ORCHESTRATOR_REPO_ROOTS),
+    ...parsePathList(configRepoRoots),
+  ];
+  const seeds = dedupeExistingPaths([...configured, ...agyProjects]);
+  const siblings = discoverSiblingGitRepos(seeds, extraRoots, { homeDir });
+  return filterExcludedRepos(dedupeExistingPaths([...seeds, ...siblings]), excludedRepos).sort((a, b) =>
+    a.localeCompare(b),
+  );
+}
+
+export function loadConfig(overrides = {}) {
+  const homeDir = overrides.homeDir ? path.resolve(overrides.homeDir) : os.homedir();
+  const repoRoots = parsePathList(overrides.repoRoots);
+  const fileCfg = readConfigFile(overrides.ignoreConfigFile === true);
+
+  const envRepos = parsePathList(process.env.AGY_ORCHESTRATOR_REPOS);
 
   const explicitRepos = Array.isArray(overrides.allowedRepos) && overrides.allowedRepos.length > 0;
-  let allowedRepos = explicitRepos ? overrides.allowedRepos : (envRepos.length ? envRepos : fileCfg.allowedRepos);
-  if (!Array.isArray(allowedRepos) || allowedRepos.length === 0) {
-    allowedRepos = discoverAntigravityProjects();
-  }
-  const deduped = dedupeExistingPaths(allowedRepos);
-  if (explicitRepos && deduped.length === 0) {
-    throw new Error(`None of the specified --repos paths exist: ${overrides.allowedRepos.join(', ')}`);
-  }
+  const explicitAllowedRepos = Boolean(explicitRepos || envRepos.length > 0);
+  const excludedOverrides = parsePathList(overrides.excludedRepos);
   const excludedRepos = [
-    ...parseExcludeList(fileCfg.excludedRepos),
-    ...parseExcludeList(process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS),
-    ...parseExcludeList(overrides.excludedRepos),
+    ...parsePathList(fileCfg.excludedRepos),
+    ...parsePathList(process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS),
+    ...excludedOverrides,
   ];
-  allowedRepos = filterExcludedRepos(deduped, excludedRepos);
+
+  let allowedRepos;
+  if (explicitAllowedRepos) {
+    const rawRepos = explicitRepos ? overrides.allowedRepos : envRepos;
+    const deduped = dedupeExistingPaths(rawRepos);
+    if (explicitRepos && deduped.length === 0) {
+      throw new Error(`None of the specified --repos paths exist: ${overrides.allowedRepos.join(', ')}`);
+    }
+    allowedRepos = filterExcludedRepos(deduped, excludedRepos);
+  } else if (
+    Array.isArray(fileCfg.allowedRepos) &&
+    fileCfg.allowedRepos.length > 0 &&
+    parseBoolOption(fileCfg.dynamicDiscovery) === false
+  ) {
+    allowedRepos = filterExcludedRepos(dedupeExistingPaths(fileCfg.allowedRepos), excludedRepos);
+  } else {
+    allowedRepos = resolveDynamicRepos({ fileCfg, homeDir, configRepoRoots: repoRoots, excludedRepos });
+  }
 
   const host = String(overrides.host || process.env.AGY_ORCHESTRATOR_HOST || fileCfg.host || '127.0.0.1');
   const rawPort = overrides.port ?? process.env.AGY_ORCHESTRATOR_PORT ?? fileCfg.port ?? 4877;
@@ -449,8 +616,12 @@ export function loadConfig(overrides = {}) {
     host,
     port,
     publicUrl,
+    homeDir,
+    explicitAllowedRepos,
+    repoRoots,
     allowedRepos,
     excludedRepos,
+    explicitExcludedRepos: excludedOverrides,
     defaultExecutor,
     maxIterations,
     agyBin,
@@ -479,32 +650,47 @@ export function loadConfig(overrides = {}) {
   };
 }
 
+export function resolveLiveAllowedRepos(config = {}) {
+  const fileCfg = readConfigFile(config.ignoreConfigFile === true);
+  const cfgExcluded = Array.isArray(config.explicitExcludedRepos) ? config.explicitExcludedRepos : config.excludedRepos;
+  const excludedRepos = [
+    ...parsePathList(fileCfg.excludedRepos),
+    ...parsePathList(process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS),
+    ...parsePathList(cfgExcluded),
+  ];
+
+  // Treat explicit configs and plain mock objects ({ allowedRepos: [...] }) as hermetic
+  if (config.explicitAllowedRepos !== false) {
+    return filterExcludedRepos(dedupeExistingPaths(config.allowedRepos || []), excludedRepos);
+  }
+
+  if (
+    Array.isArray(fileCfg.allowedRepos) &&
+    fileCfg.allowedRepos.length > 0 &&
+    parseBoolOption(fileCfg.dynamicDiscovery) === false
+  ) {
+    const staticList = filterExcludedRepos(dedupeExistingPaths(fileCfg.allowedRepos), excludedRepos);
+    config.allowedRepos = staticList;
+    return staticList;
+  }
+
+  const homeDir = config.homeDir || os.homedir();
+  const live = resolveDynamicRepos({
+    fileCfg,
+    homeDir,
+    configRepoRoots: config.repoRoots,
+    excludedRepos,
+  });
+  config.allowedRepos = live;
+  return live;
+}
+
 export function resolveLiveCycleDefaults(config = {}) {
   let defaultExecutor = config.defaultExecutor || resolveExecutorModel('neon');
   let autoAnalise = config.autoAnalise !== undefined ? Boolean(config.autoAnalise) : true;
   let maxIterations = Number.isInteger(config.maxIterations) ? config.maxIterations : 3;
 
-  if (config.ignoreConfigFile === true) {
-    return { defaultExecutor, autoAnalise, maxIterations };
-  }
-
-  const cfgPath = getConfigPath();
-  if (!fs.existsSync(cfgPath)) {
-    return { defaultExecutor, autoAnalise, maxIterations };
-  }
-
-  let fileCfg = null;
-  try {
-    const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      fileCfg = parsed;
-    }
-  } catch {
-    return { defaultExecutor, autoAnalise, maxIterations };
-  }
-  if (!fileCfg) {
-    return { defaultExecutor, autoAnalise, maxIterations };
-  }
+  const fileCfg = readConfigFile(config.ignoreConfigFile === true);
 
   if (!config.explicitDefaultExecutor && fileCfg.defaultExecutor) {
     try {

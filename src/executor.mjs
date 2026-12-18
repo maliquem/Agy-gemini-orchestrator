@@ -3,9 +3,33 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isPidAlive, readLsBridge, resolveLiveCycleDefaults, resolveProjectIdForRepo, stripBom } from './config.mjs';
+import {
+  isClaudeTranslationModel,
+  isPidAlive,
+  readLsBridge,
+  resolveLiveCycleDefaults,
+  resolveProjectIdForRepo,
+  stripBom,
+} from './config.mjs';
 import { getAnaliseSnapshot, getGitSnapshot, redactSecrets } from './workspace.mjs';
-import { appendToolkitActivity } from './store.mjs';
+import { appendToolkitActivity, writeJsonAtomic } from './store.mjs';
+
+export const CLAUDE_QUOTA_ERROR_RE =
+  /(?:^|[^a-z0-9])(quota(?:[\s_-]+exceeded)?|insufficient[\s_-]+quota|rate[ _-]?limit(?:ed|[\s_-]+exceeded)?|resource[ _-]?exhausted|too[\s_-]+many[\s_-]+requests|429|credits?[\s_-]+(?:exhausted|insufficient)|insufficient[\s_-]+credits?|out[\s_-]+of[\s_-]+(?:quota|credits|capacity)|model(?:[\s_-]+is)?[\s_-]+(?:unavailable|overloaded)|overloaded[\s_-]+error)(?=$|[^a-z0-9])/i;
+
+export function nextQuotaFallbackModel(modelId, { fromClaudeFallback = false } = {}) {
+  const norm = String(modelId || '').trim().toLowerCase();
+  if (/^claude-opus-/.test(norm)) {
+    return 'claude-sonnet-5-5-high';
+  }
+  if (/^claude-sonnet-/.test(norm)) {
+    return 'gemini-4-neon-high';
+  }
+  if (fromClaudeFallback && norm === 'gemini-4-neon-high') {
+    return 'gemini-4-hydrogen-high';
+  }
+  return null;
+}
 
 const MAX_PROMPT_CHARS = 24_000;
 const ANALISE_MODEL = 'gemini-4-neon-high';
@@ -49,6 +73,47 @@ function extractStateError(err) {
     return JSON.stringify(err).trim();
   }
   return '';
+}
+
+export function resolveModelRouterConfigPath(config = {}) {
+  if (config?.modelRouterConfigPath) {
+    return path.resolve(config.modelRouterConfigPath);
+  }
+  if (process.env.AGY_TOOLKIT_CONFIG_DIR) {
+    return path.join(path.resolve(process.env.AGY_TOOLKIT_CONFIG_DIR), 'model-router.json');
+  }
+  if (config?.ignoreConfigFile === true) {
+    return null;
+  }
+  const home = config?.homeDir ? path.resolve(config.homeDir) : os.homedir();
+  return path.join(home, '.gemini', 'config', 'model-router.json');
+}
+
+export function markRouterClaudeQuotaExhausted({ config = {}, routerConfigPath = null } = {}) {
+  if (config?.syncModelRouter === false) {
+    return { updated: false, skipped: true, path: null };
+  }
+  const targetPath = routerConfigPath ? path.resolve(routerConfigPath) : resolveModelRouterConfigPath(config);
+  if (!targetPath) {
+    return { updated: false, skipped: true, path: null };
+  }
+  let current = {};
+  if (fs.existsSync(targetPath)) {
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(targetPath, 'utf8')));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { updated: false, skipped: true, path: targetPath };
+      }
+      current = parsed;
+    } catch {
+      return { updated: false, skipped: true, path: targetPath };
+    }
+  }
+  if (current.claudeQuotaExhausted === true) {
+    return { updated: false, alreadySet: true, path: targetPath };
+  }
+  writeJsonAtomic(targetPath, { ...current, claudeQuotaExhausted: true });
+  return { updated: true, alreadySet: false, path: targetPath };
 }
 
 export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides, uiTouched }) {
@@ -373,12 +438,69 @@ export function isBuildQueueBlockedByOtherRepo(buildQueue, cycle, running = fals
   return false;
 }
 
+const NON_ERROR_TRANSCRIPT_TYPES = new Set(['USER_INPUT', 'SYSTEM_MESSAGE', 'GENERIC']);
+
+function extractTranscriptErrorMessage(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  if (NON_ERROR_TRANSCRIPT_TYPES.has(obj.type)) return '';
+  const explicitErr = extractStateError(obj.error);
+  if (explicitErr) return explicitErr;
+  const typeStr = String(obj.type || '');
+  const eventStr = String(obj.event || '');
+  const statusStr = String(obj.status || '');
+  const isErrorEvent =
+    /error|fail/i.test(typeStr) ||
+    eventStr.toLowerCase() === 'error' ||
+    statusStr === 'ERROR' ||
+    statusStr === 'FAILED';
+  if (!isErrorEvent) return '';
+  const msg = extractStateError(obj.message);
+  if (msg) return msg;
+  if (typeof obj.content === 'string' && obj.content.trim()) return obj.content.trim();
+  return '';
+}
+
+function evaluateConversationIdle({ activeModel, st, progress, stepCount, sawCancelling }) {
+  const effectiveError = extractStateError(st?.error) || progress.transcriptError || '';
+  if (effectiveError) {
+    return { kind: 'error', error: effectiveError, silentEmpty: false, response: progress.finalResponse };
+  }
+  if (sawCancelling && !progress.hasFinalPlanner) {
+    return { kind: 'cancelled', error: 'Cancelled inside Antigravity session.', response: progress.finalResponse };
+  }
+  const silentEmpty =
+    isClaudeTranslationModel(activeModel) &&
+    stepCount === 0 &&
+    progress.steps.length === 0 &&
+    !progress.hasFinalPlanner &&
+    !String(progress.finalResponse || '').trim();
+  if (silentEmpty) {
+    return {
+      kind: 'error',
+      error: `Antigravity Claude session (${activeModel}) exited idle with 0 steps and no response.`,
+      silentEmpty: true,
+      response: '',
+    };
+  }
+  const response =
+    progress.finalResponse ||
+    (progress.hasFinalPlanner || progress.steps.length > 0 ? String(st?.summary || '').trim() : '');
+  return { kind: 'completed', response, error: null };
+}
+
 function processTranscriptLine(line, state) {
-  if (!line || !line.includes('"PLANNER_RESPONSE"')) return;
+  if (!line) return;
+  const trimmed = line.trim();
+  if (!trimmed || trimmed[0] !== '{') return;
   let obj;
   try {
-    obj = JSON.parse(line);
+    obj = JSON.parse(trimmed);
   } catch {
+    return;
+  }
+  const errMsg = extractTranscriptErrorMessage(obj);
+  if (errMsg) {
+    state.transcriptError = errMsg;
     return;
   }
   if (obj?.type !== 'PLANNER_RESPONSE') return;
@@ -408,7 +530,15 @@ function processTranscriptLine(line, state) {
 }
 
 export function readTranscriptProgress(brainDir, conversationId, cache = null) {
-  const empty = { steps: [], finalResponse: '', usage: null, hasFinalPlanner: false, mtimeMs: 0, byteLength: 0 };
+  const empty = {
+    steps: [],
+    finalResponse: '',
+    transcriptError: '',
+    usage: null,
+    hasFinalPlanner: false,
+    mtimeMs: 0,
+    byteLength: 0,
+  };
   if (!brainDir || !conversationId) return empty;
   const filePath = path.join(brainDir, String(conversationId), '.system_generated', 'logs', 'transcript.jsonl');
   if (!fs.existsSync(filePath)) return empty;
@@ -429,6 +559,7 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
           cache.steps = [];
           cache.finalResponse = '';
           cache.lastText = '';
+          cache.transcriptError = '';
           cache.usage = null;
           cache.hasFinalPlanner = false;
         }
@@ -473,6 +604,7 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
         return {
           steps: [...cache.steps],
           finalResponse: cache.finalResponse || cache.lastText,
+          transcriptError: cache.transcriptError || '',
           usage: cache.usage,
           hasFinalPlanner: cache.hasFinalPlanner,
           mtimeMs: stat.mtimeMs || 0,
@@ -485,13 +617,14 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
 
     const stat = fs.statSync(filePath);
     const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
-    const state = { steps: [], finalResponse: '', lastText: '', usage: null, hasFinalPlanner: false };
+    const state = { steps: [], finalResponse: '', lastText: '', transcriptError: '', usage: null, hasFinalPlanner: false };
     for (const line of lines) {
       processTranscriptLine(line, state);
     }
     return {
       steps: state.steps,
       finalResponse: state.finalResponse || state.lastText,
+      transcriptError: state.transcriptError || '',
       usage: state.usage,
       hasFinalPlanner: state.hasFinalPlanner,
       mtimeMs: stat.mtimeMs || 0,
@@ -596,10 +729,11 @@ export class LoopExecutor extends EventEmitter {
     const useConversationApi = this.hasConversationService();
     const resume = !useConversationApi && Boolean(cycle.conversationId);
     const prompt = buildFixPrompt(cycle, review, resume);
-    return this._launchRound(cycle, { kind: 'fix', prompt, resume });
+    const fallbackPrompt = resume ? buildFixPrompt(cycle, review, false) : prompt;
+    return this._launchRound(cycle, { kind: 'fix', prompt, fallbackPrompt, resume });
   }
 
-  _launchRound(cycle, { kind, prompt, resume }) {
+  _launchRound(cycle, { kind, prompt, fallbackPrompt = prompt, resume }) {
     const rKey = this._repoKey(cycle.repo);
     const lockOwner = this.repoLocks.get(rKey);
     if (lockOwner && lockOwner !== cycle.id) {
@@ -616,7 +750,7 @@ export class LoopExecutor extends EventEmitter {
     });
 
     if (this.hasConversationService()) {
-      return this._launchViaConversationService(cycle, round, { kind, prompt, rKey, resume });
+      return this._launchViaConversationService(cycle, round, { kind, prompt, fallbackPrompt, rKey, resume });
     }
     if (this.config.executionBackend === 'conversation') {
       this.store.finishRound(cycle.id, round.iteration, {
@@ -625,7 +759,7 @@ export class LoopExecutor extends EventEmitter {
       });
       throw new Error('executionBackend="conversation" requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.');
     }
-    return this._launchViaCli(cycle, round, { prompt, resume, rKey });
+    return this._launchViaCli(cycle, round, { prompt, fallbackPrompt, resume, rKey });
   }
 
   _markLingering(rKey, convId) {
@@ -936,7 +1070,40 @@ export class LoopExecutor extends EventEmitter {
     return { hasRunningChild, childProgressed };
   }
 
-  _launchViaConversationService(cycle, round, { kind, prompt, rKey, resume }) {
+  _tryAdvanceQuotaFallback(
+    cycle,
+    round,
+    { activeModel, startedAsClaude, triedModels, errorText = '', stepCount = 0, silentEmpty = false },
+  ) {
+    if (stepCount > 1) return null;
+    if (!isClaudeTranslationModel(activeModel) && !startedAsClaude) return null;
+    const isSilentClaude = Boolean(silentEmpty && stepCount === 0 && isClaudeTranslationModel(activeModel));
+    if (!isSilentClaude) {
+      if (!errorText || !CLAUDE_QUOTA_ERROR_RE.test(String(errorText))) return null;
+    }
+    const nextModel = nextQuotaFallbackModel(activeModel, { fromClaudeFallback: startedAsClaude });
+    if (!nextModel || triedModels.has(nextModel)) return null;
+    triedModels.add(nextModel);
+    round.model = nextModel;
+    cycle.executorModel = nextModel;
+    if (isClaudeTranslationModel(activeModel) && !isClaudeTranslationModel(nextModel)) {
+      try {
+        markRouterClaudeQuotaExhausted({ config: this.config });
+      } catch {
+        // best-effort sync with model-router.json
+      }
+    }
+    const reasonLabel = isSilentClaude ? 'Silent 0-step exit' : 'Quota/limit';
+    this.store.pushLiveStep(
+      cycle.id,
+      round.iteration,
+      `${reasonLabel} on ${activeModel} — falling back to ${nextModel}`,
+      { forceFlush: true },
+    );
+    return nextModel;
+  }
+
+  _launchViaConversationService(cycle, round, { kind, prompt, fallbackPrompt = prompt, rKey, resume }) {
     this.repoLocks.set(rKey, cycle.id);
 
     const runState = {
@@ -948,6 +1115,7 @@ export class LoopExecutor extends EventEmitter {
       stopping: false,
       finalizing: false,
       mainCompleted: false,
+      startedAsClaude: isClaudeTranslationModel(round.model),
       conversationId: null,
       sawRunning: false,
       sawCancelling: false,
@@ -961,6 +1129,7 @@ export class LoopExecutor extends EventEmitter {
       transcriptCache: {},
       subTracker: { lastChildBusyAtMs: 0, parentBytesAtChildBusy: 0, childBytes: new Map() },
       pollTimer: null,
+      cancelAttempt: null,
       cancelSubSession: null,
       inFlightPoll: false,
     };
@@ -973,6 +1142,7 @@ export class LoopExecutor extends EventEmitter {
         clearInterval(runState.pollTimer);
         runState.pollTimer = null;
       }
+      runState.cancelAttempt = null;
       runState.cancelSubSession = null;
       let finalStatus = status;
       try {
@@ -1024,6 +1194,11 @@ export class LoopExecutor extends EventEmitter {
         runState.cancelSubSession = null;
         wake();
       }
+      if (typeof runState.cancelAttempt === 'function') {
+        const wake = runState.cancelAttempt;
+        runState.cancelAttempt = null;
+        wake();
+      }
       void (async () => {
         const cid = runState.conversationId;
         if (cid) {
@@ -1054,11 +1229,10 @@ export class LoopExecutor extends EventEmitter {
       })();
     };
 
-    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap);
+    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap, this.config.homeDir);
     const titlePrefix = kind === 'fix' ? `[Carbon Fix #${round.iteration}]` : `[Carbon #${round.iteration}]`;
-    const body = {
+    const baseBody = {
       title: `${titlePrefix} ${cycle.title}`.slice(0, 140),
-      model: round.model,
       tags: ['carbon-loop', cycle.id],
       prompt: [{ text: prompt }],
       ...(projectId ? { projectId } : {}),
@@ -1074,211 +1248,299 @@ export class LoopExecutor extends EventEmitter {
           return;
         }
 
-        const created = await this._callConversationApi('CreateConversation', body);
-        const convId = created?.conversation?.id;
-        if (!convId) {
-          throw new Error('CreateConversation returned no conversation.id');
-        }
-        if (runState.stopped || runState.finalizing) {
+        let activeModel = round.model;
+        const startedAsClaude = isClaudeTranslationModel(activeModel);
+        const triedModels = new Set([activeModel]);
+
+        while (true) {
+          if (runState.stopped || runState.stopping || runState.finalizing) return;
+
+          runState.conversationId = null;
+          runState.sawRunning = false;
+          runState.sawCancelling = false;
+          runState.mainCompleted = false;
+          runState.lastTranscriptBytes = 0;
+          runState.lastWaitingState = '';
+          runState.consecutivePollErrors = 0;
+          runState.lastStepCount = 0;
+          runState.transcriptCache = {};
+          runState.subTracker = { lastChildBusyAtMs: 0, parentBytesAtChildBusy: 0, childBytes: new Map() };
+          runState.inFlightPoll = false;
+
+          let created;
+          try {
+            created = await this._callConversationApi('CreateConversation', { ...baseBody, model: activeModel });
+          } catch (err) {
+            if (runState.stopped || runState.stopping || runState.finalizing) return;
+            const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
+              activeModel,
+              startedAsClaude,
+              triedModels,
+              errorText: err?.message || String(err),
+              stepCount: 0,
+            });
+            if (nextModel) {
+              activeModel = nextModel;
+              continue;
+            }
+            throw err;
+          }
+
+          const convId = created?.conversation?.id;
+          if (!convId) {
+            throw new Error('CreateConversation returned no conversation.id');
+          }
+          if (runState.stopped || runState.finalizing) {
+            this.store.setConversationId(cycle.id, convId, round.iteration);
+            void this._cancelRemoteConversation(convId).then((res) => {
+              if (!res.stopped) this._markLingering(rKey, convId);
+            });
+            return;
+          }
+
+          const nowMs = Date.now();
+          runState.conversationId = convId;
+          runState.pollStartedAtMs = nowMs;
+          runState.lastActivityAtMs = nowMs;
+          if (created?.conversation?.state?.runState === 'RUN_STATE_RUNNING') {
+            runState.sawRunning = true;
+          }
           this.store.setConversationId(cycle.id, convId, round.iteration);
-          void this._cancelRemoteConversation(convId).then((res) => {
-            if (!res.stopped) this._markLingering(rKey, convId);
+          this.store.pushLiveStep(
+            cycle.id,
+            round.iteration,
+            `Antigravity session opened (${convId.slice(0, 8)})`,
+            { forceFlush: true },
+          );
+
+          const idleTimeoutSec = this.config.idleTimeoutSec || this.config.printTimeoutSec || 600;
+          const maxWallTimeoutSec = this.config.maxWallTimeoutSec || Math.max(idleTimeoutSec, 2400);
+          const idleTimeoutMs = idleTimeoutSec * 1000;
+          const maxWallTimeoutMs = maxWallTimeoutSec * 1000;
+
+          const attemptResult = await new Promise((resolveAttempt) => {
+            let attemptSettled = false;
+            const settleAttempt = (result) => {
+              if (attemptSettled) return;
+              attemptSettled = true;
+              if (runState.pollTimer) {
+                clearInterval(runState.pollTimer);
+                runState.pollTimer = null;
+              }
+              runState.cancelAttempt = null;
+              resolveAttempt(result);
+            };
+            runState.cancelAttempt = () => settleAttempt({ done: true });
+
+            const pollOnce = async () => {
+              if (attemptSettled || runState.finalizing || runState.stopped || runState.stopping || runState.inFlightPoll) {
+                return;
+              }
+              runState.inFlightPoll = true;
+              try {
+                const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
+                if (attemptSettled || runState.finalizing || runState.stopped || runState.stopping) return;
+
+                runState.consecutivePollErrors = 0;
+                const st = conv?.state || conv?.conversation?.state || {};
+                const rs = String(st.runState || '');
+                const progress = readTranscriptProgress(this.config.brainDir, convId, runState.transcriptCache);
+
+                const hasNewSteps = progress.steps.length > runState.lastStepCount;
+                const hasMoreBytes = progress.byteLength > runState.lastTranscriptBytes;
+                if (hasNewSteps) {
+                  for (const s of progress.steps.slice(runState.lastStepCount)) {
+                    this.store.pushLiveStep(cycle.id, round.iteration, s);
+                  }
+                  runState.lastStepCount = progress.steps.length;
+                }
+                if (hasNewSteps || hasMoreBytes) {
+                  runState.lastActivityAtMs = Date.now();
+                  runState.lastTranscriptBytes = progress.byteLength;
+                }
+
+                const notFullyIdle = Boolean(st.notFullyIdle);
+                const { hasRunningChild, childProgressed } = await this._inspectChildSubagents(
+                  convId,
+                  runState.subTracker,
+                  progress.byteLength,
+                );
+                if (attemptSettled || runState.finalizing || runState.stopped || runState.stopping) return;
+                if (notFullyIdle || hasRunningChild || childProgressed) {
+                  runState.lastActivityAtMs = Date.now();
+                }
+                if (notFullyIdle || hasRunningChild) {
+                  runState.sawRunning = true;
+                }
+
+                if (rs && !['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING', 'RUN_STATE_IDLE'].includes(rs)) {
+                  if (runState.lastWaitingState !== rs) {
+                    runState.lastWaitingState = rs;
+                    this.store.pushLiveStep(cycle.id, round.iteration, `Antigravity state: ${rs}`, { forceFlush: true });
+                  }
+                }
+
+                const now = Date.now();
+                const elapsed = now - runState.pollStartedAtMs;
+                const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
+                const childWakeGraceMs = Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
+                const inChildWakeGrace =
+                  runState.subTracker.lastChildBusyAtMs > 0 &&
+                  now - runState.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
+                  progress.byteLength <= runState.subTracker.parentBytesAtChildBusy;
+                const childBlocked = notFullyIdle || hasRunningChild || inChildWakeGrace;
+                const effectiveError = extractStateError(st.error) || progress.transcriptError || '';
+                const settledIdle =
+                  rs === 'RUN_STATE_IDLE' &&
+                  !childBlocked &&
+                  (runState.sawRunning || progress.hasFinalPlanner || Boolean(effectiveError) || elapsed >= minInitialIdleMs);
+
+                if (settledIdle) {
+                  const outcome = evaluateConversationIdle({
+                    activeModel,
+                    st,
+                    progress,
+                    stepCount: runState.lastStepCount,
+                    sawCancelling: runState.sawCancelling,
+                  });
+                  if (outcome.kind === 'error') {
+                    const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
+                      activeModel,
+                      startedAsClaude,
+                      triedModels,
+                      errorText: outcome.error,
+                      stepCount: runState.lastStepCount,
+                      silentEmpty: outcome.silentEmpty,
+                    });
+                    if (nextModel) {
+                      settleAttempt({ retryModel: nextModel });
+                      return;
+                    }
+                    this.store.pushLiveStep(cycle.id, round.iteration, `Antigravity session error: ${outcome.error}`, {
+                      forceFlush: true,
+                    });
+                    await finalize({
+                      status: 'failed',
+                      response: outcome.response,
+                      usage: progress.usage,
+                      error: outcome.error,
+                    });
+                    settleAttempt({ done: true });
+                    return;
+                  }
+                  if (outcome.kind === 'cancelled') {
+                    this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled', { forceFlush: true });
+                    await finalize({
+                      status: 'stopped',
+                      response: outcome.response,
+                      usage: progress.usage,
+                      error: outcome.error,
+                    });
+                    settleAttempt({ done: true });
+                    return;
+                  }
+                  if (runState.mainCompleted) return;
+                  runState.mainCompleted = true;
+                  if (runState.pollTimer) {
+                    clearInterval(runState.pollTimer);
+                    runState.pollTimer = null;
+                  }
+                  const summary = outcome.response || 'Antigravity session completed.';
+                  this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
+                  const post = await this._runPostSessionAnalise(cycle, round, runState);
+                  if (post.cancelled || runState.stopped || runState.stopping || runState.finalizing) {
+                    settleAttempt({ done: true });
+                    return;
+                  }
+                  await finalize({
+                    status: 'completed',
+                    response: summary,
+                    usage: progress.usage,
+                    analise: post.analise,
+                    gitOverride: post.git,
+                  });
+                  settleAttempt({ done: true });
+                  return;
+                }
+
+                if (rs === 'RUN_STATE_RUNNING') {
+                  runState.sawRunning = true;
+                } else if (rs === 'RUN_STATE_CANCELLING') {
+                  runState.sawRunning = true;
+                  runState.sawCancelling = true;
+                }
+
+                const lastStep = progress.steps[progress.steps.length - 1] || '';
+                const isWaitingOnQueueTool = rs === 'RUN_STATE_RUNNING' && isQueueWaitStep(lastStep);
+                const wallTimedOut = now - runState.pollStartedAtMs > maxWallTimeoutMs;
+                const idleTimedOut = !isWaitingOnQueueTool && now - runState.lastActivityAtMs > idleTimeoutMs;
+
+                if (wallTimedOut || idleTimedOut) {
+                  runState.stopping = true;
+                  if (runState.pollTimer) {
+                    clearInterval(runState.pollTimer);
+                    runState.pollTimer = null;
+                  }
+                  const cancelRes = await this._cancelRemoteConversation(convId);
+                  if (!cancelRes.stopped) {
+                    this._markLingering(rKey, convId);
+                  }
+                  this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled (timeout)', {
+                    forceFlush: true,
+                  });
+                  const reason = wallTimedOut
+                    ? `Timed out after max wall limit (${maxWallTimeoutSec}s).`
+                    : `Timed out after ${idleTimeoutSec}s of inactivity.`;
+                  await finalize({
+                    status: 'failed',
+                    response: progress.finalResponse,
+                    usage: progress.usage,
+                    error: cancelRes.stopped
+                      ? reason
+                      : `${reason} Remote conversation ${convId} still ${cancelRes.runState}.`,
+                  });
+                  settleAttempt({ done: true });
+                  return;
+                }
+              } catch (err) {
+                if (attemptSettled || runState.finalizing || runState.stopped || runState.stopping) return;
+                runState.consecutivePollErrors += 1;
+                const httpStatus = Number(err?.status) || 0;
+                const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
+                const timedOut =
+                  Date.now() - runState.pollStartedAtMs > maxWallTimeoutMs ||
+                  Date.now() - runState.lastActivityAtMs > idleTimeoutMs;
+                if (fatalHttp || runState.consecutivePollErrors >= 5 || timedOut) {
+                  runState.stopping = true;
+                  if (runState.pollTimer) {
+                    clearInterval(runState.pollTimer);
+                    runState.pollTimer = null;
+                  }
+                  if (!fatalHttp) {
+                    const cancelRes = await this._cancelRemoteConversation(convId);
+                    if (!cancelRes.stopped) this._markLingering(rKey, convId);
+                  }
+                  await finalize({ status: 'failed', error: err?.message || String(err) });
+                  settleAttempt({ done: true });
+                }
+              } finally {
+                runState.inFlightPoll = false;
+              }
+            };
+
+            runState.pollTimer = setInterval(() => {
+              void pollOnce();
+            }, this.config.pollIntervalMs || 2000);
+            runState.pollTimer.unref?.();
+            void pollOnce();
           });
+
+          if (attemptResult?.retryModel) {
+            activeModel = attemptResult.retryModel;
+            continue;
+          }
           return;
         }
-
-        const nowMs = Date.now();
-        runState.conversationId = convId;
-        runState.pollStartedAtMs = nowMs;
-        runState.lastActivityAtMs = nowMs;
-        if (created?.conversation?.state?.runState === 'RUN_STATE_RUNNING') {
-          runState.sawRunning = true;
-        }
-        this.store.setConversationId(cycle.id, convId, round.iteration);
-        this.store.pushLiveStep(
-          cycle.id,
-          round.iteration,
-          `Antigravity session opened (${convId.slice(0, 8)})`,
-          { forceFlush: true },
-        );
-
-        const idleTimeoutSec = this.config.idleTimeoutSec || this.config.printTimeoutSec || 600;
-        const maxWallTimeoutSec = this.config.maxWallTimeoutSec || Math.max(idleTimeoutSec, 2400);
-        const idleTimeoutMs = idleTimeoutSec * 1000;
-        const maxWallTimeoutMs = maxWallTimeoutSec * 1000;
-
-        const pollOnce = async () => {
-          if (runState.finalizing || runState.stopped || runState.stopping || runState.inFlightPoll) return;
-          runState.inFlightPoll = true;
-          try {
-            const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
-            if (runState.finalizing || runState.stopped || runState.stopping) return;
-
-            runState.consecutivePollErrors = 0;
-            const st = conv?.state || conv?.conversation?.state || {};
-            const rs = String(st.runState || '');
-            const progress = readTranscriptProgress(this.config.brainDir, convId, runState.transcriptCache);
-
-            const hasNewSteps = progress.steps.length > runState.lastStepCount;
-            const hasMoreBytes = progress.byteLength > runState.lastTranscriptBytes;
-            if (hasNewSteps) {
-              for (const s of progress.steps.slice(runState.lastStepCount)) {
-                this.store.pushLiveStep(cycle.id, round.iteration, s);
-              }
-              runState.lastStepCount = progress.steps.length;
-            }
-            if (hasNewSteps || hasMoreBytes) {
-              runState.lastActivityAtMs = Date.now();
-              runState.lastTranscriptBytes = progress.byteLength;
-            }
-
-            const notFullyIdle = Boolean(st.notFullyIdle);
-            const { hasRunningChild, childProgressed } = await this._inspectChildSubagents(
-              convId,
-              runState.subTracker,
-              progress.byteLength,
-            );
-            if (runState.finalizing || runState.stopped || runState.stopping) return;
-            if (notFullyIdle || hasRunningChild || childProgressed) {
-              runState.lastActivityAtMs = Date.now();
-            }
-            if (notFullyIdle || hasRunningChild) {
-              runState.sawRunning = true;
-            }
-
-            if (rs && !['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING', 'RUN_STATE_IDLE'].includes(rs)) {
-              if (runState.lastWaitingState !== rs) {
-                runState.lastWaitingState = rs;
-                this.store.pushLiveStep(cycle.id, round.iteration, `Antigravity state: ${rs}`, { forceFlush: true });
-              }
-            }
-
-            const now = Date.now();
-            const elapsed = now - runState.pollStartedAtMs;
-            const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
-            const childWakeGraceMs = Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
-            const inChildWakeGrace =
-              runState.subTracker.lastChildBusyAtMs > 0 &&
-              now - runState.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
-              progress.byteLength <= runState.subTracker.parentBytesAtChildBusy;
-            const childBlocked = notFullyIdle || hasRunningChild || inChildWakeGrace;
-            const stateError = extractStateError(st.error);
-            const settledIdle =
-              rs === 'RUN_STATE_IDLE' &&
-              !childBlocked &&
-              (runState.sawRunning || progress.hasFinalPlanner || Boolean(stateError) || elapsed >= minInitialIdleMs);
-
-            if (settledIdle) {
-              if (stateError) {
-                this.store.pushLiveStep(cycle.id, round.iteration, `Antigravity session error: ${stateError}`, {
-                  forceFlush: true,
-                });
-                await finalize({
-                  status: 'failed',
-                  response: progress.finalResponse,
-                  usage: progress.usage,
-                  error: stateError,
-                });
-                return;
-              }
-              if (runState.sawCancelling && !progress.hasFinalPlanner) {
-                this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled', { forceFlush: true });
-                await finalize({
-                  status: 'stopped',
-                  response: progress.finalResponse,
-                  usage: progress.usage,
-                  error: 'Cancelled inside Antigravity session.',
-                });
-                return;
-              }
-              if (runState.mainCompleted) return;
-              runState.mainCompleted = true;
-              if (runState.pollTimer) {
-                clearInterval(runState.pollTimer);
-                runState.pollTimer = null;
-              }
-              const summary = progress.finalResponse || String(st.summary || '').trim() || 'Antigravity session completed.';
-              this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
-              const post = await this._runPostSessionAnalise(cycle, round, runState);
-              if (post.cancelled || runState.stopped || runState.stopping || runState.finalizing) return;
-              await finalize({
-                status: 'completed',
-                response: summary,
-                usage: progress.usage,
-                analise: post.analise,
-                gitOverride: post.git,
-              });
-              return;
-            }
-
-            if (rs === 'RUN_STATE_RUNNING') {
-              runState.sawRunning = true;
-            } else if (rs === 'RUN_STATE_CANCELLING') {
-              runState.sawRunning = true;
-              runState.sawCancelling = true;
-            }
-
-            const lastStep = progress.steps[progress.steps.length - 1] || '';
-            const isWaitingOnQueueTool = rs === 'RUN_STATE_RUNNING' && isQueueWaitStep(lastStep);
-            const wallTimedOut = now - runState.pollStartedAtMs > maxWallTimeoutMs;
-            const idleTimedOut = !isWaitingOnQueueTool && now - runState.lastActivityAtMs > idleTimeoutMs;
-
-            if (wallTimedOut || idleTimedOut) {
-              runState.stopping = true;
-              if (runState.pollTimer) {
-                clearInterval(runState.pollTimer);
-                runState.pollTimer = null;
-              }
-              const cancelRes = await this._cancelRemoteConversation(convId);
-              if (!cancelRes.stopped) {
-                this._markLingering(rKey, convId);
-              }
-              this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session cancelled (timeout)', {
-                forceFlush: true,
-              });
-              const reason = wallTimedOut
-                ? `Timed out after max wall limit (${maxWallTimeoutSec}s).`
-                : `Timed out after ${idleTimeoutSec}s of inactivity.`;
-              await finalize({
-                status: 'failed',
-                response: progress.finalResponse,
-                usage: progress.usage,
-                error: cancelRes.stopped
-                  ? reason
-                  : `${reason} Remote conversation ${convId} still ${cancelRes.runState}.`,
-              });
-              return;
-            }
-          } catch (err) {
-            if (runState.finalizing || runState.stopped || runState.stopping) return;
-            runState.consecutivePollErrors += 1;
-            const httpStatus = Number(err?.status) || 0;
-            const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
-            const timedOut =
-              Date.now() - runState.pollStartedAtMs > maxWallTimeoutMs ||
-              Date.now() - runState.lastActivityAtMs > idleTimeoutMs;
-            if (fatalHttp || runState.consecutivePollErrors >= 5 || timedOut) {
-              runState.stopping = true;
-              if (runState.pollTimer) {
-                clearInterval(runState.pollTimer);
-                runState.pollTimer = null;
-              }
-              if (!fatalHttp) {
-                const cancelRes = await this._cancelRemoteConversation(convId);
-                if (!cancelRes.stopped) this._markLingering(rKey, convId);
-              }
-              await finalize({ status: 'failed', error: err?.message || String(err) });
-            }
-          } finally {
-            runState.inFlightPoll = false;
-          }
-        };
-
-        runState.pollTimer = setInterval(() => {
-          void pollOnce();
-        }, this.config.pollIntervalMs || 2000);
-        runState.pollTimer.unref?.();
-        void pollOnce();
       } catch (err) {
         if (runState.stopped || runState.finalizing) return;
         // Auto-fallback to agy CLI if Antigravity LS is unreachable in auto mode
@@ -1292,7 +1554,7 @@ export class LoopExecutor extends EventEmitter {
             { forceFlush: true },
           );
           try {
-            this._launchViaCli(cycle, round, { prompt, resume, rKey });
+            this._launchViaCli(cycle, round, { prompt, fallbackPrompt, resume, rKey });
           } catch {
             // _launchViaCli already marked failed and emitted round_finished
           }
@@ -1311,32 +1573,38 @@ export class LoopExecutor extends EventEmitter {
     };
   }
 
-  _launchViaCli(cycle, round, { prompt, resume, rKey }) {
-    const args = [
-      '--model',
-      round.model,
-      '--mode',
-      this.config.agyMode || 'accept-edits',
-      '--disable-slash-commands',
-      '--output-format',
-      'stream-json',
-      '--print-timeout',
-      `${Math.max(1, Math.round(this.config.printTimeoutSec || 600))}s`,
-    ];
-    if (resume && cycle.conversationId) {
-      args.push('--conversation', cycle.conversationId);
-    }
-    args.push('-p', prompt);
-
+  _launchViaCli(cycle, round, { prompt, fallbackPrompt = prompt, resume, rKey }) {
     const binSpec = this.config.agyBin || 'agy';
     const [exe, ...prefixArgs] = Array.isArray(binSpec) ? binSpec : [binSpec];
-    const finalArgs = [...prefixArgs, ...args];
+    let activeModel = round.model;
+    const startedAsClaude = isClaudeTranslationModel(activeModel);
+    const triedModels = new Set([activeModel]);
+    const resumeConvId = resume && cycle.conversationId ? String(cycle.conversationId) : '';
+
+    const buildCliArgs = (model, useResume, activePrompt = prompt) => {
+      const args = [
+        '--model',
+        model,
+        '--mode',
+        this.config.agyMode || 'accept-edits',
+        '--disable-slash-commands',
+        '--output-format',
+        'stream-json',
+        '--print-timeout',
+        `${Math.max(1, Math.round(this.config.printTimeoutSec || 600))}s`,
+      ];
+      if (useResume && resumeConvId) {
+        args.push('--conversation', resumeConvId);
+      }
+      args.push('-p', activePrompt);
+      return [...prefixArgs, ...args];
+    };
 
     this.repoLocks.set(rKey, cycle.id);
 
     let child;
     try {
-      child = spawn(exe, finalArgs, {
+      child = spawn(exe, buildCliArgs(activeModel, resume, prompt), {
         cwd: cycle.repo,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1361,10 +1629,12 @@ export class LoopExecutor extends EventEmitter {
       stopped: false,
       finalizing: false,
       mainCompleted: false,
+      startedAsClaude,
       stdoutBuf: '',
       stderrChunks: [],
       textParts: [],
       resultObj: null,
+      stepCount: 0,
     };
     this.activeRuns.set(cycle.id, runState);
 
@@ -1382,7 +1652,7 @@ export class LoopExecutor extends EventEmitter {
       if (ev.event === 'init') {
         const cid = ev.conversation_id || ev.init?.conversation_id;
         if (cid) this.store.setConversationId(cycle.id, cid, round.iteration);
-        this.store.pushLiveStep(cycle.id, round.iteration, `Started ${ev.init?.model || round.model}`);
+        this.store.pushLiveStep(cycle.id, round.iteration, `Started ${ev.init?.model || activeModel}`);
         return;
       }
 
@@ -1391,6 +1661,7 @@ export class LoopExecutor extends EventEmitter {
         if (su.conversation_id) this.store.setConversationId(cycle.id, su.conversation_id, round.iteration);
         if (su.text_delta) runState.textParts.push(String(su.text_delta));
         if (su.step_type && su.step_type !== 'system_message' && su.step_type !== 'user_input') {
+          runState.stepCount += 1;
           const label = su.tool_name || su.step_type;
           const stateTag = su.state ? ` (${su.state})` : '';
           this.store.pushLiveStep(cycle.id, round.iteration, `${label}${stateTag}`);
@@ -1405,19 +1676,7 @@ export class LoopExecutor extends EventEmitter {
       }
     };
 
-    child.stdout.on('data', (chunk) => {
-      runState.stdoutBuf += chunk.toString('utf8');
-      const lines = runState.stdoutBuf.split(/\r?\n/);
-      runState.stdoutBuf = lines.pop() ?? '';
-      for (const line of lines) handleLine(line);
-    });
-
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
-      if (runState.stderrChunks.length < 30) runState.stderrChunks.push(text);
-    });
-
-    const finalize = async (exitCode, spawnError = null, { analise = null, gitOverride = null } = {}) => {
+    const finalize = async (exitCode, spawnError = null, { analise = null, gitOverride = null, forcedError = null } = {}) => {
       if (runState.finalizing) return;
       runState.finalizing = true;
       let status = 'completed';
@@ -1446,6 +1705,9 @@ export class LoopExecutor extends EventEmitter {
         } else if (spawnError) {
           status = 'failed';
           error = spawnError.message;
+        } else if (forcedError) {
+          status = 'failed';
+          error = forcedError;
         } else if (res && res.status && res.status !== 'SUCCESS') {
           status = 'failed';
           error = res.error || `agy exited with status ${res.status}`;
@@ -1484,7 +1746,8 @@ export class LoopExecutor extends EventEmitter {
       }
     };
 
-    const handleMainExit = async (exitCode, spawnError = null) => {
+    const handleMainExit = async (exitCode, spawnError = null, sourceChild = null) => {
+      if (sourceChild && sourceChild !== runState.child) return;
       if (runState.mainCompleted || runState.finalizing) return;
       runState.mainCompleted = true;
       if (runState.stdoutBuf.trim()) {
@@ -1492,11 +1755,24 @@ export class LoopExecutor extends EventEmitter {
         runState.stdoutBuf = '';
       }
       const res = runState.resultObj;
+      const stderrText = runState.stderrChunks.join('').trim();
+      const responseText = (res?.response || runState.textParts.join('')).trim();
+      const hasExplicitCliErr = Boolean(
+        (res && res.status && res.status !== 'SUCCESS') || (exitCode !== 0 && !res && stderrText),
+      );
+      const silentClaudeEmptyTurn =
+        !runState.stopped &&
+        !spawnError &&
+        !hasExplicitCliErr &&
+        isClaudeTranslationModel(activeModel) &&
+        runState.stepCount === 0 &&
+        !responseText;
       const mainSucceeded =
         !runState.stopped &&
         !spawnError &&
         !(res && res.status && res.status !== 'SUCCESS') &&
-        !(exitCode !== 0 && !res);
+        !(exitCode !== 0 && !res) &&
+        !silentClaudeEmptyTurn;
       if (mainSucceeded) {
         const post = await this._runPostSessionAnalise(cycle, round, runState);
         if (post.cancelled || runState.stopped) {
@@ -1506,15 +1782,80 @@ export class LoopExecutor extends EventEmitter {
         await finalize(exitCode, spawnError, { analise: post.analise, gitOverride: post.git });
         return;
       }
+
+      if (!runState.stopped && !spawnError) {
+        const cliErrMsg =
+          res && res.status && res.status !== 'SUCCESS'
+            ? res.error || `agy exited with status ${res.status}`
+            : stderrText
+              ? redactSecrets(stderrText).slice(0, 600)
+              : silentClaudeEmptyTurn
+                ? `Claude CLI (${activeModel}) exited with 0 steps and empty response.`
+                : `agy exited with code ${exitCode}`;
+        const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
+          activeModel,
+          startedAsClaude,
+          triedModels,
+          errorText: cliErrMsg,
+          stepCount: runState.stepCount,
+          silentEmpty: silentClaudeEmptyTurn,
+        });
+        if (nextModel) {
+          activeModel = nextModel;
+          runState.mainCompleted = false;
+          runState.stdoutBuf = '';
+          runState.stderrChunks = [];
+          runState.textParts = [];
+          runState.resultObj = null;
+          runState.stepCount = 0;
+          try {
+            // Start a fresh non-resumed CLI session with full context when falling back to another model
+            const nextChild = spawn(exe, buildCliArgs(nextModel, false, fallbackPrompt || prompt), {
+              cwd: cycle.repo,
+              windowsHide: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              env: { ...process.env },
+            });
+            attachChild(nextChild);
+            return;
+          } catch (respawnErr) {
+            await finalize(1, respawnErr);
+            return;
+          }
+        }
+        if (silentClaudeEmptyTurn) {
+          await finalize(exitCode, spawnError, { forcedError: cliErrMsg });
+          return;
+        }
+      }
       await finalize(exitCode, spawnError);
     };
 
-    child.on('error', (err) => {
-      void handleMainExit(1, err);
-    });
-    child.on('close', (code) => {
-      void handleMainExit(code ?? 1, null);
-    });
+    const attachChild = (targetChild) => {
+      runState.child = targetChild;
+      targetChild.stdout.on('data', (chunk) => {
+        if (targetChild !== runState.child) return;
+        runState.stdoutBuf += chunk.toString('utf8');
+        const lines = runState.stdoutBuf.split(/\r?\n/);
+        runState.stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) handleLine(line);
+      });
+
+      targetChild.stderr.on('data', (chunk) => {
+        if (targetChild !== runState.child) return;
+        const text = chunk.toString('utf8');
+        if (runState.stderrChunks.length < 30) runState.stderrChunks.push(text);
+      });
+
+      targetChild.on('error', (err) => {
+        void handleMainExit(1, err, targetChild);
+      });
+      targetChild.on('close', (code) => {
+        void handleMainExit(code ?? 1, null, targetChild);
+      });
+    };
+
+    attachChild(child);
 
     return {
       started: true,
@@ -1525,11 +1866,58 @@ export class LoopExecutor extends EventEmitter {
     };
   }
 
-  async _runConversationSubSession({ cycle, round, runState, title, model, prompt, tags }) {
+  async _runConversationSubSession({
+    cycle,
+    round,
+    runState,
+    title,
+    model,
+    prompt,
+    tags,
+    startedAsClaude: startedAsClaudeOpt = false,
+  }) {
+    let activeModel = model;
+    const startedAsClaude = Boolean(startedAsClaudeOpt || isClaudeTranslationModel(activeModel));
+    const triedModels = new Set([activeModel]);
+
+    while (true) {
+      if (runState.stopped || runState.stopping) {
+        return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
+      }
+      const res = await this._runSingleConversationSubAttempt({
+        cycle,
+        round,
+        runState,
+        title,
+        model: activeModel,
+        prompt,
+        tags,
+        startedAsClaude,
+        triedModels,
+      });
+      if (res?.retryModel) {
+        activeModel = res.retryModel;
+        continue;
+      }
+      return res;
+    }
+  }
+
+  async _runSingleConversationSubAttempt({
+    cycle,
+    round,
+    runState,
+    title,
+    model,
+    prompt,
+    tags,
+    startedAsClaude,
+    triedModels,
+  }) {
     if (runState.stopped || runState.stopping) {
       return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
     }
-    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap);
+    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap, this.config.homeDir);
     const body = {
       title: String(title || '').slice(0, 140),
       model,
@@ -1542,6 +1930,16 @@ export class LoopExecutor extends EventEmitter {
     try {
       created = await this._callConversationApi('CreateConversation', body);
     } catch (err) {
+      if (!runState.stopped && !runState.stopping) {
+        const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
+          activeModel: model,
+          startedAsClaude,
+          triedModels,
+          errorText: err?.message || String(err),
+          stepCount: 0,
+        });
+        if (nextModel) return { retryModel: nextModel };
+      }
       return { ok: false, cancelled: Boolean(runState.stopped || runState.stopping), conversationId: null, response: '', error: err?.message || String(err) };
     }
 
@@ -1635,23 +2033,41 @@ export class LoopExecutor extends EventEmitter {
             now - sub.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
             progress.byteLength <= sub.subTracker.parentBytesAtChildBusy;
           const childBlocked = notFullyIdle || hasRunningChild || inChildWakeGrace;
-          const stateError = extractStateError(st.error);
+          const effectiveError = extractStateError(st.error) || progress.transcriptError || '';
           const settledIdle =
             rs === 'RUN_STATE_IDLE' &&
             !childBlocked &&
-            (sub.sawRunning || progress.hasFinalPlanner || Boolean(stateError) || elapsed >= minInitialIdleMs);
+            (sub.sawRunning || progress.hasFinalPlanner || Boolean(effectiveError) || elapsed >= minInitialIdleMs);
 
           if (settledIdle) {
-            if (stateError) {
-              finish({ ok: false, cancelled: false, conversationId: convId, response: progress.finalResponse, error: stateError });
+            const outcome = evaluateConversationIdle({
+              activeModel: model,
+              st,
+              progress,
+              stepCount: sub.lastStepCount,
+              sawCancelling: sub.sawCancelling,
+            });
+            if (outcome.kind === 'error') {
+              const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
+                activeModel: model,
+                startedAsClaude,
+                triedModels,
+                errorText: outcome.error,
+                stepCount: sub.lastStepCount,
+                silentEmpty: outcome.silentEmpty,
+              });
+              if (nextModel) {
+                finish({ retryModel: nextModel });
+                return;
+              }
+              finish({ ok: false, cancelled: false, conversationId: convId, response: outcome.response, error: outcome.error });
               return;
             }
-            if (sub.sawCancelling && !progress.hasFinalPlanner) {
-              finish({ ok: false, cancelled: true, conversationId: convId, response: progress.finalResponse, error: 'Cancelled inside Antigravity session.' });
+            if (outcome.kind === 'cancelled') {
+              finish({ ok: false, cancelled: true, conversationId: convId, response: outcome.response, error: outcome.error });
               return;
             }
-            const response = progress.finalResponse || String(st.summary || '').trim();
-            finish({ ok: true, cancelled: false, conversationId: convId, response, error: null });
+            finish({ ok: true, cancelled: false, conversationId: convId, response: outcome.response, error: null });
             return;
           }
 
@@ -1703,7 +2119,35 @@ export class LoopExecutor extends EventEmitter {
     });
   }
 
-  async _runCliSubSession({ cycle, round, runState, model, prompt }) {
+  async _runCliSubSession({ cycle, round, runState, model, prompt, startedAsClaude: startedAsClaudeOpt = false }) {
+    let activeModel = model;
+    const startedAsClaude = Boolean(startedAsClaudeOpt || isClaudeTranslationModel(activeModel));
+    const triedModels = new Set([activeModel]);
+
+    while (true) {
+      if (runState.stopped) {
+        return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
+      }
+      const res = await this._runSingleCliSubAttempt({ cycle, round, runState, model: activeModel, prompt });
+      if (!res.ok && !res.cancelled) {
+        const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
+          activeModel,
+          startedAsClaude,
+          triedModels,
+          errorText: res.error,
+          stepCount: res.stepCount || 0,
+          silentEmpty: Boolean(res.silentEmpty),
+        });
+        if (nextModel) {
+          activeModel = nextModel;
+          continue;
+        }
+      }
+      return res;
+    }
+  }
+
+  async _runSingleCliSubAttempt({ cycle, round, runState, model, prompt }) {
     if (runState.stopped) {
       return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
     }
@@ -1734,7 +2178,7 @@ export class LoopExecutor extends EventEmitter {
           env: { ...process.env },
         });
       } catch (err) {
-        resolve({ ok: false, cancelled: false, conversationId: null, response: '', error: err?.message || String(err) });
+        resolve({ ok: false, cancelled: false, conversationId: null, response: '', error: err?.message || String(err), stepCount: 0 });
         return;
       }
 
@@ -1744,6 +2188,7 @@ export class LoopExecutor extends EventEmitter {
       const textParts = [];
       let resultObj = null;
       let convId = null;
+      let stepCount = 0;
       let settled = false;
 
       const parseLine = (line) => {
@@ -1760,8 +2205,13 @@ export class LoopExecutor extends EventEmitter {
           convId = String(cid);
           this.store.setConversationId(cycle.id, convId, round.iteration);
         }
-        if (ev.event === 'step_update' && ev.step_update?.text_delta) {
-          textParts.push(String(ev.step_update.text_delta));
+        if (ev.event === 'step_update') {
+          if (ev.step_update?.step_type && ev.step_update.step_type !== 'system_message' && ev.step_update.step_type !== 'user_input') {
+            stepCount += 1;
+          }
+          if (ev.step_update?.text_delta) {
+            textParts.push(String(ev.step_update.text_delta));
+          }
         }
         if (ev.event === 'result' && ev.result) {
           resultObj = ev.result;
@@ -1784,22 +2234,46 @@ export class LoopExecutor extends EventEmitter {
         if (stdoutBuf.trim()) parseLine(stdoutBuf);
         const response = (resultObj?.response || textParts.join('')).trim();
         if (runState.stopped) {
-          resolve({ ok: false, cancelled: true, conversationId: convId, response, error: 'Stopped by user.' });
+          resolve({ ok: false, cancelled: true, conversationId: convId, response, error: 'Stopped by user.', stepCount });
           return;
         }
         if (spawnErr) {
-          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: spawnErr.message });
+          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: spawnErr.message, stepCount });
           return;
         }
         if (resultObj && resultObj.status && resultObj.status !== 'SUCCESS') {
-          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: resultObj.error || `agy exited with ${resultObj.status}` });
+          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: resultObj.error || `agy exited with ${resultObj.status}`, stepCount });
           return;
         }
         if (exitCode !== 0 && !resultObj) {
-          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: redactSecrets(stderrChunks.join('').trim() || `agy exited with code ${exitCode}`).slice(0, 600) });
+          const stderrText = stderrChunks.join('').trim();
+          const silentEmpty = isClaudeTranslationModel(model) && stepCount === 0 && !response && !stderrText;
+          resolve({
+            ok: false,
+            cancelled: false,
+            conversationId: convId,
+            response,
+            error: silentEmpty
+              ? `Claude CLI (${model}) exited with 0 steps and empty response.`
+              : redactSecrets(stderrText || `agy exited with code ${exitCode}`).slice(0, 600),
+            stepCount,
+            silentEmpty,
+          });
           return;
         }
-        resolve({ ok: true, cancelled: false, conversationId: convId, response, error: null });
+        if (isClaudeTranslationModel(model) && stepCount === 0 && !response) {
+          resolve({
+            ok: false,
+            cancelled: false,
+            conversationId: convId,
+            response,
+            error: `Claude CLI (${model}) exited with 0 steps and empty response.`,
+            stepCount,
+            silentEmpty: true,
+          });
+          return;
+        }
+        resolve({ ok: true, cancelled: false, conversationId: convId, response, error: null, stepCount });
       };
 
       child.on('error', (err) => done(1, err));
@@ -1943,7 +2417,7 @@ export class LoopExecutor extends EventEmitter {
     });
     const fixPrompt = buildAnaliseFixPrompt({ cycle, analiseReport });
     const fixTitle = `[Carbon /analise-fix #${round.iteration}] ${cycle.title}`.slice(0, 140);
-    const fixModel = cycle.executorModel || ANALISE_MODEL;
+    const fixModel = round.model || cycle.executorModel || ANALISE_MODEL;
     const fixRes =
       runState.backend === 'conversation'
         ? await this._runConversationSubSession({
@@ -1954,6 +2428,7 @@ export class LoopExecutor extends EventEmitter {
             model: fixModel,
             prompt: fixPrompt,
             tags: ['carbon-loop', 'analise-fix', cycle.id],
+            startedAsClaude: Boolean(runState.startedAsClaude),
           })
         : await this._runCliSubSession({
             cycle,
@@ -1961,6 +2436,7 @@ export class LoopExecutor extends EventEmitter {
             runState,
             model: fixModel,
             prompt: fixPrompt,
+            startedAsClaude: Boolean(runState.startedAsClaude),
           });
 
     if (runState.stopped || runState.stopping || fixRes.cancelled) {
@@ -2169,6 +2645,11 @@ export class LoopExecutor extends EventEmitter {
       if (typeof run.cancelSubSession === 'function') {
         const wake = run.cancelSubSession;
         run.cancelSubSession = null;
+        wake();
+      }
+      if (typeof run.cancelAttempt === 'function') {
+        const wake = run.cancelAttempt;
+        run.cancelAttempt = null;
         wake();
       }
       if (run.child) killProcessTree(run.child);

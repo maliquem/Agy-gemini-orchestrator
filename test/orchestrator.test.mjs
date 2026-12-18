@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 const TEST_ISOLATION_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-test-isolation-'));
 process.env.AGY_ORCHESTRATOR_DATA_DIR = path.join(TEST_ISOLATION_DIR, 'data');
 process.env.AGY_ORCHESTRATOR_CONFIG = path.join(TEST_ISOLATION_DIR, 'config.json');
+process.env.AGY_TOOLKIT_CONFIG_DIR = path.join(TEST_ISOLATION_DIR, 'agy-config');
 delete process.env.ANTIGRAVITY_LS_ADDRESS;
 delete process.env.ANTIGRAVITY_CSRF_TOKEN;
 delete process.env.AGY_ORCHESTRATOR_REPOS;
@@ -25,23 +26,34 @@ after(() => {
 
 import {
   PARETO_EXECUTOR_ALIASES,
+  TRANSLATION_EXECUTOR_ALIASES,
   discoverAntigravityProjectMap,
   discoverAntigravityProjects,
+  discoverSiblingGitRepos,
   getLsBridgePath,
+  isClaudeTranslationModel,
+  isTranslationCycle,
   loadConfig,
+  parsePathList,
   readLsBridge,
+  resolveCycleExecutorModel,
   resolveExecutorModel,
+  resolveExecutorModelForCycle,
+  resolveLiveAllowedRepos,
   resolveLiveCycleDefaults,
   resolveProjectIdForRepo,
 } from '../src/config.mjs';
 import { OrchestratorStore, writeJsonAtomic } from '../src/store.mjs';
 import {
+  CLAUDE_QUOTA_ERROR_RE,
   LoopExecutor,
   buildAnaliseFixPrompt,
   buildAnalisePrompt,
   detectAnaliseGuides,
   isBuildQueueBlockedByOtherRepo,
   isQueueWaitStep,
+  markRouterClaudeQuotaExhausted,
+  nextQuotaFallbackModel,
   readBuildQueueSnapshot,
   readTranscriptProgress,
 } from '../src/executor.mjs';
@@ -1254,6 +1266,7 @@ test('8. discoverAntigravityProjects filters non-Git ancestor folders, excludedR
       cfgFile,
       JSON.stringify({
         allowedRepos: [childGit, childLeafNoGit, monoRoot],
+        dynamicDiscovery: false,
         excludedRepos: ['notes-leaf'],
         lsAddress: '127.0.0.1:41111',
         csrfToken: 'tok_from_file',
@@ -3955,6 +3968,1078 @@ test('21. Streamable HTTP GET/HEAD/OPTIONS /mcp, RFC 9728 /mcp discovery, SSE ke
   } finally {
     executor.shutdown();
     if (server.listening) await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('22. Dynamic runtime repository discovery (Antigravity projects + sibling Git repos + config.json live + hermeticity)', async () => {
+  const tmp = makeTempDir('orch-live-discovery-');
+  const prevCfg = process.env.AGY_ORCHESTRATOR_CONFIG;
+  const prevRoots = process.env.AGY_ORCHESTRATOR_REPO_ROOTS;
+  const prevExclude = process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+  const prevRepos = process.env.AGY_ORCHESTRATOR_REPOS;
+
+  const fakeHome = path.join(tmp, 'home');
+  const projDir = path.join(fakeHome, '.gemini', 'config', 'projects');
+  const srcRoot = path.join(tmp, 'src');
+  const seedRepo = path.join(srcRoot, 'existing-app');
+  const hiddenGit = path.join(srcRoot, '.hidden-repo');
+  const nodeModGit = path.join(srcRoot, 'node_modules', 'dep-repo');
+  const monoRoot = path.join(tmp, 'monorepo');
+  const monoChild = path.join(monoRoot, 'pkg-inner');
+  const extraRoot = path.join(tmp, 'custom-labs');
+  const extraRepo = path.join(extraRoot, 'lab-one');
+  const standaloneRepo = path.join(tmp, 'other-dir', 'solo-proj');
+  const cfgPath = path.join(tmp, 'config.json');
+  const dataDir = path.join(tmp, 'data');
+
+  for (const d of [projDir, seedRepo, hiddenGit, nodeModGit, monoChild, extraRepo, standaloneRepo, dataDir]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.mkdirSync(path.join(seedRepo, '.git'));
+  fs.mkdirSync(path.join(hiddenGit, '.git'));
+  fs.mkdirSync(path.join(nodeModGit, '.git'));
+  fs.mkdirSync(path.join(monoRoot, '.git'));
+  fs.mkdirSync(path.join(monoChild, '.git'));
+  fs.mkdirSync(path.join(extraRepo, '.git'));
+  fs.mkdirSync(path.join(standaloneRepo, '.git'));
+  fs.writeFileSync(path.join(seedRepo, 'README.md'), 'seed\n', 'utf8');
+
+  const toUri = (p) => new URL(`file:///${p.replace(/\\/g, '/').replace(/^\/?/, '')}`).href;
+  const writeAgyProject = (name, id, folder) => {
+    fs.writeFileSync(
+      path.join(projDir, `${name}.json`),
+      JSON.stringify({ id, name, projectResources: { resources: [{ folderUri: toUri(folder) }] } }),
+      'utf8',
+    );
+  };
+  writeAgyProject('existing-app', 'proj_seed', seedRepo);
+  writeAgyProject('mono-child', 'proj_mono_child', monoChild);
+
+  delete process.env.AGY_ORCHESTRATOR_REPOS;
+  delete process.env.AGY_ORCHESTRATOR_REPO_ROOTS;
+  delete process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+  process.env.AGY_ORCHESTRATOR_CONFIG = cfgPath;
+  fs.writeFileSync(cfgPath, JSON.stringify({}), 'utf8');
+
+  // Helper to create config + http server
+  const config = loadConfig({
+    homeDir: fakeHome,
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: false,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, mcp } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 0. parsePathList + CLI --repo-roots flag
+    assert.deepEqual(parsePathList(`a, b${path.delimiter}c`), ['a', 'b', 'c']);
+    const parsedCli = parseArgs(['node', 'cli.mjs', 'serve', '--repo-roots', `${srcRoot},${extraRoot}`]);
+    assert.deepEqual(parsedCli.opts.repoRoots, [srcRoot, extraRoot]);
+
+    // 1. Initial discovery: seedRepo + monoChild, NOT monoRoot's other subdirs/hidden/node_modules, NOT extraRepo yet
+    assert.equal(config.explicitAllowedRepos, false);
+    const initialList = (await mcp.callTool('list_repos', {})).structuredContent.repos.map((r) => r.name);
+    assert.ok(initialList.includes('existing-app'));
+    assert.ok(initialList.includes('pkg-inner'));
+    assert.ok(!initialList.includes('.hidden-repo'));
+    assert.ok(!initialList.includes('dep-repo'));
+    assert.ok(!initialList.includes('lab-one'));
+    assert.equal(await (await fetch(`${base}/healthz`)).json().then((j) => j.allowedRepos), initialList.length);
+
+    // 2. Create a new sibling Git repo with spaces in name inside srcRoot AFTER startup -> live pickup!
+    const tiandiRepo = path.join(srcRoot, 'Tiandi Jie Project');
+    fs.mkdirSync(path.join(tiandiRepo, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(tiandiRepo, 'notes.txt'), 'line 1\nTiandi Jie runtime discovery OK\n', 'utf8');
+
+    const afterSibling = (await mcp.callTool('list_repos', {})).structuredContent.repos.map((r) => r.name);
+    assert.ok(afterSibling.includes('Tiandi Jie Project'), 'New sibling Git repo in src/ must be discovered live');
+
+    const readNew = (await mcp.callTool('read_file', { repo: 'Tiandi Jie Project', path: 'notes.txt' })).structuredContent;
+    assert.ok(readNew.content.includes('Tiandi Jie runtime discovery OK'));
+
+    const guideAfter = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.ok(guideAfter.allowed_repos.some((r) => r.name === 'Tiandi Jie Project'));
+
+    const healthAfter = await (await fetch(`${base}/healthz`)).json();
+    assert.equal(healthAfter.allowedRepos, afterSibling.length);
+
+    // 3. Write a new ~/.gemini/config/projects/new-proj.json after startup -> live pickup!
+    writeAgyProject('new-proj', 'proj_solo', standaloneRepo);
+    const afterAgyProj = (await mcp.callTool('list_repos', {})).structuredContent.repos.map((r) => r.name);
+    assert.ok(afterAgyProj.includes('solo-proj'), 'New Antigravity project json must be discovered live');
+
+    // 4. Live config.json: repoRoots + excludedRepos
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        repoRoots: [extraRoot],
+        excludedRepos: ['Tiandi Jie Project'],
+      }),
+      'utf8',
+    );
+    const afterCfgUpdate = (await mcp.callTool('list_repos', {})).structuredContent.repos.map((r) => r.name);
+    assert.ok(afterCfgUpdate.includes('lab-one'), 'repoRoots in config.json must be scanned live');
+    assert.ok(!afterCfgUpdate.includes('Tiandi Jie Project'), 'excludedRepos in config.json must filter live');
+
+    // Un-excluding in config.json restores it live
+    fs.writeFileSync(cfgPath, JSON.stringify({ repoRoots: [extraRoot], excludedRepos: [] }), 'utf8');
+    const afterUnexclude = (await mcp.callTool('list_repos', {})).structuredContent.repos.map((r) => r.name);
+    assert.ok(afterUnexclude.includes('Tiandi Jie Project'));
+
+    // 5. Live config.json: dynamicDiscovery: false locks to static allowedRepos
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        allowedRepos: [seedRepo],
+        dynamicDiscovery: false,
+      }),
+      'utf8',
+    );
+    const staticList = (await mcp.callTool('list_repos', {})).structuredContent.repos.map((r) => r.name);
+    assert.deepEqual(staticList, ['existing-app']);
+
+    // 6. Hermeticity: explicit allowedRepos via overrides or plain object MUST NOT scan siblings or homeDir
+    const hermeticCfg = loadConfig({
+      allowedRepos: [seedRepo],
+      homeDir: fakeHome,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    assert.equal(hermeticCfg.explicitAllowedRepos, true);
+    assert.deepEqual(
+      hermeticCfg.allowedRepos.map((p) => path.basename(p)),
+      ['existing-app'],
+    );
+    assert.deepEqual(
+      resolveLiveAllowedRepos(hermeticCfg).map((p) => path.basename(p)),
+      ['existing-app'],
+    );
+    assert.deepEqual(
+      resolveLiveAllowedRepos({ allowedRepos: [seedRepo], ignoreConfigFile: true }).map((p) => path.basename(p)),
+      ['existing-app'],
+    );
+
+    const standaloneDir = path.join(tmp, 'other-dir');
+    const standaloneRepo2 = path.join(standaloneDir, 'solo-proj-two');
+    const standaloneRepo3 = path.join(standaloneDir, 'solo-proj-three');
+    fs.mkdirSync(path.join(standaloneRepo2, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(standaloneRepo3, '.git'), { recursive: true });
+
+    // 7. Symlink/junction pointing to another discovered repo must not duplicate list_repos or break short-name calls
+    const aliasLink = path.join(srcRoot, 'tiandi-alias');
+    fs.symlinkSync(tiandiRepo, aliasLink, process.platform === 'win32' ? 'junction' : 'dir');
+    fs.writeFileSync(cfgPath, JSON.stringify({}), 'utf8');
+    const afterAlias = (await mcp.callTool('list_repos', {})).structuredContent.repos;
+    const tiandiMatches = afterAlias.filter((r) => r.name === 'Tiandi Jie Project');
+    assert.equal(tiandiMatches.length, 1, 'Symlink/junction alias must deduplicate against real repo');
+    const readViaNameWithAlias = (await mcp.callTool('read_file', { repo: 'Tiandi Jie Project', path: 'notes.txt' }))
+      .structuredContent;
+    assert.ok(readViaNameWithAlias.content.includes('Tiandi Jie runtime discovery OK'));
+    assert.equal(
+      resolveAllowedRepo('Tiandi Jie Project', [tiandiRepo, aliasLink]).toLowerCase(),
+      fs.realpathSync(tiandiRepo).toLowerCase(),
+    );
+    assert.equal(
+      resolveAllowedRepo(aliasLink, [tiandiRepo]).toLowerCase(),
+      fs.realpathSync(tiandiRepo).toLowerCase(),
+    );
+
+    // 8. Hermeticity via AGY_ORCHESTRATOR_REPOS env var
+    process.env.AGY_ORCHESTRATOR_REPOS = seedRepo;
+    try {
+      const envCfg = loadConfig({
+        homeDir: fakeHome,
+        ignoreConfigFile: true,
+        ignoreLsBridge: true,
+      });
+      assert.equal(envCfg.explicitAllowedRepos, true);
+      assert.deepEqual(
+        envCfg.allowedRepos.map((p) => path.basename(p)),
+        ['existing-app'],
+      );
+      assert.deepEqual(
+        resolveLiveAllowedRepos(envCfg).map((p) => path.basename(p)),
+        ['existing-app'],
+      );
+    } finally {
+      delete process.env.AGY_ORCHESTRATOR_REPOS;
+    }
+
+    // 9. discoverSiblingGitRepos: count >= 2 in non-standard parent dir, and refuses homeDir / tmpdir / fs root / monorepo parents
+    const nonStdSiblings = discoverSiblingGitRepos([standaloneRepo, standaloneRepo2], [], { homeDir: fakeHome });
+    assert.deepEqual(
+      nonStdSiblings.map((p) => path.basename(p)),
+      ['solo-proj', 'solo-proj-three', 'solo-proj-two'],
+      'Parent with >= 2 seed repos must discover sibling Git repos even outside WORKSPACE_ROOT_BASENAMES',
+    );
+    assert.deepEqual(
+      discoverSiblingGitRepos([path.join(fakeHome, 'direct-child')], [], { homeDir: fakeHome }),
+      [],
+    );
+    assert.deepEqual(
+      discoverSiblingGitRepos([monoChild], [], { homeDir: fakeHome }),
+      [],
+      'Parent containing .git (monorepo) must not be scanned as a workspace root',
+    );
+  } finally {
+    executor.shutdown();
+    await new Promise((r) => server.close(r));
+    if (prevCfg === undefined) delete process.env.AGY_ORCHESTRATOR_CONFIG;
+    else process.env.AGY_ORCHESTRATOR_CONFIG = prevCfg;
+    if (prevRoots === undefined) delete process.env.AGY_ORCHESTRATOR_REPO_ROOTS;
+    else process.env.AGY_ORCHESTRATOR_REPO_ROOTS = prevRoots;
+    if (prevExclude === undefined) delete process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
+    else process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS = prevExclude;
+    if (prevRepos === undefined) delete process.env.AGY_ORCHESTRATOR_REPOS;
+    else process.env.AGY_ORCHESTRATOR_REPOS = prevRepos;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude quota fallback chain', async () => {
+  const tmp = makeTempDir('orch-translation-executors-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  // 1. Unit checks for TRANSLATION_EXECUTOR_ALIASES, isClaudeTranslationModel, isTranslationCycle, resolveCycleExecutorModel
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES.opus, 'claude-opus-5-5-high');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['opus-high'], 'claude-opus-5-5-high');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['opus-medium'], 'claude-opus-5-5-medium');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES.sonnet, 'claude-sonnet-5-5-high');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['sonnet-high'], 'claude-sonnet-5-5-high');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['sonnet-medium'], 'claude-sonnet-5-5-medium');
+
+  assert.equal(isClaudeTranslationModel('claude-opus-5-5-high'), true);
+  assert.equal(isClaudeTranslationModel('claude-sonnet-5-5-medium'), true);
+  assert.equal(isClaudeTranslationModel('gemini-4-neon-high'), false);
+
+  assert.equal(isTranslationCycle({ title: 'ZH -> EN batch', plan: 'Translate scenes with gametrans' }), true);
+  assert.equal(isTranslationCycle({ title: 'Atualizar Bíblia de Localização', plan: 'Consolidar glossário da série' }), true);
+  assert.equal(isTranslationCycle({ title: 'Scene 04', plan: 'Passo 1 fidelidade e Passo 2 localizador' }), true);
+  assert.equal(isTranslationCycle({ title: 'Implement D3D11 presenter and x86 VWF hook', plan: 'Hook DrawText in Win32' }), false);
+  assert.equal(isTranslationCycle({ title: 'Fix SPU2 DMA deadlock', plan: 'Synchronize ring buffer in Rust' }), false);
+
+  // Global defaultExecutor NEVER allows Opus or Sonnet
+  assert.throws(() => loadConfig({ allowedRepos: [repo], defaultExecutor: 'opus', ignoreConfigFile: true, ignoreLsBridge: true }), /reserved exclusively for translation/i);
+  assert.throws(() => loadConfig({ allowedRepos: [repo], defaultExecutor: 'sonnet-high', ignoreConfigFile: true, ignoreLsBridge: true }), /reserved exclusively for translation/i);
+  assert.throws(() => resolveExecutorModel('opus'), /reserved exclusively for translation/i);
+  assert.throws(() => resolveExecutorModel('claude-sonnet-5-5-high'), /reserved exclusively for translation/i);
+
+  assert.equal(
+    resolveCycleExecutorModel({ executor: 'opus-high', title: 'Bíblia de Localização', plan: 'Revisar glossário gametrans' }),
+    'claude-opus-5-5-high',
+  );
+  assert.equal(
+    resolveExecutorModelForCycle({ executor: 'sonnet-medium', title: 'Scene batch', plan: 'Translate scenes ZH -> EN' }),
+    'claude-sonnet-5-5-medium',
+  );
+  assert.throws(
+    () => resolveCycleExecutorModel({ executor: 'opus', title: 'Implement D3D11 presenter and x86 VWF hook', plan: 'Add swapchain' }),
+    /reserved exclusively for translation/i,
+  );
+  assert.throws(
+    () => resolveCycleExecutorModel({ executor: 'sonnet', title: 'Fix SPU2 DMA deadlock', plan: 'Fix ADMA IRQ' }),
+    /reserved exclusively for translation/i,
+  );
+
+  // Prototype lookup guard on alias dictionaries (#1)
+  for (const protoKey of ['constructor', '__proto__', 'toString', 'valueOf', 'hasOwnProperty', 'gemini-4-constructor']) {
+    assert.throws(() => resolveExecutorModel(protoKey), /Unsupported executor model/i);
+    assert.throws(
+      () => resolveCycleExecutorModel({ executor: protoKey, title: 'Bíblia de Localização', plan: 'gametrans' }),
+      /Unsupported executor model/i,
+    );
+  }
+
+  // Quota regex & fallback chain helper checks (including underscore error codes)
+  assert.equal(nextQuotaFallbackModel('claude-opus-5-5-high'), 'claude-sonnet-5-5-high');
+  assert.equal(nextQuotaFallbackModel('claude-opus-5-5-medium'), 'claude-sonnet-5-5-high');
+  assert.equal(nextQuotaFallbackModel('claude-opus-5-5-low'), 'claude-sonnet-5-5-high');
+  assert.equal(nextQuotaFallbackModel('claude-sonnet-5-5-high'), 'gemini-4-neon-high');
+  assert.equal(nextQuotaFallbackModel('claude-sonnet-5-5-medium'), 'gemini-4-neon-high');
+  assert.equal(nextQuotaFallbackModel('claude-sonnet-5-5-low'), 'gemini-4-neon-high');
+  assert.equal(nextQuotaFallbackModel('gemini-4-neon-high'), null);
+  assert.equal(nextQuotaFallbackModel('gemini-4-neon-high', { fromClaudeFallback: true }), 'gemini-4-hydrogen-high');
+  for (const quotaMsg of [
+    '429 RESOURCE_EXHAUSTED: quota exceeded',
+    'rate_limit_exceeded',
+    'RATE_LIMIT_EXCEEDED',
+    'resource_exhausted_error',
+    'err_resource_exhausted',
+    'quota_exceeded',
+    'insufficient_quota',
+    'too_many_requests',
+    'overloaded_error',
+    'api_overloaded_error',
+    'http_429',
+    'credit_exhausted',
+    'out_of_credits',
+  ]) {
+    assert.match(quotaMsg, CLAUDE_QUOTA_ERROR_RE, `Expected quota regex to match "${quotaMsg}"`);
+  }
+  assert.doesNotMatch('SyntaxError: unexpected token', CLAUDE_QUOTA_ERROR_RE);
+  assert.doesNotMatch('ENOENT: no such file', CLAUDE_QUOTA_ERROR_RE);
+
+  // 2. Mock LS HTTP 429 cascade: opus -> sonnet -> neon-high + /analise strictly on gemini-4-neon-high
+  const createdReqs = [];
+  let convSeq = 0;
+  let scenarioMode = 'http429'; // 'http429' | 'state_0step' | 'state_1step' | 'state_gt1step' | 'analise_fix_429'
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      createdReqs.push({ title: body.title, model: body.model });
+      const titleStr = String(body.title || '');
+      const isAnalise = titleStr.includes('/analise') && !titleStr.includes('/analise-fix');
+      const isAnaliseFix = titleStr.includes('/analise-fix');
+
+      if (scenarioMode === 'http429' && (body.model === 'claude-opus-5-5-high' || body.model === 'claude-sonnet-5-5-high')) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'RESOURCE_EXHAUSTED: quota exceeded' }));
+        return;
+      }
+      if (scenarioMode === 'state_0step' && body.model === 'gemini-4-neon-high' && !isAnalise) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'too_many_requests: capacity limit' }));
+        return;
+      }
+      if (scenarioMode === 'analise_fix_429' && isAnaliseFix && body.model === 'claude-opus-5-5-high') {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'rate_limit_exceeded' }));
+        return;
+      }
+      convSeq += 1;
+      const id = `conv_tr_${convSeq}`;
+      const logDir = path.join(brainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const failState0Step = scenarioMode === 'state_0step' && !isAnalise && body.model === 'claude-sonnet-5-5-high';
+      const failState1Step = scenarioMode === 'state_1step' && !isAnalise && body.model === 'claude-opus-5-5-high';
+      const failStateGt1Step = scenarioMode === 'state_gt1step' && !isAnalise && body.model === 'claude-opus-5-5-high';
+      const failWithState = failState0Step || failState1Step || failStateGt1Step;
+
+      if (!isAnalise && !failWithState) {
+        fs.writeFileSync(path.join(repo, 'scene_01.txt'), `Translated scene line (${body.model})\n`, 'utf8');
+      }
+      let transcriptText = '';
+      if (failState1Step) {
+        transcriptText =
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'read_file' }],
+          }) + '\n';
+      } else if (failStateGt1Step) {
+        transcriptText =
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'read_file' }, { name: 'edit_file' }],
+          }) + '\n';
+      } else if (!failState0Step) {
+        const content = isAnalise
+          ? scenarioMode === 'analise_fix_429'
+            ? 'Qualidade\n1. Must: ajustar pontuação em scene_01.txt:1'
+            : 'APROVADO — 0 pontos\nConferido scene_01.txt.'
+          : isAnaliseFix
+            ? `Fixed scene_01 via ${body.model}.`
+            : `Translated scene_01 via ${body.model}.`;
+        transcriptText =
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content,
+            input_tokens: 100,
+            output_tokens: 30,
+          }) + '\n';
+      }
+      fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), transcriptText, 'utf8');
+      mockLs._stateErrors = mockLs._stateErrors || new Map();
+      if (failWithState) {
+        mockLs._stateErrors.set(id, failStateGt1Step ? 'rate_limit_exceeded' : '429 RESOURCE_EXHAUSTED: quota exceeded');
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' }, _model: body.model } }));
+      return;
+    }
+
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      const errMsg = mockLs._stateErrors?.get(body.conversationId);
+      if (errMsg) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: body.conversationId,
+            state: { runState: 'RUN_STATE_IDLE', error: { message: errMsg } },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: body.conversationId, state: { runState: 'RUN_STATE_IDLE', summary: 'Done' } }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${mockLs.address().port}`;
+
+  // Also write a mock CLI script to test CLI quota fallback (implement + fix-round)
+  const cliQuotaScript = path.join(tmp, 'mock-cli-quota.mjs');
+  const cliArgsLog = path.join(tmp, 'cli-args-log.jsonl');
+  fs.writeFileSync(
+    cliQuotaScript,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1];
+const convIdx = args.indexOf('--conversation');
+const convArg = convIdx >= 0 ? args[convIdx + 1] : null;
+const prompt = args[args.indexOf('-p') + 1] || '';
+fs.appendFileSync(${JSON.stringify(cliArgsLog)}, JSON.stringify({ model, convArg, hasOriginalPlan: prompt.includes('Original Plan:'), prompt }) + '\\n', 'utf8');
+if (prompt.includes('/analise')) {
+  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'APROVADO — 0 pontos\\nCLI ok.' } }));
+  process.exit(0);
+}
+if (convArg && !process.env.ALLOW_RESUME_OPUS) {
+  // On fix round: initial resume attempt on opus hits underscore quota error; fallback must drop --conversation and include Original Plan
+  console.error('rate_limit_exceeded on ' + model);
+  process.exit(1);
+}
+if (process.env.FORCE_FIX_QUOTA_ALL_CLAUDE === '1' && model.startsWith('claude-')) {
+  console.error('resource_exhausted_error on ' + model);
+  process.exit(1);
+}
+if (!process.env.ALLOW_RESUME_OPUS && !process.env.FORCE_FIX_QUOTA_ALL_CLAUDE && (model === 'claude-opus-5-5-high' || model === 'claude-sonnet-5-5-high')) {
+  console.error('429 rate_limit_exceeded: quota exhausted for ' + model);
+  process.exit(1);
+}
+fs.writeFileSync(path.join(process.cwd(), 'scene_cli.txt'), 'CLI translated (' + model + ')\\n', 'utf8');
+console.log(JSON.stringify({ event: 'init', conversation_id: 'cli_conv_' + model }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'edit_file', state: 'DONE' } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'cli_conv_' + model, response: 'CLI completed on ' + model } }));
+`,
+    'utf8',
+  );
+
+  const prevAutoAnalise = process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+  process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = '1';
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'conversation',
+    lsAddress: lsAddr,
+    csrfToken: 'csrf_test_tr',
+    brainDir,
+    pollIntervalMs: 30,
+    autoAnalise: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const mcp = createMcpDispatcher({ config, store, executor });
+
+  try {
+    // orchestrator_guide & start_cycle schema consistently document translation_executors (#5)
+    const guide = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.ok(guide.translation_executors);
+    assert.equal(guide.translation_executors.aliases['opus-high'], 'claude-opus-5-5-high');
+    assert.equal(guide.translation_executors.aliases['sonnet-high'], 'claude-sonnet-5-5-high');
+    assert.match(guide.workflow[1], /opus-high.*sonnet-high/i);
+    const listRes = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 23, method: 'tools/list', params: {} });
+    const startTool = listRes.result.tools.find((t) => t.name === 'start_cycle');
+    assert.match(startTool.description, /opus-high.*sonnet-high/i);
+
+    // start_cycle rejects opus/sonnet on non-translation cycles
+    const rejectedCodeOpus = await mcp.callTool('start_cycle', {
+      title: 'Implement D3D11 presenter and x86 VWF hook',
+      repo: 'repo',
+      plan: 'Implement swapchain presenter and font width hook',
+      executor: 'opus-high',
+    });
+    assert.equal(rejectedCodeOpus.isError, true);
+    assert.match(rejectedCodeOpus.content[0].text, /reserved exclusively for translation/i);
+
+    const rejectedCodeSonnet = await mcp.callTool('start_cycle', {
+      title: 'Fix SPU2 DMA deadlock',
+      repo: 'repo',
+      plan: 'Resolve DMA ring buffer lock contention',
+      executor: 'sonnet-high',
+    });
+    assert.equal(rejectedCodeSonnet.isError, true);
+    assert.match(rejectedCodeSonnet.content[0].text, /reserved exclusively for translation/i);
+
+    // start_cycle accepts opus-high on gametrans ZH -> EN cycle and cascades 429 opus -> sonnet -> neon-high
+    const started = await mcp.callTool('start_cycle', {
+      title: 'gametrans scene_01 (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_01 via gametrans scene_submit_step with Bíblia de Localização',
+      executor: 'opus-high',
+      run_analise: true,
+    });
+    assert.equal(started.isError, undefined);
+    assert.equal(started.structuredContent.executor_model, 'claude-opus-5-5-high');
+
+    const polled = (await mcp.callTool('poll_cycle', { cycle_id: started.structuredContent.cycle_id, wait_seconds: 10 }))
+      .structuredContent;
+    assert.equal(polled.status, 'awaiting_review');
+    assert.equal(polled.executor_model, 'gemini-4-neon-high');
+    assert.equal(polled.latest_round.analise?.verdict, 'approved');
+    assert.ok(
+      polled.latest_round.live_steps.some((s) => s.includes('claude-opus-5-5-high') && s.includes('claude-sonnet-5-5-high')),
+      'Live steps must record opus -> sonnet quota fallback',
+    );
+    assert.ok(
+      polled.latest_round.live_steps.some((s) => s.includes('claude-sonnet-5-5-high') && s.includes('gemini-4-neon-high')),
+      'Live steps must record sonnet -> neon-high quota fallback',
+    );
+    assert.deepEqual(
+      createdReqs.map((r) => r.model),
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high', 'gemini-4-neon-high'],
+    );
+    assert.ok(createdReqs[3].title.includes('/analise'), '/analise must run strictly on gemini-4-neon-high');
+
+    // Approve cycle #1 before running stateError + 4th-hop fallback test on same repo
+    const revOk = await mcp.callTool('submit_review', {
+      cycle_id: started.structuredContent.cycle_id,
+      verdict: 'approved',
+      summary: 'Fallback translation + /analise ok',
+    });
+    assert.equal(revOk.structuredContent.status, 'approved');
+
+    // 2b. Polling stateError on zero-step Claude session cascades sonnet -> neon-high (429) -> hydrogen-high
+    scenarioMode = 'state_0step';
+    const stateStarted = await mcp.callTool('start_cycle', {
+      title: 'gametrans scene_02 (ZH -> PT-BR)',
+      repo: 'repo',
+      plan: 'Passo 1 fidelidade via gametrans',
+      executor: 'sonnet-high',
+      run_analise: true,
+    });
+    assert.equal(stateStarted.isError, undefined);
+    const statePolled = (
+      await mcp.callTool('poll_cycle', { cycle_id: stateStarted.structuredContent.cycle_id, wait_seconds: 10 })
+    ).structuredContent;
+    assert.equal(statePolled.status, 'awaiting_review');
+    assert.equal(statePolled.executor_model, 'gemini-4-hydrogen-high');
+    assert.equal(statePolled.latest_round.analise?.verdict, 'approved');
+    assert.ok(statePolled.latest_round.response.includes('gemini-4-hydrogen-high'));
+    const rev2Ok = await mcp.callTool('submit_review', {
+      cycle_id: stateStarted.structuredContent.cycle_id,
+      verdict: 'approved',
+      summary: 'stateError fallback ok',
+    });
+    assert.equal(rev2Ok.structuredContent.status, 'approved');
+
+    // 2c. Polling stateError with stepCount === 1 retries (opus -> sonnet)
+    scenarioMode = 'state_1step';
+    const step1Started = await mcp.callTool('start_cycle', {
+      title: 'gametrans scene_03 (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_03 with gametrans',
+      executor: 'opus-high',
+      run_analise: false,
+    });
+    assert.equal(step1Started.isError, undefined);
+    const step1Polled = (
+      await mcp.callTool('poll_cycle', { cycle_id: step1Started.structuredContent.cycle_id, wait_seconds: 10 })
+    ).structuredContent;
+    assert.equal(step1Polled.status, 'awaiting_review');
+    assert.equal(step1Polled.executor_model, 'claude-sonnet-5-5-high');
+    await mcp.callTool('submit_review', {
+      cycle_id: step1Started.structuredContent.cycle_id,
+      verdict: 'approved',
+      summary: '1-step stateError retry ok',
+    });
+
+    // 2d. Polling stateError with stepCount > 1 MUST NOT retry (fails without fallback)
+    scenarioMode = 'state_gt1step';
+    const gt1Started = await mcp.callTool('start_cycle', {
+      title: 'gametrans scene_04 (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_04 with gametrans',
+      executor: 'opus-high',
+      run_analise: false,
+    });
+    assert.equal(gt1Started.isError, undefined);
+    const gt1Polled = (
+      await mcp.callTool('poll_cycle', { cycle_id: gt1Started.structuredContent.cycle_id, wait_seconds: 10 })
+    ).structuredContent;
+    assert.equal(gt1Polled.status, 'failed');
+    assert.equal(gt1Polled.executor_model, 'claude-opus-5-5-high');
+    assert.match(gt1Polled.latest_round.error || '', /rate_limit_exceeded/);
+
+    // 2e. Quota 429 on /analise-fix cascades opus -> sonnet and finishes fixed
+    scenarioMode = 'analise_fix_429';
+    const reqsBeforeAnaliseFix = createdReqs.length;
+    const analiseFixStarted = await mcp.callTool('start_cycle', {
+      title: 'gametrans scene_05 (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_05 with gametrans',
+      executor: 'opus-high',
+      run_analise: true,
+    });
+    assert.equal(analiseFixStarted.isError, undefined);
+    const analiseFixPolled = (
+      await mcp.callTool('poll_cycle', { cycle_id: analiseFixStarted.structuredContent.cycle_id, wait_seconds: 10 })
+    ).structuredContent;
+    assert.equal(analiseFixPolled.status, 'awaiting_review');
+    assert.equal(analiseFixPolled.executor_model, 'claude-sonnet-5-5-high');
+    assert.equal(analiseFixPolled.latest_round.analise?.verdict, 'fixed');
+    assert.equal(analiseFixPolled.latest_round.analise?.fixApplied, true);
+    const analiseFixReqs = createdReqs.slice(reqsBeforeAnaliseFix).filter((r) => r.title.includes('/analise-fix'));
+    assert.deepEqual(
+      analiseFixReqs.map((r) => r.model),
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high'],
+    );
+    await mcp.callTool('submit_review', {
+      cycle_id: analiseFixStarted.structuredContent.cycle_id,
+      verdict: 'approved',
+      summary: '/analise-fix 429 fallback ok',
+    });
+
+    // 3. Verify CLI quota fallback (implement: opus -> sonnet -> neon-high, plus fix-round full-prompt fallback without stale --conversation)
+    const cliConfig = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'cli',
+      agyBin: [process.execPath, cliQuotaScript],
+      autoAnalise: false,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const cliStore = new OrchestratorStore(path.join(tmp, 'cli-data'));
+    const cliExec = new LoopExecutor({ store: cliStore, config: cliConfig });
+    const cliMcp = createMcpDispatcher({ config: cliConfig, store: cliStore, executor: cliExec });
+    const cliStart = await cliMcp.callTool('start_cycle', {
+      title: 'Tradução literária CLI batch',
+      repo: 'repo',
+      plan: 'Translate dialogue strings (ZH -> EN) using glossário',
+      executor: 'opus',
+      run_analise: false,
+    });
+    assert.equal(cliStart.isError, undefined);
+    const cliDone = await cliExec.waitForCycle(cliStart.structuredContent.cycle_id, 10);
+    assert.equal(cliDone.status, 'awaiting_review');
+    assert.equal(cliDone.executorModel, 'gemini-4-neon-high');
+    assert.ok(cliDone.rounds[0].response.includes('CLI completed on gemini-4-neon-high'));
+    assert.ok(cliDone.rounds[0].liveSteps.some((s) => s.includes('claude-opus-5-5-high') && s.includes('claude-sonnet-5-5-high')));
+    assert.ok(cliDone.rounds[0].liveSteps.some((s) => s.includes('claude-sonnet-5-5-high') && s.includes('gemini-4-neon-high')));
+    await cliMcp.callTool('submit_review', {
+      cycle_id: cliDone.id,
+      verdict: 'approved',
+      summary: 'CLI implement fallback ok',
+    });
+
+    // 3b. CLI fix-round fallback: round 1 succeeds on opus with conversationId; round 2 (fix) hits quota and falls back with full prompt & no --conversation
+    fs.writeFileSync(cliArgsLog, '', 'utf8');
+    process.env.ALLOW_RESUME_OPUS = '1';
+    const cliFixStart = await cliMcp.callTool('start_cycle', {
+      title: 'Tradução literária CLI fix-round',
+      repo: 'repo',
+      plan: 'Translate dialogue strings (ZH -> EN) using glossário',
+      executor: 'opus-high',
+      run_analise: false,
+    });
+    assert.equal(cliFixStart.isError, undefined);
+    const cliFixR1 = await cliExec.waitForCycle(cliFixStart.structuredContent.cycle_id, 10);
+    assert.equal(cliFixR1.status, 'awaiting_review');
+    assert.equal(cliFixR1.executorModel, 'claude-opus-5-5-high');
+    assert.equal(cliFixR1.conversationId, 'cli_conv_claude-opus-5-5-high');
+
+    delete process.env.ALLOW_RESUME_OPUS;
+    process.env.FORCE_FIX_QUOTA_ALL_CLAUDE = '1';
+    fs.writeFileSync(cliArgsLog, '', 'utf8');
+    const cliFixReview = await cliMcp.callTool('submit_review', {
+      cycle_id: cliFixR1.id,
+      verdict: 'changes_requested',
+      summary: 'Ajustar tom da cena',
+      feedback: 'Manter pronome formal na linha 3',
+      auto_fix: true,
+    });
+    assert.equal(cliFixReview.structuredContent.fix_dispatched, true);
+    const cliFixR2 = await cliExec.waitForCycle(cliFixR1.id, 10);
+    assert.equal(cliFixR2.status, 'awaiting_review');
+    assert.equal(cliFixR2.executorModel, 'gemini-4-neon-high');
+    const fixInvocations = fs
+      .readFileSync(cliArgsLog, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    assert.equal(fixInvocations.length, 3);
+    assert.deepEqual(
+      fixInvocations.map((x) => ({ model: x.model, convArg: x.convArg, hasOriginalPlan: x.hasOriginalPlan })),
+      [
+        { model: 'claude-opus-5-5-high', convArg: 'cli_conv_claude-opus-5-5-high', hasOriginalPlan: false },
+        { model: 'claude-sonnet-5-5-high', convArg: null, hasOriginalPlan: true },
+        { model: 'gemini-4-neon-high', convArg: null, hasOriginalPlan: true },
+      ],
+    );
+    delete process.env.FORCE_FIX_QUOTA_ALL_CLAUDE;
+    await cliExec.shutdown();
+  } finally {
+    delete process.env.ALLOW_RESUME_OPUS;
+    delete process.env.FORCE_FIX_QUOTA_ALL_CLAUDE;
+    if (prevAutoAnalise === undefined) delete process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+    else process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = prevAutoAnalise;
+    await executor.shutdown();
+    await new Promise((r) => mockLs.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing, st.summary guard, and model-router sync', async () => {
+  const tmp = makeTempDir('orch-silent-claude-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  const routerDir = path.join(tmp, 'agy-cfg');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  fs.mkdirSync(routerDir, { recursive: true });
+  initGitRepo(repo);
+
+  // 1. Transcript error extraction avoids false positives in USER_INPUT / SYSTEM_MESSAGE / GENERIC tool outputs
+  const trConvId = 'conv_tr_parse_1';
+  const trDir = path.join(brainDir, trConvId, '.system_generated', 'logs');
+  fs.mkdirSync(trDir, { recursive: true });
+  const trFile = path.join(trDir, 'transcript.jsonl');
+  fs.writeFileSync(
+    trFile,
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'You are executing... quota_exceeded' }),
+      JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'System hook error: rate_limit' }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'tool output: 429 resource_exhausted' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const trCache = {};
+  const cleanProg = readTranscriptProgress(brainDir, trConvId, trCache);
+  assert.equal(cleanProg.transcriptError, '');
+  assert.equal(cleanProg.steps.length, 0);
+  assert.equal(cleanProg.hasFinalPlanner, false);
+
+  fs.appendFileSync(
+    trFile,
+    JSON.stringify({ step_index: 3, type: 'ERROR', error: { message: '429 RESOURCE_EXHAUSTED: model quota depleted' } }) + '\n',
+    'utf8',
+  );
+  const errProg = readTranscriptProgress(brainDir, trConvId, trCache);
+  assert.match(errProg.transcriptError, /RESOURCE_EXHAUSTED/);
+
+  // 2. markRouterClaudeQuotaExhausted isolation and atomic update preserving existing keys
+  const prevToolkitCfg = process.env.AGY_TOOLKIT_CONFIG_DIR;
+  try {
+    delete process.env.AGY_TOOLKIT_CONFIG_DIR;
+    const skippedRes = markRouterClaudeQuotaExhausted({ config: { ignoreConfigFile: true } });
+    assert.equal(skippedRes.updated, false);
+    assert.equal(skippedRes.skipped, true);
+
+    const routerPath = path.join(routerDir, 'model-router.json');
+    fs.writeFileSync(routerPath, JSON.stringify({ enabled: true, maxTier: 2, allowClaudeForTranslation: true }), 'utf8');
+    process.env.AGY_TOOLKIT_CONFIG_DIR = routerDir;
+    const updatedRes = markRouterClaudeQuotaExhausted({ config: { ignoreConfigFile: false } });
+    assert.equal(updatedRes.updated, true);
+    assert.equal(updatedRes.path, routerPath);
+    const savedRouter = JSON.parse(fs.readFileSync(routerPath, 'utf8'));
+    assert.deepEqual(savedRouter, { enabled: true, maxTier: 2, allowClaudeForTranslation: true, claudeQuotaExhausted: true });
+    const idempotentRes = markRouterClaudeQuotaExhausted({ config: {} });
+    assert.equal(idempotentRes.updated, false);
+    assert.equal(idempotentRes.alreadySet, true);
+  } finally {
+    if (prevToolkitCfg === undefined) delete process.env.AGY_TOOLKIT_CONFIG_DIR;
+    else process.env.AGY_TOOLKIT_CONFIG_DIR = prevToolkitCfg;
+  }
+
+  // 3. Mock Antigravity LS reproducing real c699bf74 / 5ff57009 behavior:
+  // CreateConversation returns 200 RUN_STATE_RUNNING, GetConversation returns RUN_STATE_IDLE with st.error = ''
+  // and st.summary = "You are executing...", and transcript.jsonl has only USER_INPUT + SYSTEM_MESSAGE (0 PLANNER_RESPONSE).
+  const createdReqs = [];
+  let seq = 0;
+  let mode = 'silent_ls'; // 'silent_ls' | 'transcript_err' | 'analise_fix_silent' | 'non_claude_empty'
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      seq += 1;
+      const id = `conv_silent_${seq}`;
+      const titleStr = String(body.title || '');
+      const isAnalise = titleStr.includes('/analise') && !titleStr.includes('/analise-fix');
+      const isAnaliseFix = titleStr.includes('/analise-fix');
+      createdReqs.push({ id, title: titleStr, model: body.model });
+
+      const logDir = path.join(brainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const headerLines = [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'You are executing an implementation plan authored by Carbon...' }),
+        JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', status: 'DONE', content: '[agy-toolkit snapshot]' }),
+      ];
+
+      const isClaudeSilent =
+        (mode === 'silent_ls' && !isAnalise && body.model.startsWith('claude-')) ||
+        (mode === 'analise_fix_silent' && isAnaliseFix && body.model.startsWith('claude-'));
+      const isTranscriptErr =
+        mode === 'transcript_err' && !isAnalise && body.model === 'claude-opus-5-5-high';
+      const isNonClaudeEmpty = mode === 'non_claude_empty' && !isAnalise && body.model === 'gemini-4-neon-high';
+
+      if (isTranscriptErr) {
+        headerLines.push(
+          JSON.stringify({ step_index: 2, type: 'ERROR', error: { message: '429 rate_limit_exceeded in transcript' } }),
+        );
+      } else if (!isClaudeSilent && !isNonClaudeEmpty) {
+        if (!isAnalise) {
+          fs.writeFileSync(path.join(repo, 'scene_silent.txt'), `Translated by ${body.model}\n`, 'utf8');
+        }
+        const content = isAnalise
+          ? mode === 'analise_fix_silent'
+            ? 'Qualidade\n1. Must: ajustar scene_silent.txt:1'
+            : 'APROVADO — 0 pontos\nConferido scene_silent.txt.'
+          : isAnaliseFix
+            ? `Analise-fix completed by ${body.model}`
+            : `Completed by ${body.model}`;
+        headerLines.push(
+          JSON.stringify({
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content,
+            input_tokens: 120,
+            output_tokens: 25,
+          }),
+        );
+      }
+
+      fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), headerLines.join('\n') + '\n', 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }));
+      return;
+    }
+
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: body.conversationId,
+          state: {
+            runState: 'RUN_STATE_IDLE',
+            error: '',
+            summary: 'You are executing an implementation plan authored by Carbon (architect/reviewer)...',
+          },
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${mockLs.address().port}`;
+
+  const syncRouterDir = path.join(tmp, 'sync-router');
+  fs.mkdirSync(syncRouterDir, { recursive: true });
+  const syncRouterPath = path.join(syncRouterDir, 'model-router.json');
+  fs.writeFileSync(syncRouterPath, JSON.stringify({ enabled: true, claudeQuotaExhausted: false }), 'utf8');
+
+  const prevAutoAnalise = process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+  process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = '1';
+  const prevCfgDir = process.env.AGY_TOOLKIT_CONFIG_DIR;
+  process.env.AGY_TOOLKIT_CONFIG_DIR = syncRouterDir;
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'conversation',
+    lsAddress: lsAddr,
+    csrfToken: 'csrf_silent_test',
+    brainDir,
+    pollIntervalMs: 30,
+    autoAnalise: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const mcp = createMcpDispatcher({ config, store, executor });
+
+  try {
+    // 3a. Opus + Sonnet both exit RUN_STATE_IDLE with st.error='', st.summary='You are executing...', 0 steps -> cascades to neon-high and marks model-router.json
+    const s1 = await mcp.callTool('start_cycle', {
+      title: 'gametrans silent fallback (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_silent via gametrans with Bíblia de Localização',
+      executor: 'opus-high',
+      run_analise: true,
+    });
+    assert.equal(s1.isError, undefined);
+    const p1 = (await mcp.callTool('poll_cycle', { cycle_id: s1.structuredContent.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(p1.status, 'awaiting_review');
+    assert.equal(p1.executor_model, 'gemini-4-neon-high');
+    assert.equal(store.getCycle(p1.cycle_id).rounds[0].model, 'gemini-4-neon-high');
+    assert.equal(p1.latest_round.response, 'Completed by gemini-4-neon-high');
+    assert.doesNotMatch(p1.latest_round.response, /You are executing/);
+    assert.equal(p1.latest_round.analise?.verdict, 'approved');
+    assert.deepEqual(
+      createdReqs.map((r) => r.model),
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high', 'gemini-4-neon-high'],
+    );
+    assert.equal(JSON.parse(fs.readFileSync(syncRouterPath, 'utf8')).claudeQuotaExhausted, true);
+    await mcp.callTool('submit_review', { cycle_id: p1.cycle_id, verdict: 'approved', summary: 'Silent fallback ok' });
+
+    // 3b. transcriptError (empty st.error) triggers fallback opus -> sonnet
+    mode = 'transcript_err';
+    const reqsBefore3b = createdReqs.length;
+    const s2 = await mcp.callTool('start_cycle', {
+      title: 'gametrans transcript error (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_silent via gametrans',
+      executor: 'opus-high',
+      run_analise: false,
+    });
+    const p2 = (await mcp.callTool('poll_cycle', { cycle_id: s2.structuredContent.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(p2.status, 'awaiting_review');
+    assert.equal(p2.executor_model, 'claude-sonnet-5-5-high');
+    assert.deepEqual(
+      createdReqs.slice(reqsBefore3b).map((r) => r.model),
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high'],
+    );
+    await mcp.callTool('submit_review', { cycle_id: p2.cycle_id, verdict: 'approved', summary: 'Transcript error fallback ok' });
+
+    // 3c. /analise-fix silent 0-step exit on opus -> sonnet -> neon-high
+    mode = 'analise_fix_silent';
+    const reqsBefore3c = createdReqs.length;
+    const s3 = await mcp.callTool('start_cycle', {
+      title: 'gametrans analise-fix silent (ZH -> EN)',
+      repo: 'repo',
+      plan: 'Translate scene_silent via gametrans',
+      executor: 'opus-high',
+      run_analise: true,
+    });
+    const p3 = (await mcp.callTool('poll_cycle', { cycle_id: s3.structuredContent.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(p3.status, 'awaiting_review');
+    assert.equal(p3.executor_model, 'gemini-4-neon-high');
+    assert.equal(p3.latest_round.analise?.verdict, 'fixed');
+    assert.equal(p3.latest_round.analise?.fixSummary, 'Analise-fix completed by gemini-4-neon-high');
+    const fixModels3c = createdReqs
+      .slice(reqsBefore3c)
+      .filter((r) => r.title.includes('/analise-fix'))
+      .map((r) => r.model);
+    assert.deepEqual(fixModels3c, ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high']);
+    await mcp.callTool('submit_review', { cycle_id: p3.cycle_id, verdict: 'approved', summary: 'analise-fix silent fallback ok' });
+
+    // 3d. Non-Claude 0-step idle MUST NOT echo st.summary ("You are executing...") as response
+    mode = 'non_claude_empty';
+    const s4 = await mcp.callTool('start_cycle', {
+      title: 'Non-Claude empty guard',
+      repo: 'repo',
+      plan: 'Check st.summary guard',
+      executor: 'neon-high',
+      run_analise: false,
+    });
+    const p4 = (await mcp.callTool('poll_cycle', { cycle_id: s4.structuredContent.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(p4.status, 'awaiting_review');
+    assert.equal(p4.latest_round.response, 'Antigravity session completed.');
+    assert.doesNotMatch(p4.latest_round.response, /You are executing/);
+    await mcp.callTool('submit_review', { cycle_id: p4.cycle_id, verdict: 'approved', summary: 'st.summary guard ok' });
+
+    // 4. CLI silent 0-step exit (exit code 0 with empty stdout/stderr) cascades opus -> sonnet -> neon-high,
+    // while explicit non-quota error on opus fails without fallback
+    const cliSilentScript = path.join(tmp, 'mock-cli-silent.mjs');
+    fs.writeFileSync(
+      cliSilentScript,
+      `import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1];
+const prompt = args[args.indexOf('-p') + 1] || '';
+if (prompt.includes('FORCE_NON_QUOTA_ERR')) {
+  console.error('Invalid API key');
+  process.exit(1);
+}
+if (model.startsWith('claude-')) {
+  process.exit(0);
+}
+fs.writeFileSync(path.join(process.cwd(), 'scene_cli_silent.txt'), 'CLI silent fallback (' + model + ')\\n', 'utf8');
+console.log(JSON.stringify({ event: 'init', conversation_id: 'cli_silent_' + model }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'edit_file', state: 'DONE' } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'cli_silent_' + model, response: 'CLI silent fallback succeeded on ' + model } }));
+`,
+      'utf8',
+    );
+    const cliCfg = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'cli',
+      agyBin: [process.execPath, cliSilentScript],
+      autoAnalise: false,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const cliStore = new OrchestratorStore(path.join(tmp, 'cli-silent-data'));
+    const cliExec = new LoopExecutor({ store: cliStore, config: cliCfg });
+    const cliMcp = createMcpDispatcher({ config: cliCfg, store: cliStore, executor: cliExec });
+
+    const cliSilentStart = await cliMcp.callTool('start_cycle', {
+      title: 'Tradução CLI silent 0-step',
+      repo: 'repo',
+      plan: 'Translate scene via gametrans (ZH -> EN)',
+      executor: 'opus-high',
+      run_analise: false,
+    });
+    assert.equal(cliSilentStart.isError, undefined);
+    const cliSilentDone = await cliExec.waitForCycle(cliSilentStart.structuredContent.cycle_id, 10);
+    assert.equal(cliSilentDone.status, 'awaiting_review');
+    assert.equal(cliSilentDone.executorModel, 'gemini-4-neon-high');
+    assert.equal(cliSilentDone.rounds[0].response, 'CLI silent fallback succeeded on gemini-4-neon-high');
+    await cliMcp.callTool('submit_review', { cycle_id: cliSilentDone.id, verdict: 'approved', summary: 'CLI silent ok' });
+
+    const cliErrStart = await cliMcp.callTool('start_cycle', {
+      title: 'Tradução CLI non-quota error',
+      repo: 'repo',
+      plan: 'Translate scene via gametrans FORCE_NON_QUOTA_ERR',
+      executor: 'opus-high',
+      run_analise: false,
+    });
+    const cliErrDone = await cliExec.waitForCycle(cliErrStart.structuredContent.cycle_id, 10);
+    assert.equal(cliErrDone.status, 'failed');
+    assert.equal(cliErrDone.executorModel, 'claude-opus-5-5-high');
+    assert.match(cliErrDone.rounds[0].error || '', /Invalid API key/);
+    await cliExec.shutdown();
+  } finally {
+    if (prevAutoAnalise === undefined) delete process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
+    else process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = prevAutoAnalise;
+    if (prevCfgDir === undefined) delete process.env.AGY_TOOLKIT_CONFIG_DIR;
+    else process.env.AGY_TOOLKIT_CONFIG_DIR = prevCfgDir;
+    await executor.shutdown();
+    await new Promise((r) => mockLs.close(r));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

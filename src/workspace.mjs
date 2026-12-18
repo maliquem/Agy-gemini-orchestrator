@@ -79,12 +79,29 @@ export function resolveAllowedRepo(repoInput, allowedRepos) {
     throw new Error('None of the configured allowedRepos currently exist on disk.');
   }
   const targetNorm = normForCompare(raw);
-  const exact = realAllowed.find(
-    (x) => normForCompare(x.orig) === targetNorm || normForCompare(x.real) === targetNorm,
-  );
+  let targetRealNorm = targetNorm;
+  try {
+    if (fs.existsSync(raw)) targetRealNorm = normForCompare(fs.realpathSync(raw));
+  } catch {
+    // keep resolved comparison
+  }
+  const exact = realAllowed.find((x) => {
+    const origNorm = normForCompare(x.orig);
+    const realNorm = normForCompare(x.real);
+    return origNorm === targetNorm || realNorm === targetNorm || realNorm === targetRealNorm;
+  });
   if (exact) return exact.real;
 
-  const byName = realAllowed.filter((x) => path.basename(x.real).toLowerCase() === raw.toLowerCase());
+  // Deduplicate symlink/junction aliases pointing to the same physical repo before short-name matching
+  const uniqueReal = [];
+  const seenReal = new Set();
+  for (const x of realAllowed) {
+    const k = normForCompare(x.real);
+    if (seenReal.has(k)) continue;
+    seenReal.add(k);
+    uniqueReal.push(x);
+  }
+  const byName = uniqueReal.filter((x) => path.basename(x.real).toLowerCase() === raw.toLowerCase());
   if (byName.length === 1) return byName[0].real;
   if (byName.length > 1) {
     throw new Error(`Ambiguous repo name "${raw}". Pass the full path.`);

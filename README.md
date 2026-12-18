@@ -9,12 +9,15 @@ Sem engenharia reversa de cookies, sem dependências externas (Node.js 22+ puro)
 ## Como iniciar localmente
 
 ```powershell
-# Descobre seus projetos do Antigravity automaticamente (~/.gemini/config/projects)
+# Descobre projetos do Antigravity (~/.gemini/config/projects) e repositórios Git irmãos em workspaces (ex.: C:\src\*) em tempo real
 node .\src\cli.mjs serve
 
-# Ou especificando repos explicitamente:
+# Ou adicionando raízes extras para varredura dinâmica / especificando repos explicitamente:
+node .\src\cli.mjs serve --repo-roots "C:\src,D:\Repos"
 node .\src\cli.mjs serve --repos "C:\src\MeuProjeto,C:\src\Outro" --executor neon-high --max-iterations 3
 ```
+
+Na descoberta dinâmica, novos projetos abertos no Antigravity e novos repositórios `.git` criados dentro das raízes compartilhadas (`repoRoots` em `config.json`, `AGY_ORCHESTRATOR_REPO_ROOTS` ou `--repo-roots`) passam a aparecer automaticamente em `list_repos`/`orchestrator_guide`/`/healthz` sem reiniciar o servidor. Para travar uma lista estática de `allowedRepos` no `config.json`, defina `"dynamicDiscovery": false` (ou passe `--repos` / `AGY_ORCHESTRATOR_REPOS`).
 
 ## Fronteira de Pareto (3 combinações de modelos)
 
