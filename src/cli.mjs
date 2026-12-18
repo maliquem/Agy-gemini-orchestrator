@@ -40,7 +40,7 @@ export function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`agy-gemini-orchestrator — Carbon (Gemini Web) <-> Antigravity (Neon/Hydrogen) MCP Bridge
+  console.log(`agy-gemini-orchestrator — Carbon (Gemini Web) <-> Antigravity (Neon/Helium) MCP Bridge
 
 Commands:
   serve [options]    Start Streamable HTTP MCP + OAuth 2.1 server (default)
@@ -55,9 +55,9 @@ Options:
   --repos <a,b>          Comma-separated allowed repository paths
   --repo-roots <a,b>     Comma-separated workspace root directories to scan for Git repos
   --exclude-repos <a,b>  Comma-separated repository paths or names to exclude
-  --executor <alias>     Default Pareto executor (hydrogen-medium|hydrogen-high|neon-high)
-                         - hydrogen-medium (Hydrogen Mid): reads, docs, simple UI, 1-2 file fixes
-                         - hydrogen-high (Hydrogen High): multi-file features, parsers, tests, CLI, refactors
+  --executor <alias>     Default Pareto executor (helium-medium|helium-high|neon-high)
+                         - helium-medium (Helium Mid): reads, docs, simple UI, 1-2 file fixes
+                         - helium-high (Helium High): multi-file features, parsers, tests, CLI, refactors
                          - neon-high (Neon High): critical systems (recomp/Vulkan/C++/Rust/OAuth/root-cause/analise)
   --max-iterations <1-5> Max execute/fix rounds per cycle (default: 3)
   --backend <mode>       Execution backend: auto|conversation|cli (default: auto)

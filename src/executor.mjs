@@ -26,7 +26,7 @@ export function nextQuotaFallbackModel(modelId, { fromClaudeFallback = false } =
     return 'gemini-4-neon-high';
   }
   if (fromClaudeFallback && norm === 'gemini-4-neon-high') {
-    return 'gemini-4-hydrogen-high';
+    return 'gemini-helium-high';
   }
   return null;
 }
@@ -79,11 +79,11 @@ export function resolveModelRouterConfigPath(config = {}) {
   if (config?.modelRouterConfigPath) {
     return path.resolve(config.modelRouterConfigPath);
   }
-  if (process.env.AGY_TOOLKIT_CONFIG_DIR) {
-    return path.join(path.resolve(process.env.AGY_TOOLKIT_CONFIG_DIR), 'model-router.json');
-  }
   if (config?.ignoreConfigFile === true) {
     return null;
+  }
+  if (process.env.AGY_TOOLKIT_CONFIG_DIR) {
+    return path.join(path.resolve(process.env.AGY_TOOLKIT_CONFIG_DIR), 'model-router.json');
   }
   const home = config?.homeDir ? path.resolve(config.homeDir) : os.homedir();
   return path.join(home, '.gemini', 'config', 'model-router.json');
@@ -454,9 +454,15 @@ function extractTranscriptErrorMessage(obj) {
     statusStr === 'ERROR' ||
     statusStr === 'FAILED';
   if (!isErrorEvent) return '';
-  const msg = extractStateError(obj.message);
+  const msg =
+    extractStateError(obj.message) ||
+    extractStateError(obj.reason) ||
+    extractStateError(obj.detail);
   if (msg) return msg;
   if (typeof obj.content === 'string' && obj.content.trim()) return obj.content.trim();
+  if (/error|fail/i.test(typeStr) || eventStr.toLowerCase() === 'error') {
+    return typeStr || eventStr;
+  }
   return '';
 }
 
@@ -504,6 +510,8 @@ function processTranscriptLine(line, state) {
     return;
   }
   if (obj?.type !== 'PLANNER_RESPONSE') return;
+  // A subsequent healthy PLANNER_RESPONSE indicates the session continued past any earlier transient error.
+  state.transcriptError = '';
   const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
   if (hasTools) {
     for (const tc of obj.tool_calls) {

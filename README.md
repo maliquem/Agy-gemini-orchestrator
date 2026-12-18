@@ -2,7 +2,7 @@
 
 Ponte MCP oficial (Streamable HTTP + OAuth 2.1 PKCE) para automatizar o loop:
 
-**Carbon (Gemini Web) planeja → Neon/Hydrogen (Antigravity `agy`) executa → Carbon revisa → Neon/Hydrogen corrige**
+**Carbon (Gemini Web) planeja → Neon/Helium (Antigravity `agy`) executa → Carbon revisa → Neon/Helium corrige**
 
 Sem engenharia reversa de cookies, sem dependências externas (Node.js 22+ puro) e integrado diretamente à aba **Carbon Loop** do **AGY Toolkit**.
 
@@ -23,8 +23,8 @@ Na descoberta dinâmica, novos projetos abertos no Antigravity e novos repositó
 
 O Carbon escolhe estritamente entre as **3 combinações de Pareto** (aliases antigos são normalizados automaticamente):
 
-- **`hydrogen-medium` (`Hydrogen Mid`)**: leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera `Neon Low` e `Hydrogen Low`.
-- **`hydrogen-high` (`Hydrogen High`)**: features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que `Neon Mid`).
+- **`helium-medium` (`Helium Mid`)**: leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera `Neon Low` e `Helium Low`.
+- **`helium-high` (`Helium High`)**: features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que `Neon Mid`).
 - **`neon-high` (`Neon High`)**: sistemas críticos (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, segurança/OAuth, bugs difíceis de causa raiz e revisões `/analise`).
 
 ## Gate automático `/analise` pós-sessão
@@ -49,7 +49,7 @@ Na inicialização, o servidor exibe o endpoint MCP e o **Pairing Code** (`XXXX-
 ## Visibilidade no Antigravity
 
 - **Sessão ao vivo no Antigravity (`ConversationService`):** quando o servidor é iniciado de dentro do Antigravity (herdando `ANTIGRAVITY_LS_ADDRESS` e `ANTIGRAVITY_CSRF_TOKEN`), cada rodada abre uma conversa real no projeto correspondente (`[Carbon #1] ...`, `[Carbon Fix #2] ...`) para você acompanhar a execução ao vivo. Fora do Antigravity, faz fallback automático para o `agy` CLI (`--backend auto|conversation|cli`).
-- **AGY Toolkit → aba `Carbon Loop`:** mostra o estado do servidor, Pairing Code, stepper visual do loop, plano completo do Carbon, revisão/veredito do Carbon, passos ao vivo do Neon/Hydrogen, `git diff` e botões **Pausar / Retomar / Parar**.
+- **AGY Toolkit → aba `Carbon Loop`:** mostra o estado do servidor, Pairing Code, stepper visual do loop, plano completo do Carbon, revisão/veredito do Carbon, passos ao vivo do Neon/Helium, `git diff` e botões **Pausar / Retomar / Parar**.
 - **Markdown local:** cada ciclo é salvo em `%USERPROFILE%\.gemini\antigravity\plugin_data\agy-toolkit\carbon-loop\latest-cycle.md`.
 - **MCP local (`stdio`):** `node .\src\cli.mjs stdio` permite ler ciclos/planos do Carbon de qualquer sessão Antigravity.
 

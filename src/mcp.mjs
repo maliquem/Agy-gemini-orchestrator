@@ -29,7 +29,7 @@ export const TOOLS = [
   {
     name: 'orchestrator_guide',
     description:
-      'Returns the working protocol, allowed repositories, available Antigravity executor models (Neon/Hydrogen), and recent Carbon Loop cycles. Call this first in a new planning chat.',
+      'Returns the working protocol, allowed repositories, available Antigravity executor models (Neon/Helium), and recent Carbon Loop cycles. Call this first in a new planning chat.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -97,7 +97,7 @@ export const TOOLS = [
   {
     name: 'start_cycle',
     description:
-      'Submits Carbon’s implementation plan and launches Antigravity to execute it. For non-translation tasks, Carbon MUST choose strictly among the 3 Pareto-optimal combinations: hydrogen-medium (Hydrogen Mid: reads, searches, docs, simple CSS/UI, small 1-2 file fixes), hydrogen-high (Hydrogen High: multi-file features, parsers/algorithms, tests, CLI/scripts, medium refactors — faster/cheaper/more accurate than Neon Mid), or neon-high (Neon High: critical systems — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, OAuth/security, hard root-cause bugs, /analise reviews). Literary translation / gametrans cycles may also use opus-high (Bible/Glossary/key scenes) or sonnet-high (batch Passo 1->2->3), with automatic quota fallback to neon-high/hydrogen-high. When run_analise is enabled (default), an automatic clean-context /analise review (Neon High) runs after each round before Carbon evaluates. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
+      'Submits Carbon’s implementation plan and launches Antigravity to execute it. For non-translation tasks, Carbon MUST choose strictly among the 3 Pareto-optimal combinations: helium-medium (Helium Mid: reads, searches, docs, simple CSS/UI, small 1-2 file fixes), helium-high (Helium High: multi-file features, parsers/algorithms, tests, CLI/scripts, medium refactors — faster/cheaper/more accurate than Neon Mid), or neon-high (Neon High: critical systems — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, OAuth/security, hard root-cause bugs, /analise reviews). Literary translation / gametrans cycles may also use opus-high (Bible/Glossary/key scenes) or sonnet-high (batch Passo 1->2->3), with automatic quota fallback to neon-high/helium-high. When run_analise is enabled (default), an automatic clean-context /analise review (Neon High) runs after each round before Carbon evaluates. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -111,12 +111,12 @@ export const TOOLS = [
         },
         executor: {
           type: 'string',
-          description: `Executor chosen by Carbon. Non-translation tasks MUST strictly use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (hydrogen-medium, hydrogen-high, or neon-high). Literary translation / gametrans cycles may also use ${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')} (opus-high for Bible/Glossary/key scenes, sonnet-high for batch Passo 1->2->3 scene translation, with automatic runtime fallback to neon-high/hydrogen-high on Claude quota exhaustion; Opus/Sonnet are rejected on non-translation cycles).`,
+          description: `Executor chosen by Carbon. Non-translation tasks MUST strictly use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (helium-medium, helium-high, or neon-high). Literary translation / gametrans cycles may also use ${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')} (opus-high for Bible/Glossary/key scenes, sonnet-high for batch Passo 1->2->3 scene translation, with automatic runtime fallback to neon-high/helium-high on Claude quota exhaustion; Opus/Sonnet are rejected on non-translation cycles).`,
         },
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh'],
-          description: 'Optional reasoning effort combined with executor family and normalized onto the 3 Pareto tiers (hydrogen+low/medium -> hydrogen-medium; hydrogen+high/xhigh or neon+medium -> hydrogen-high; neon+high/xhigh -> neon-high).',
+          description: 'Optional reasoning effort combined with executor family and normalized onto the 3 Pareto tiers (helium+low/medium -> helium-medium; helium+high/xhigh or neon+medium -> helium-high; neon+high/xhigh -> neon-high).',
         },
         model_reason: {
           type: 'string',
@@ -145,7 +145,7 @@ export const TOOLS = [
   {
     name: 'poll_cycle',
     description:
-      'Waits up to wait_seconds (max 45s) for an active execution round and returns current status, live steps, and (when complete) Neon/Hydrogen’s summary plus git diff ready for Carbon’s review.',
+      'Waits up to wait_seconds (max 45s) for an active execution round and returns current status, live steps, and (when complete) Neon/Helium’s summary plus git diff ready for Carbon’s review.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -158,7 +158,7 @@ export const TOOLS = [
   {
     name: 'submit_review',
     description:
-      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Hydrogen to fix the issues.',
+      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -172,7 +172,7 @@ export const TOOLS = [
         feedback: { type: 'string', description: 'Detailed required fixes when verdict is changes_requested.' },
         auto_fix: {
           type: 'boolean',
-          description: 'Automatically trigger Neon/Hydrogen fix round when changes_requested (default true).',
+          description: 'Automatically trigger Neon/Helium fix round when changes_requested (default true).',
         },
       },
       required: ['cycle_id', 'verdict', 'summary'],
@@ -313,32 +313,32 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           return okJson({
             workflow: [
               '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
-              '2. For non-translation tasks, choose strictly among the 3 Pareto-optimal executor tiers: hydrogen-medium (Hydrogen Mid), hydrogen-high (Hydrogen High), or neon-high (Neon High). Literary translation / gametrans cycles may also use opus-high or sonnet-high (see translation_executors).',
+              '2. For non-translation tasks, choose strictly among the 3 Pareto-optimal executor tiers: helium-medium (Helium Mid), helium-high (Helium High), or neon-high (Neon High). Literary translation / gametrans cycles may also use opus-high or sonnet-high (see translation_executors).',
               '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
               '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, a clean-context /analise gate in Neon High runs automatically before awaiting_review).',
               '5. Review the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
               '6. If verdict="changes_requested", auto_fix dispatches the next round; keep polling with poll_cycle until approved or max_iterations reached.',
             ],
             model_selection_policy: {
-              'hydrogen-medium':
-                'Hydrogen Mid — leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera Neon Low e Hydrogen Low.',
-              'hydrogen-high':
-                'Hydrogen High — features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que Neon Mid).',
+              'helium-medium':
+                'Helium Mid — leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera Neon Low e Helium Low.',
+              'helium-high':
+                'Helium High — features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que Neon Mid).',
               'neon-high':
                 'Neon High — sistemas críticos (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, segurança/OAuth, bugs difíceis de causa raiz e revisões /analise).',
             },
             recommended_executors: {
-              'hydrogen-medium': PARETO_EXECUTOR_ALIASES['hydrogen-medium'],
-              'hydrogen-high': PARETO_EXECUTOR_ALIASES['hydrogen-high'],
+              'helium-medium': PARETO_EXECUTOR_ALIASES['helium-medium'],
+              'helium-high': PARETO_EXECUTOR_ALIASES['helium-high'],
               'neon-high': PARETO_EXECUTOR_ALIASES['neon-high'],
             },
             translation_executors: {
               policy:
-                'Opus and Sonnet are reserved EXCLUSIVELY for literary translation / localization / glossary / Bible / gametrans cycles (rejected on non-translation tasks). Non-translation tasks MUST strictly use hydrogen-medium, hydrogen-high, or neon-high.',
+                'Opus and Sonnet are reserved EXCLUSIVELY for literary translation / localization / glossary / Bible / gametrans cycles (rejected on non-translation tasks). Non-translation tasks MUST strictly use helium-medium, helium-high, or neon-high.',
               'opus-high': `${TRANSLATION_EXECUTOR_ALIASES['opus-high']} — Bible, Glossary, and key literary scenes.`,
               'sonnet-high': `${TRANSLATION_EXECUTOR_ALIASES['sonnet-high']} — Batch scene translation (Passo 1 -> 2 -> 3).`,
               quota_fallback_chain:
-                'claude-opus-5-5-* -> claude-sonnet-5-5-high -> gemini-4-neon-high -> gemini-4-hydrogen-high (/analise stays strictly on gemini-4-neon-high).',
+                'claude-opus-5-5-* -> claude-sonnet-5-5-high -> gemini-4-neon-high -> gemini-helium-high (/analise stays strictly on gemini-4-neon-high).',
               aliases: TRANSLATION_EXECUTOR_ALIASES,
             },
             default_executor: liveDefaults.defaultExecutor,
@@ -441,7 +441,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             max_iterations: maxIterations,
             started: launch.started,
             next_action: launch.started
-              ? 'Call poll_cycle(cycle_id, wait_seconds=20) to track Neon/Hydrogen execution.'
+              ? 'Call poll_cycle(cycle_id, wait_seconds=20) to track Neon/Helium execution.'
               : 'Cycle saved as planned.',
           });
         }
@@ -512,7 +512,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             fix_dispatched: Boolean(fixLaunch?.started),
             fix_reason: fixLaunch && !fixLaunch.started ? fixLaunch.reason : undefined,
             next_action: fixLaunch?.started
-              ? 'Fix round dispatched to Neon/Hydrogen. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.'
+              ? 'Fix round dispatched to Neon/Helium. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.'
               : finalCycle.status === 'approved'
                 ? 'Cycle approved and complete.'
                 : `Cycle is now "${finalCycle.status}".`,

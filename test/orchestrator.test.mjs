@@ -430,7 +430,7 @@ test('4. control.json stop command terminates a long-running execution cleanly',
       title: 'Long task',
       repo,
       plan: 'SLEEP_LONG',
-      executorModel: 'gemini-4-hydrogen-high',
+      executorModel: 'gemini-helium-high',
       maxIterations: 2,
     });
     executor.startImplementation(cycle.id);
@@ -465,7 +465,8 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
   assert.throws(() => loadConfig({ allowedRepos: [repo], port: 'abc' }), /Invalid port/);
   assert.throws(() => loadConfig({ allowedRepos: [path.join(tmp, 'missing-dir')] }), /None of the specified/);
   assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-high');
-  assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-4-hydrogen-medium');
+  assert.equal(resolveExecutorModel('helium', 'low'), 'gemini-helium-medium');
+  assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-helium-medium');
   assert.equal(resolveExecutorModel('orchestrator-neon'), 'gemini-pro-orchestrator-neon');
   assert.throws(() => resolveExecutorModel('carbon', 'xhigh'), /does not support effort/);
   assert.throws(() => resolveExecutorModel('neon', 'ultra'), /Unsupported effort/);
@@ -834,7 +835,7 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
       title: 'Slow UI run',
       repo,
       plan: 'STAY_RUNNING',
-      executorModel: 'gemini-4-hydrogen-high',
+      executorModel: 'gemini-helium-high',
     });
     executor.startImplementation(slow.id);
     await new Promise((r) => setTimeout(r, 120));
@@ -1814,37 +1815,71 @@ test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_gu
   try {
     // PARETO_EXECUTOR_ALIASES exposes the 3 Pareto combinations
     assert.deepEqual(PARETO_EXECUTOR_ALIASES, {
-      'hydrogen-mid': 'gemini-4-hydrogen-medium',
-      'hydrogen-medium': 'gemini-4-hydrogen-medium',
-      'hydrogen-high': 'gemini-4-hydrogen-high',
+      'helium-mid': 'gemini-helium-medium',
+      'helium-medium': 'gemini-helium-medium',
+      'helium-high': 'gemini-helium-high',
       'neon-high': 'gemini-4-neon-high',
     });
 
     // Aliases & synonyms normalize strictly onto the 3 Pareto tiers
-    assert.equal(resolveExecutorModel('hydrogen-mid'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('hydrogen-med'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('hydrogen-medium'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('hydrogen-low'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('neon-low'), 'gemini-4-hydrogen-medium');
+    assert.equal(resolveExecutorModel('helium-mid'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('helium-med'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('helium-medium'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('helium-low'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('gemini-helium-low'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('neon-low'), 'gemini-helium-medium');
 
-    assert.equal(resolveExecutorModel('hydrogen'), 'gemini-4-hydrogen-high');
-    assert.equal(resolveExecutorModel('hydrogen-high'), 'gemini-4-hydrogen-high');
-    assert.equal(resolveExecutorModel('neon-mid'), 'gemini-4-hydrogen-high');
-    assert.equal(resolveExecutorModel('neon-medium'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('helium'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('helium-high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('helium-xhigh'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('neon-mid'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('neon-medium'), 'gemini-helium-high');
 
     assert.equal(resolveExecutorModel('neon'), 'gemini-4-neon-high');
     assert.equal(resolveExecutorModel('neon-high'), 'gemini-4-neon-high');
     assert.equal(resolveExecutorModel('neon-xhigh'), 'gemini-4-neon-high');
 
     // Family + effort combinations
-    assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('hydrogen', 'medium'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('hydrogen', 'high'), 'gemini-4-hydrogen-high');
-    assert.equal(resolveExecutorModel('hydrogen', 'xhigh'), 'gemini-4-hydrogen-high');
-    assert.equal(resolveExecutorModel('neon', 'low'), 'gemini-4-hydrogen-medium');
-    assert.equal(resolveExecutorModel('neon', 'medium'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('helium', 'low'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('helium', 'medium'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('helium', 'high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('helium', 'xhigh'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('gemini-helium-medium', 'high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('neon', 'low'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('neon', 'medium'), 'gemini-helium-high');
     assert.equal(resolveExecutorModel('neon', 'high'), 'gemini-4-neon-high');
     assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-high');
+
+    // Backwards compatibility: legacy hydrogen-* aliases, gemini-4-hydrogen-* IDs, and saved config.json normalize to Helium
+    assert.equal(resolveExecutorModel('hydrogen-mid'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('hydrogen-med'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('hydrogen-medium'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('hydrogen-low'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-medium'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-low'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('hydrogen'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('hydrogen-high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('hydrogen-xhigh'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-xhigh'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('hydrogen', 'medium'), 'gemini-helium-medium');
+    assert.equal(resolveExecutorModel('hydrogen', 'high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-medium', 'high'), 'gemini-helium-high');
+
+    const prevCfgEnv = process.env.AGY_ORCHESTRATOR_CONFIG;
+    const legacyCfgPath = path.join(tmp, 'legacy-hydrogen-config.json');
+    fs.writeFileSync(legacyCfgPath, JSON.stringify({ defaultExecutor: 'hydrogen-high' }), 'utf8');
+    process.env.AGY_ORCHESTRATOR_CONFIG = legacyCfgPath;
+    try {
+      const legacyLoaded = loadConfig({ allowedRepos: [repo], ignoreLsBridge: true });
+      assert.equal(legacyLoaded.defaultExecutor, 'gemini-helium-high');
+      fs.writeFileSync(legacyCfgPath, JSON.stringify({ defaultExecutor: 'gemini-4-hydrogen-medium' }), 'utf8');
+      const legacyIdLoaded = loadConfig({ allowedRepos: [repo], ignoreLsBridge: true });
+      assert.equal(legacyIdLoaded.defaultExecutor, 'gemini-helium-medium');
+    } finally {
+      if (prevCfgEnv === undefined) delete process.env.AGY_ORCHESTRATOR_CONFIG;
+      else process.env.AGY_ORCHESTRATOR_CONFIG = prevCfgEnv;
+    }
 
     // Explicit carbon / orchestrator aliases remain accepted
     assert.equal(resolveExecutorModel('carbon'), 'gemini-4-carbon-high');
@@ -1881,14 +1916,15 @@ test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_gu
     const { mcp } = createOrchestratorHttpServer({ config: cfgDefaultTrue, store, executor });
     const guide = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
     assert.deepEqual(guide.recommended_executors, {
-      'hydrogen-medium': 'gemini-4-hydrogen-medium',
-      'hydrogen-high': 'gemini-4-hydrogen-high',
+      'helium-medium': 'gemini-helium-medium',
+      'helium-high': 'gemini-helium-high',
       'neon-high': 'gemini-4-neon-high',
     });
     assert.equal(guide.auto_analise_default, true);
-    assert.ok(guide.model_selection_policy['hydrogen-medium']);
-    assert.ok(guide.model_selection_policy['hydrogen-high']);
+    assert.ok(guide.model_selection_policy['helium-medium']);
+    assert.ok(guide.model_selection_policy['helium-high']);
     assert.ok(guide.model_selection_policy['neon-high']);
+    assert.match(guide.translation_executors.quota_fallback_chain, /gemini-helium-high/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
@@ -2022,7 +2058,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
         repo: path.basename(repo),
         plan: 'Fix add(a, b) to return a + b.',
         acceptance_criteria: ['add(2, 3) === 5'],
-        executor: 'hydrogen-high',
+        executor: 'helium-high',
       })
     ).structuredContent;
     assert.equal(startA.auto_analise, true);
@@ -2030,7 +2066,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
     const pollA = (await mcp.callTool('poll_cycle', { cycle_id: startA.cycle_id, wait_seconds: 10 })).structuredContent;
     assert.equal(pollA.status, 'awaiting_review');
     assert.equal(createdReqs.length, 2, 'Expected main + /analise sessions only');
-    assert.equal(createdReqs[0].model, 'gemini-4-hydrogen-high');
+    assert.equal(createdReqs[0].model, 'gemini-helium-high');
     assert.equal(createdReqs[1].model, 'gemini-4-neon-high');
     assert.match(createdReqs[1].title, /\[Carbon \/analise #1\]/);
     const analisePromptA = createdReqs[1].prompt[0].text;
@@ -2052,7 +2088,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
         title: 'Validate numeric add',
         repo: path.basename(repo),
         plan: 'Fix add(a, b) and validate numeric arguments.',
-        executor: 'hydrogen-medium',
+        executor: 'helium-medium',
         run_analise: true,
       })
     ).structuredContent;
@@ -2060,10 +2096,10 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
     const pollB = (await mcp.callTool('poll_cycle', { cycle_id: startB.cycle_id, wait_seconds: 10 })).structuredContent;
     assert.equal(pollB.status, 'awaiting_review');
     assert.equal(createdReqs.length, 3, 'Expected exactly 3 sessions: main + /analise + single /analise-fix (anti-loop)');
-    assert.equal(createdReqs[0].model, 'gemini-4-hydrogen-medium');
+    assert.equal(createdReqs[0].model, 'gemini-helium-medium');
     assert.equal(createdReqs[1].model, 'gemini-4-neon-high');
     assert.match(createdReqs[1].title, /\[Carbon \/analise #1\]/);
-    assert.equal(createdReqs[2].model, 'gemini-4-hydrogen-medium');
+    assert.equal(createdReqs[2].model, 'gemini-helium-medium');
     assert.match(createdReqs[2].title, /\[Carbon \/analise-fix #1\]/);
 
     assert.equal(pollB.latest_round.analise.ran, true);
@@ -2084,7 +2120,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
         title: 'Stop during analise',
         repo: path.basename(repo),
         plan: 'Edit app.js then stop during analise.',
-        executor: 'hydrogen-high',
+        executor: 'helium-high',
       })
     ).structuredContent;
 
@@ -2226,7 +2262,7 @@ if (isAnalise) {
         title: 'CLI analise resume test',
         repo: path.basename(repo),
         plan: 'Update app.js in CLI mode.',
-        executor: 'hydrogen-high',
+        executor: 'helium-high',
       })
     ).structuredContent;
     const poll1 = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
@@ -2411,7 +2447,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
     delete process.env.AGY_ORCHESTRATOR_AUTO_ANALISE;
     fs.writeFileSync(
       liveCfgPath,
-      JSON.stringify({ defaultExecutor: 'hydrogen-medium', autoAnalise: true, maxIterations: 2 }),
+      JSON.stringify({ defaultExecutor: 'helium-medium', autoAnalise: true, maxIterations: 2 }),
       'utf8',
     );
 
@@ -2431,7 +2467,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
     assert.equal(liveCfg.explicitDefaultExecutor, false);
     assert.equal(liveCfg.explicitAutoAnalise, false);
     assert.equal(liveCfg.explicitMaxIterations, false);
-    assert.equal(liveCfg.defaultExecutor, 'gemini-4-hydrogen-medium');
+    assert.equal(liveCfg.defaultExecutor, 'gemini-helium-medium');
     assert.equal(liveCfg.autoAnalise, true);
     assert.equal(liveCfg.maxIterations, 2);
 
@@ -2440,7 +2476,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
     const { mcp } = createOrchestratorHttpServer({ config: liveCfg, store, executor });
 
     const guide1 = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
-    assert.equal(guide1.default_executor, 'gemini-4-hydrogen-medium');
+    assert.equal(guide1.default_executor, 'gemini-helium-medium');
     assert.equal(guide1.auto_analise_default, true);
     assert.equal(guide1.max_iterations_default, 2);
 
@@ -2470,7 +2506,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
     // Explicit CLI/override flags stay locked and ignore config.json changes
     const lockedCfg = loadConfig({
       allowedRepos: [repo],
-      defaultExecutor: 'hydrogen-high',
+      defaultExecutor: 'helium-high',
       autoAnalise: true,
       maxIterations: 4,
       ignoreLsBridge: true,
@@ -2479,7 +2515,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
     assert.equal(lockedCfg.explicitAutoAnalise, true);
     assert.equal(lockedCfg.explicitMaxIterations, true);
     assert.deepEqual(resolveLiveCycleDefaults(lockedCfg), {
-      defaultExecutor: 'gemini-4-hydrogen-high',
+      defaultExecutor: 'gemini-helium-high',
       autoAnalise: true,
       maxIterations: 4,
     });
@@ -2495,7 +2531,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
     // Part B: Re-enable autoAnalise in config.json live and run ConversationService cycle with active child subagent + notFullyIdle /analise
     fs.writeFileSync(
       liveCfgPath,
-      JSON.stringify({ defaultExecutor: 'hydrogen-high', autoAnalise: true, maxIterations: 3 }),
+      JSON.stringify({ defaultExecutor: 'helium-high', autoAnalise: true, maxIterations: 3 }),
       'utf8',
     );
     const started = (
@@ -2505,7 +2541,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
         plan: 'Spawn child subagent and wait before settling.',
       })
     ).structuredContent;
-    assert.equal(started.executor_model, 'gemini-4-hydrogen-high');
+    assert.equal(started.executor_model, 'gemini-helium-high');
     assert.equal(started.auto_analise, true);
 
     const polled = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
@@ -4271,7 +4307,7 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
   assert.equal(nextQuotaFallbackModel('claude-sonnet-5-5-medium'), 'gemini-4-neon-high');
   assert.equal(nextQuotaFallbackModel('claude-sonnet-5-5-low'), 'gemini-4-neon-high');
   assert.equal(nextQuotaFallbackModel('gemini-4-neon-high'), null);
-  assert.equal(nextQuotaFallbackModel('gemini-4-neon-high', { fromClaudeFallback: true }), 'gemini-4-hydrogen-high');
+  assert.equal(nextQuotaFallbackModel('gemini-4-neon-high', { fromClaudeFallback: true }), 'gemini-helium-high');
   for (const quotaMsg of [
     '429 RESOURCE_EXHAUSTED: quota exceeded',
     'rate_limit_exceeded',
@@ -4526,7 +4562,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
     });
     assert.equal(revOk.structuredContent.status, 'approved');
 
-    // 2b. Polling stateError on zero-step Claude session cascades sonnet -> neon-high (429) -> hydrogen-high
+    // 2b. Polling stateError on zero-step Claude session cascades sonnet -> neon-high (429) -> helium-high
     scenarioMode = 'state_0step';
     const stateStarted = await mcp.callTool('start_cycle', {
       title: 'gametrans scene_02 (ZH -> PT-BR)',
@@ -4540,9 +4576,9 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
       await mcp.callTool('poll_cycle', { cycle_id: stateStarted.structuredContent.cycle_id, wait_seconds: 10 })
     ).structuredContent;
     assert.equal(statePolled.status, 'awaiting_review');
-    assert.equal(statePolled.executor_model, 'gemini-4-hydrogen-high');
+    assert.equal(statePolled.executor_model, 'gemini-helium-high');
     assert.equal(statePolled.latest_round.analise?.verdict, 'approved');
-    assert.ok(statePolled.latest_round.response.includes('gemini-4-hydrogen-high'));
+    assert.ok(statePolled.latest_round.response.includes('gemini-helium-high'));
     const rev2Ok = await mcp.callTool('submit_review', {
       cycle_id: stateStarted.structuredContent.cycle_id,
       verdict: 'approved',
@@ -4749,17 +4785,51 @@ test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing
   const errProg = readTranscriptProgress(brainDir, trConvId, trCache);
   assert.match(errProg.transcriptError, /RESOURCE_EXHAUSTED/);
 
-  // 2. markRouterClaudeQuotaExhausted isolation and atomic update preserving existing keys
+  // A subsequent healthy PLANNER_RESPONSE clears a recovered earlier transcriptError, while a trailing ERROR sticks
+  fs.appendFileSync(
+    trFile,
+    JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Recovered cleanly' }) + '\n',
+    'utf8',
+  );
+  const recoveredProg = readTranscriptProgress(brainDir, trConvId, trCache);
+  assert.equal(recoveredProg.transcriptError, '');
+  assert.equal(recoveredProg.finalResponse, 'Recovered cleanly');
+
+  fs.appendFileSync(
+    trFile,
+    JSON.stringify({ step_index: 5, type: 'ERROR', status: 'ERROR' }) + '\n',
+    'utf8',
+  );
+  const trailingErrProg = readTranscriptProgress(brainDir, trConvId, trCache);
+  assert.equal(trailingErrProg.transcriptError, 'ERROR');
+
+  // 2. markRouterClaudeQuotaExhausted isolation, loadConfig options, and atomic update preserving existing keys
   const prevToolkitCfg = process.env.AGY_TOOLKIT_CONFIG_DIR;
   try {
-    delete process.env.AGY_TOOLKIT_CONFIG_DIR;
-    const skippedRes = markRouterClaudeQuotaExhausted({ config: { ignoreConfigFile: true } });
-    assert.equal(skippedRes.updated, false);
-    assert.equal(skippedRes.skipped, true);
-
     const routerPath = path.join(routerDir, 'model-router.json');
     fs.writeFileSync(routerPath, JSON.stringify({ enabled: true, maxTier: 2, allowClaudeForTranslation: true }), 'utf8');
     process.env.AGY_TOOLKIT_CONFIG_DIR = routerDir;
+
+    // ignoreConfigFile: true must still skip even when AGY_TOOLKIT_CONFIG_DIR is set
+    const skippedRes = markRouterClaudeQuotaExhausted({ config: { ignoreConfigFile: true } });
+    assert.equal(skippedRes.updated, false);
+    assert.equal(skippedRes.skipped, true);
+    assert.equal(JSON.parse(fs.readFileSync(routerPath, 'utf8')).claudeQuotaExhausted, undefined);
+
+    // loadConfig preserves syncModelRouter: false and modelRouterConfigPath
+    const disabledCfg = loadConfig({
+      allowedRepos: [repo],
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+      syncModelRouter: false,
+      modelRouterConfigPath: routerPath,
+    });
+    assert.equal(disabledCfg.syncModelRouter, false);
+    assert.equal(disabledCfg.modelRouterConfigPath, routerPath);
+    const disabledRes = markRouterClaudeQuotaExhausted({ config: disabledCfg });
+    assert.equal(disabledRes.updated, false);
+    assert.equal(disabledRes.skipped, true);
+
     const updatedRes = markRouterClaudeQuotaExhausted({ config: { ignoreConfigFile: false } });
     assert.equal(updatedRes.updated, true);
     assert.equal(updatedRes.path, routerPath);
@@ -4883,6 +4953,7 @@ test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing
     autoAnalise: true,
     ignoreConfigFile: true,
     ignoreLsBridge: true,
+    modelRouterConfigPath: syncRouterPath,
   });
   const store = new OrchestratorStore(dataDir);
   const executor = new LoopExecutor({ store, config });

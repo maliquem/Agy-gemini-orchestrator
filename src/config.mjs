@@ -3,9 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PARETO_EXECUTOR_ALIASES = Object.freeze({
-  'hydrogen-mid': 'gemini-4-hydrogen-medium',
-  'hydrogen-medium': 'gemini-4-hydrogen-medium',
-  'hydrogen-high': 'gemini-4-hydrogen-high',
+  'helium-mid': 'gemini-helium-medium',
+  'helium-medium': 'gemini-helium-medium',
+  'helium-high': 'gemini-helium-high',
   'neon-high': 'gemini-4-neon-high',
 });
 
@@ -23,20 +23,28 @@ export const TRANSLATION_EXECUTOR_ALIASES = Object.freeze({
 });
 
 export const MODEL_ALIASES = Object.freeze({
-  // 3 Pareto-optimal combinations (Hydrogen Mid, Hydrogen High, Neon High)
-  'hydrogen-mid': 'gemini-4-hydrogen-medium',
-  'hydrogen-med': 'gemini-4-hydrogen-medium',
-  'hydrogen-medium': 'gemini-4-hydrogen-medium',
-  'hydrogen-low': 'gemini-4-hydrogen-medium',
-  'neon-low': 'gemini-4-hydrogen-medium',
-  hydrogen: 'gemini-4-hydrogen-high',
-  'hydrogen-high': 'gemini-4-hydrogen-high',
-  'hydrogen-xhigh': 'gemini-4-hydrogen-high',
-  'neon-mid': 'gemini-4-hydrogen-high',
-  'neon-medium': 'gemini-4-hydrogen-high',
+  // 3 Pareto-optimal combinations (Helium Mid, Helium High, Neon High)
+  'helium-mid': 'gemini-helium-medium',
+  'helium-med': 'gemini-helium-medium',
+  'helium-medium': 'gemini-helium-medium',
+  'helium-low': 'gemini-helium-medium',
+  'neon-low': 'gemini-helium-medium',
+  helium: 'gemini-helium-high',
+  'helium-high': 'gemini-helium-high',
+  'helium-xhigh': 'gemini-helium-high',
+  'neon-mid': 'gemini-helium-high',
+  'neon-medium': 'gemini-helium-high',
   neon: 'gemini-4-neon-high',
   'neon-high': 'gemini-4-neon-high',
   'neon-xhigh': 'gemini-4-neon-high',
+  // Legacy Hydrogen aliases normalized transparently onto Helium Mid/High
+  'hydrogen-mid': 'gemini-helium-medium',
+  'hydrogen-med': 'gemini-helium-medium',
+  'hydrogen-medium': 'gemini-helium-medium',
+  'hydrogen-low': 'gemini-helium-medium',
+  hydrogen: 'gemini-helium-high',
+  'hydrogen-high': 'gemini-helium-high',
+  'hydrogen-xhigh': 'gemini-helium-high',
   // Explicit-only non-default aliases
   carbon: 'gemini-4-carbon-high',
   'carbon-low': 'gemini-4-carbon-low',
@@ -52,7 +60,7 @@ export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES));
 export const ALLOWED_TRANSLATION_MODELS = new Set(Object.values(TRANSLATION_EXECUTOR_ALIASES));
 
 const TRANSLATION_EXCLUSIVITY_ERR =
-  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use hydrogen-medium, hydrogen-high, or neon-high for non-translation tasks.';
+  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use helium-medium, helium-high, or neon-high for non-translation tasks.';
 
 const TRANSLATION_CYCLE_RE =
   /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:scenes?|dialog(?:ue)?s?|lines?|script|strings)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
@@ -153,8 +161,8 @@ export function resolveExecutorModel(input, effort = '', { allowTranslationModel
   }
 
   if (eff) {
-    // Combine base family (neon/hydrogen/carbon or full model ID) with explicit effort onto Pareto tiers
-    const familyMatch = raw.match(/^(?:gemini-4-)?(neon|hydrogen|carbon)(?:-(?:low|med|mid|medium|high|xhigh))?$/);
+    // Combine base family (neon/helium/hydrogen/carbon or full model ID) with explicit effort onto Pareto tiers
+    const familyMatch = raw.match(/^(?:gemini-(?:4-)?)?(neon|helium|hydrogen|carbon)(?:-(?:low|med|mid|medium|high|xhigh))?$/);
     if (familyMatch) {
       const combined = `${familyMatch[1]}-${eff}`;
       const resolved = ownAlias(MODEL_ALIASES, combined);
@@ -166,6 +174,9 @@ export function resolveExecutorModel(input, effort = '', { allowTranslationModel
   if (directAlias) return directAlias;
   if (raw.startsWith('gemini-4-')) {
     const prefixedAlias = ownAlias(MODEL_ALIASES, raw.slice('gemini-4-'.length));
+    if (prefixedAlias) return prefixedAlias;
+  } else if (raw.startsWith('gemini-')) {
+    const prefixedAlias = ownAlias(MODEL_ALIASES, raw.slice('gemini-'.length));
     if (prefixedAlias) return prefixedAlias;
   }
   if (ALLOWED_EXECUTOR_MODELS.has(raw)) return raw;
@@ -568,6 +579,19 @@ export function loadConfig(overrides = {}) {
     parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_ANALISE) ??
     parseBoolOption(fileCfg.autoAnalise) ??
     true;
+  const syncModelRouter =
+    parseBoolOption(overrides.syncModelRouter) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_SYNC_MODEL_ROUTER) ??
+    parseBoolOption(fileCfg.syncModelRouter) ??
+    true;
+  const rawModelRouterPath =
+    overrides.modelRouterConfigPath ??
+    process.env.AGY_ORCHESTRATOR_MODEL_ROUTER_PATH ??
+    fileCfg.modelRouterConfigPath;
+  const modelRouterConfigPath =
+    typeof rawModelRouterPath === 'string' && rawModelRouterPath.trim()
+      ? path.resolve(rawModelRouterPath.trim())
+      : null;
   const brainDir = path.resolve(
     String(overrides.brainDir ?? process.env.AGY_BRAIN_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain')),
   );
@@ -633,6 +657,8 @@ export function loadConfig(overrides = {}) {
     noAuth,
     trustProxy,
     autoAnalise,
+    syncModelRouter,
+    modelRouterConfigPath,
     ignoreConfigFile: overrides.ignoreConfigFile === true,
     explicitDefaultExecutor,
     explicitAutoAnalise,
