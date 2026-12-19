@@ -85,6 +85,8 @@ function sanitizeAnalise(analise) {
   if (!analise || typeof analise !== 'object') return null;
   return {
     ran: Boolean(analise.ran),
+    ...(analise.mode ? { mode: String(analise.mode) } : {}),
+    ...(analise.model ? { model: String(analise.model) } : {}),
     ...(analise.skippedReason ? { skippedReason: String(analise.skippedReason) } : {}),
     ...(analise.status ? { status: String(analise.status) } : {}),
     ...(analise.passed !== undefined ? { passed: Boolean(analise.passed) } : {}),
@@ -93,6 +95,9 @@ function sanitizeAnalise(analise) {
     ...(analise.fixApplied !== undefined ? { fixApplied: Boolean(analise.fixApplied) } : {}),
     ...(analise.fixSummary !== undefined ? { fixSummary: redactSecrets(String(analise.fixSummary || '').trim()) } : {}),
     ...(analise.conversationId ? { conversationId: String(analise.conversationId) } : {}),
+    ...(analise.subagentConversationId !== undefined
+      ? { subagentConversationId: analise.subagentConversationId ? String(analise.subagentConversationId) : null }
+      : {}),
     ...(analise.fixConversationId ? { fixConversationId: String(analise.fixConversationId) } : {}),
     ...(analise.durationMs != null ? { durationMs: Math.max(0, Math.round(Number(analise.durationMs) || 0)) } : {}),
     ...(analise.error ? { error: redactSecrets(String(analise.error)) } : {}),

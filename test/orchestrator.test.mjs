@@ -27,6 +27,7 @@ after(() => {
 import {
   PARETO_EXECUTOR_ALIASES,
   TRANSLATION_EXECUTOR_ALIASES,
+  classifyCycleWithModelRouter,
   discoverAntigravityProjectMap,
   discoverAntigravityProjects,
   discoverSiblingGitRepos,
@@ -464,7 +465,7 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
   // Invalid config flags & model/effort selection
   assert.throws(() => loadConfig({ allowedRepos: [repo], port: 'abc' }), /Invalid port/);
   assert.throws(() => loadConfig({ allowedRepos: [path.join(tmp, 'missing-dir')] }), /None of the specified/);
-  assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-high');
+  assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-xhigh');
   assert.equal(resolveExecutorModel('helium', 'low'), 'gemini-helium-medium');
   assert.equal(resolveExecutorModel('hydrogen', 'low'), 'gemini-helium-medium');
   assert.equal(resolveExecutorModel('orchestrator-neon'), 'gemini-pro-orchestrator-neon');
@@ -1535,6 +1536,35 @@ test('9. ls-bridge hot-reload after ECONNREFUSED/401, incremental transcript cac
     assert.deepEqual(p3.steps, []);
     assert.equal(p3.finalResponse, 'Fresh');
 
+    // Error event followed by payload-less PLANNER_RESPONSE status=ERROR preserves transcriptError; healthy DONE clears it
+    const errCache = {};
+    const tErrId = 'conv_err_planner_test';
+    const tErrDir = path.join(brainDir, tErrId, '.system_generated', 'logs');
+    fs.mkdirSync(tErrDir, { recursive: true });
+    const tErrLog = path.join(tErrDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      tErrLog,
+      JSON.stringify({ type: 'ERROR', error: { message: '429 RESOURCE_EXHAUSTED' } }) +
+        '\n' +
+        JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'ERROR' }) +
+        '\n',
+      'utf8',
+    );
+    const pErr = readTranscriptProgress(brainDir, tErrId, errCache);
+    assert.equal(pErr.transcriptError, '429 RESOURCE_EXHAUSTED');
+    assert.equal(pErr.hasFinalPlanner, false);
+    assert.equal(pErr.finalResponse, '');
+
+    fs.appendFileSync(
+      tErrLog,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Recovered' }) + '\n',
+      'utf8',
+    );
+    const pRec = readTranscriptProgress(brainDir, tErrId, errCache);
+    assert.equal(pRec.transcriptError, '');
+    assert.equal(pRec.hasFinalPlanner, true);
+    assert.equal(pRec.finalResponse, 'Recovered');
+
     // 4. readBuildQueueSnapshot (UTF-16LE BOM + dead PID filtering + poll_cycle build_queue)
     process.env.FILA_BUILD_DIR = filaDir;
     assert.equal(readBuildQueueSnapshot(), null);
@@ -1805,7 +1835,7 @@ test('11. HTTP Mcp-Session-Id 404/DELETE, X-Forwarded trust, OAuth PKCE/LRU/429 
   }
 });
 
-test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_guide policy', async () => {
+test('12. Pareto 4-model frontier mapping, CLI --no-analise, and orchestrator_guide policy', async () => {
   const tmp = makeTempDir('orch-pareto-');
   const repo = path.join(tmp, 'repo');
   const dataDir = path.join(tmp, 'data');
@@ -1813,15 +1843,19 @@ test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_gu
   initGitRepo(repo);
 
   try {
-    // PARETO_EXECUTOR_ALIASES exposes the 3 Pareto combinations
+    // PARETO_EXECUTOR_ALIASES exposes auto (model-router) + the 4 engineering Pareto combinations
     assert.deepEqual(PARETO_EXECUTOR_ALIASES, {
+      auto: 'auto',
       'helium-mid': 'gemini-helium-medium',
       'helium-medium': 'gemini-helium-medium',
-      'helium-high': 'gemini-helium-high',
-      'neon-high': 'gemini-4-neon-high',
+      'hydrogen-high': 'gemini-4-hydrogen-high',
+      'helium-xhigh': 'gemini-helium-xhigh',
+      'neon-xhigh': 'gemini-4-neon-xhigh',
     });
 
-    // Aliases & synonyms normalize strictly onto the 3 Pareto tiers
+    // Aliases & synonyms normalize strictly onto the Pareto tiers
+    assert.equal(resolveExecutorModel('auto'), 'auto');
+    assert.equal(resolveExecutorModel('model-router'), 'auto');
     assert.equal(resolveExecutorModel('helium-mid'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('helium-med'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('helium-medium'), 'gemini-helium-medium');
@@ -1831,40 +1865,114 @@ test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_gu
 
     assert.equal(resolveExecutorModel('helium'), 'gemini-helium-high');
     assert.equal(resolveExecutorModel('helium-high'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('helium-xhigh'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('neon-mid'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('neon-medium'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('helium-xhigh'), 'gemini-helium-xhigh');
+    assert.equal(resolveExecutorModel('helium-x-high'), 'gemini-helium-xhigh');
+    assert.equal(resolveExecutorModel('gemini-helium-x-high'), 'gemini-helium-xhigh');
+    assert.equal(resolveExecutorModel('neon-mid'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('neon-medium'), 'gemini-4-hydrogen-high');
 
-    assert.equal(resolveExecutorModel('neon'), 'gemini-4-neon-high');
+    assert.equal(resolveExecutorModel('neon'), 'gemini-4-neon-xhigh');
     assert.equal(resolveExecutorModel('neon-high'), 'gemini-4-neon-high');
-    assert.equal(resolveExecutorModel('neon-xhigh'), 'gemini-4-neon-high');
+    assert.equal(resolveExecutorModel('neon-xhigh'), 'gemini-4-neon-xhigh');
 
     // Family + effort combinations
     assert.equal(resolveExecutorModel('helium', 'low'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('helium', 'medium'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('helium', 'high'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('helium', 'xhigh'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('helium', 'xhigh'), 'gemini-helium-xhigh');
     assert.equal(resolveExecutorModel('gemini-helium-medium', 'high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('gemini-helium-medium', 'xhigh'), 'gemini-helium-xhigh');
+    assert.equal(resolveExecutorModel('gemini-helium-high', 'xhigh'), 'gemini-helium-xhigh');
     assert.equal(resolveExecutorModel('neon', 'low'), 'gemini-helium-medium');
-    assert.equal(resolveExecutorModel('neon', 'medium'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('neon', 'medium'), 'gemini-4-hydrogen-high');
     assert.equal(resolveExecutorModel('neon', 'high'), 'gemini-4-neon-high');
-    assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-high');
+    assert.equal(resolveExecutorModel('neon', 'xhigh'), 'gemini-4-neon-xhigh');
 
-    // Backwards compatibility: legacy hydrogen-* aliases, gemini-4-hydrogen-* IDs, and saved config.json normalize to Helium
+    // Hydrogen High is the T1 engineering workhorse; Hydrogen Low/Medium normalize to Helium Medium
     assert.equal(resolveExecutorModel('hydrogen-mid'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('hydrogen-med'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('hydrogen-medium'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('hydrogen-low'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('gemini-4-hydrogen-medium'), 'gemini-helium-medium');
     assert.equal(resolveExecutorModel('gemini-4-hydrogen-low'), 'gemini-helium-medium');
-    assert.equal(resolveExecutorModel('hydrogen'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('hydrogen-high'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('hydrogen-xhigh'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('gemini-4-hydrogen-high'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('gemini-4-hydrogen-xhigh'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('hydrogen'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('hydrogen-high'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('hydrogen-xhigh'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-high'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-xhigh'), 'gemini-4-hydrogen-high');
     assert.equal(resolveExecutorModel('hydrogen', 'medium'), 'gemini-helium-medium');
-    assert.equal(resolveExecutorModel('hydrogen', 'high'), 'gemini-helium-high');
-    assert.equal(resolveExecutorModel('gemini-4-hydrogen-medium', 'high'), 'gemini-helium-high');
+    assert.equal(resolveExecutorModel('hydrogen', 'high'), 'gemini-4-hydrogen-high');
+    assert.equal(resolveExecutorModel('gemini-4-hydrogen-medium', 'high'), 'gemini-4-hydrogen-high');
+
+    // Dynamic model-router integration via executor="auto" / defaultExecutor="auto"
+    assert.equal(
+      classifyCycleWithModelRouter({
+        title: 'Run deterministic agy-vision QA',
+        plan: 'Execute av_check_dump and av_check_l10n across --qa-dump outputs.',
+      }).modelId,
+      'gemini-helium-medium',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'Implement VWF binary parser',
+        plan: 'Implement binary search index parser and unit tests across 4 files.',
+      }),
+      'gemini-4-hydrogen-high',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'ISO reinsertion & xdelta',
+        plan: 'Run inserir-iso pointer table calculation and generate xdelta patch.',
+      }),
+      'gemini-helium-xhigh',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'Fix SPU2 DMA deadlock',
+        plan: 'Fix race condition in SPU2 DMA and Vulkan barrier synchronization in ps2recomp.',
+      }),
+      'gemini-4-neon-xhigh',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'Passo 2 cenas gerais',
+        plan: 'Passo 2: traduzir diálogos das cenas sc_010..sc_020 (JP -> PT-BR) via scene_submit_step no gametrans.',
+      }),
+      'gemini-helium-high',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'Cenas-chave e poemas',
+        plan: 'Traduzir as cenas-chave do clímax, poemas e trocadilhos kakekotoba da abertura literária.',
+      }),
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'Bíblia de Localização',
+        plan: 'Criar Bíblia de Localização e Glossário Vivo garantindo tom narrativo para o capítulo 1.',
+      }),
+      'gemini-4-carbon-high',
+    );
+    const skippedRes = classifyCycleWithModelRouter({
+      title: 'Fix SPU2 DMA deadlock',
+      plan: 'Fix SPU2 DMA race condition [keep-model]',
+    });
+    assert.equal(skippedRes.skipped, true);
+    assert.equal(skippedRes.modelId, 'gemini-4-hydrogen-high');
+    const disabledRes = classifyCycleWithModelRouter({
+      title: 'Fix SPU2 DMA deadlock',
+      plan: 'Fix SPU2 DMA race condition',
+      config: { enabled: false },
+    });
+    assert.equal(disabledRes.skipped, true);
+    assert.equal(disabledRes.modelId, 'gemini-4-hydrogen-high');
 
     const prevCfgEnv = process.env.AGY_ORCHESTRATOR_CONFIG;
     const legacyCfgPath = path.join(tmp, 'legacy-hydrogen-config.json');
@@ -1872,7 +1980,7 @@ test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_gu
     process.env.AGY_ORCHESTRATOR_CONFIG = legacyCfgPath;
     try {
       const legacyLoaded = loadConfig({ allowedRepos: [repo], ignoreLsBridge: true });
-      assert.equal(legacyLoaded.defaultExecutor, 'gemini-helium-high');
+      assert.equal(legacyLoaded.defaultExecutor, 'gemini-4-hydrogen-high');
       fs.writeFileSync(legacyCfgPath, JSON.stringify({ defaultExecutor: 'gemini-4-hydrogen-medium' }), 'utf8');
       const legacyIdLoaded = loadConfig({ allowedRepos: [repo], ignoreLsBridge: true });
       assert.equal(legacyIdLoaded.defaultExecutor, 'gemini-helium-medium');
@@ -1916,21 +2024,35 @@ test('12. Pareto 3-model frontier mapping, CLI --no-analise, and orchestrator_gu
     const { mcp } = createOrchestratorHttpServer({ config: cfgDefaultTrue, store, executor });
     const guide = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
     assert.deepEqual(guide.recommended_executors, {
+      auto: 'auto',
       'helium-medium': 'gemini-helium-medium',
-      'helium-high': 'gemini-helium-high',
-      'neon-high': 'gemini-4-neon-high',
+      'hydrogen-high': 'gemini-4-hydrogen-high',
+      'helium-xhigh': 'gemini-helium-xhigh',
+      'neon-xhigh': 'gemini-4-neon-xhigh',
     });
     assert.equal(guide.auto_analise_default, true);
+    assert.ok(guide.model_selection_policy.auto);
     assert.ok(guide.model_selection_policy['helium-medium']);
-    assert.ok(guide.model_selection_policy['helium-high']);
-    assert.ok(guide.model_selection_policy['neon-high']);
-    assert.match(guide.translation_executors.quota_fallback_chain, /gemini-helium-high/);
+    assert.ok(guide.model_selection_policy['hydrogen-high']);
+    assert.ok(guide.model_selection_policy['helium-xhigh']);
+    assert.ok(guide.model_selection_policy['neon-xhigh']);
+    assert.ok(guide.analise_policy, 'orchestrator_guide must expose analise_policy');
+    assert.match(guide.analise_policy, /Model="inherit"/);
+    assert.ok(guide.autonomous_loop_policy, 'orchestrator_guide must expose autonomous_loop_policy');
+    assert.match(guide.autonomous_loop_policy, /start_cycle -> poll_cycle -> Verify -> submit_review/);
+    assert.ok(guide.workflow.some((step) => /AUTONOMOUS FULL-PLAN LOOP/i.test(step)));
+    assert.match(guide.translation_executors.quota_fallback_chain, /gemini-4-neon-high.*gemini-helium-high/);
+    const approvedPoll = summarizeCycleForPoll(
+      { id: 'c_app', title: 'Done', repoName: 'repo', status: 'approved', iteration: 1, maxIterations: 3, executorModel: 'gemini-helium-high', conversationId: 'conv_1', rounds: [] },
+      false,
+    );
+    assert.match(approvedPoll.next_action, /continue the Plan -> start_cycle -> poll_cycle -> submit_review loop/i);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
 
-test('13. post-session /analise gate: approved (0 findings), single anti-loop /analise-fix on Must findings, and safe stop', async () => {
+test('13. post-session /analise gate: single master session with in-session same-model/effort subagent (approved, fixed, safe stop)', async () => {
   const tmp = makeTempDir('orch-analise-');
   const repo = path.join(tmp, 'repo');
   const dataDir = path.join(tmp, 'data');
@@ -1943,7 +2065,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
   const cancelReqs = [];
   const convStates = new Map();
   let seq = 1;
-  let analiseMode = 'approve'; // 'approve' | 'must_fix' | 'hold_analise'
+  let analiseMode = 'approve'; // 'approve' | 'must_fix' | 'hold_master'
 
   const mockLs = http.createServer(async (req, res) => {
     const chunks = [];
@@ -1953,10 +2075,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
     if (req.url === '/product.v1.ConversationService/CreateConversation') {
       createdReqs.push(body);
       const id = `conv_an_${seq++}`;
-      const title = String(body.title || '');
-      const isAnalise = title.includes('[Carbon /analise #');
-      const isAnaliseFix = title.includes('[Carbon /analise-fix #');
-      convStates.set(id, { id, title, isAnalise, isAnaliseFix, polls: 0, cancelled: false });
+      convStates.set(id, { id, polls: 0, cancelled: false, mode: analiseMode });
 
       const logDir = path.join(brainDir, id, '.system_generated', 'logs');
       fs.mkdirSync(logDir, { recursive: true });
@@ -1981,35 +2100,92 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
 
     if (req.url === '/product.v1.ConversationService/GetConversation') {
       const rec = convStates.get(body.conversationId);
+      if (!rec) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found', message: 'unknown' }));
+        return;
+      }
       rec.polls += 1;
       if (rec.cancelled) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_IDLE' } }));
         return;
       }
-      if (rec.isAnalise && analiseMode === 'hold_analise') {
+      if (rec.mode === 'hold_master') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ id: rec.id, state: { runState: 'RUN_STATE_RUNNING' } }));
         return;
       }
       if (rec.polls >= 2) {
+        const subDir = path.join(brainDir, rec.id, '.system_generated', 'subagents');
+        fs.mkdirSync(subDir, { recursive: true });
         const logFile = path.join(brainDir, rec.id, '.system_generated', 'logs', 'transcript.jsonl');
         let replyText = '';
-        if (!rec.isAnalise && !rec.isAnaliseFix) {
+        if (rec.mode === 'approve') {
           fs.writeFileSync(path.join(repo, 'app.js'), 'export function add(a, b) {\n  return a + b; // impl_v1\n}\n', 'utf8');
-          replyText = 'SECRET_IMPLEMENTER_EXCUSE_DO_NOT_LEAK_TO_ANALISE';
-        } else if (rec.isAnalise) {
-          replyText =
-            analiseMode === 'approve'
-              ? 'APROVADO — 0 pontos\nConferido app.js e diff completo.'
-              : '## Fez o que ela pediu\nOK\n\n## Qualidade\n- Must (`app.js:2`): falta validar Number(a) + Number(b).\n\n## Não julgado\n- Nenhum.';
-        } else if (rec.isAnaliseFix) {
+          const decoySubId = 'sub_explorer_1';
+          fs.writeFileSync(
+            path.join(subDir, `${decoySubId}.json`),
+            JSON.stringify({ conversationId: decoySubId, subagentDescriptor: { role: 'Codebase Researcher', typeName: 'research' }, state: 'SUBAGENT_STATE_ALIVE' }),
+            'utf8',
+          );
+          const decoyLogDir = path.join(brainDir, decoySubId, '.system_generated', 'logs');
+          fs.mkdirSync(decoyLogDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(decoyLogDir, 'transcript.jsonl'),
+            JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Found 3 files in src/.' }) + '\n',
+            'utf8',
+          );
+          const subId = 'sub_analise_1';
+          fs.writeFileSync(
+            path.join(subDir, `${subId}.json`),
+            JSON.stringify({ conversationId: subId, subagentDescriptor: { role: 'Clean Code Reviewer', typeName: 'research' }, state: 'SUBAGENT_STATE_ALIVE' }),
+            'utf8',
+          );
+          const subLogDir = path.join(brainDir, subId, '.system_generated', 'logs');
+          fs.mkdirSync(subLogDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(subLogDir, 'transcript.jsonl'),
+            JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Sent report via send_message.' }) + '\n',
+            'utf8',
+          );
+          fs.writeFileSync(
+            path.join(subLogDir, 'transcript_full.jsonl'),
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              tool_calls: [{ name: 'send_message', args: { Recipient: rec.id, Message: 'APROVADO — 0 pontos\nConferido app.js e diff completo.' } }],
+            }) +
+              '\n' +
+              JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Sent report via send_message.' }) +
+              '\n',
+            'utf8',
+          );
+          replyText = 'Implemented add(a, b).\n**/analise:** APROVADO — 0 pontos';
+        } else if (rec.mode === 'must_fix') {
+          const subId = 'sub_analise_2';
+          fs.writeFileSync(
+            path.join(subDir, `${subId}.json`),
+            JSON.stringify({ conversationId: subId, subagentDescriptor: { role: 'Clean Code Reviewer', typeName: 'research' }, state: 'SUBAGENT_STATE_ALIVE' }),
+            'utf8',
+          );
+          const subLogDir = path.join(brainDir, subId, '.system_generated', 'logs');
+          fs.mkdirSync(subLogDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(subLogDir, 'transcript.jsonl'),
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              content: '## Fez o que ela pediu\nOK\n\n## Qualidade\n- Must (`app.js:2`): falta validar Number(a) + Number(b).\n\n## Não julgado\n- Nenhum.',
+            }) + '\n',
+            'utf8',
+          );
           fs.writeFileSync(
             path.join(repo, 'app.js'),
             'export function add(a, b) {\n  return Number(a) + Number(b); // fixed_by_analise\n}\n',
             'utf8',
           );
-          replyText = '- app.js:2: corrigido (coercao para Number)';
+          replyText = 'Validated numeric inputs.\n/analise:\n- app.js:2: corrigido (coercao para Number)\nTests: 1/1 passed';
         }
         fs.appendFileSync(
           logFile,
@@ -2050,7 +2226,7 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
   const { mcp } = createOrchestratorHttpServer({ config, store, executor });
 
   try {
-    // Case A: /analise approves with 0 findings -> 2 sessions total (main + /analise in neon-high)
+    // Case A: single master session in helium-high with in-session /analise subagent returning APROVADO — 0 pontos
     analiseMode = 'approve';
     const startA = (
       await mcp.callTool('start_cycle', {
@@ -2065,22 +2241,23 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
 
     const pollA = (await mcp.callTool('poll_cycle', { cycle_id: startA.cycle_id, wait_seconds: 10 })).structuredContent;
     assert.equal(pollA.status, 'awaiting_review');
-    assert.equal(createdReqs.length, 2, 'Expected main + /analise sessions only');
+    assert.equal(createdReqs.length, 1, 'Single-session policy must open EXACTLY 1 CreateConversation');
     assert.equal(createdReqs[0].model, 'gemini-helium-high');
-    assert.equal(createdReqs[1].model, 'gemini-4-neon-high');
-    assert.match(createdReqs[1].title, /\[Carbon \/analise #1\]/);
-    const analisePromptA = createdReqs[1].prompt[0].text;
-    assert.ok(analisePromptA.includes('Fix add(a, b) to return a + b.'), 'Original plan must be in /analise brief');
-    assert.ok(analisePromptA.includes('js-ts.md'), 'Detected language guide must be listed');
-    assert.ok(!analisePromptA.includes('SECRET_IMPLEMENTER_EXCUSE_DO_NOT_LEAK_TO_ANALISE'), '/analise brief must NOT leak implementer response');
-    assert.ok(fs.existsSync(path.join(store.cyclesDir, `${startA.cycle_id}-r1-analise.patch`)));
+    const promptA = createdReqs[0].prompt[0].text;
+    assert.ok(promptA.includes('Mandatory In-Session /analise Subagent Gate'), 'Prompt must inject in-session /analise gate');
+    assert.ok(promptA.includes('Model: "inherit"'), 'In-session /analise must require Model: "inherit"');
+    assert.ok(promptA.includes('Never emit an intermediate text-only message'), 'Prompt must include anti-early-termination rule');
 
     assert.equal(pollA.latest_round.analise.ran, true);
+    assert.equal(pollA.latest_round.analise.mode, 'in_session_subagent');
+    assert.equal(pollA.latest_round.analise.model, 'gemini-helium-high');
     assert.equal(pollA.latest_round.analise.passed, true);
     assert.equal(pollA.latest_round.analise.verdict, 'approved');
     assert.equal(pollA.latest_round.analise.fixApplied, false);
+    assert.equal(pollA.latest_round.analise.subagentConversationId, 'sub_analise_1');
+    assert.match(pollA.latest_round.analise.report, /APROVADO — 0 pontos/);
 
-    // Case B: /analise finds Must issue -> triggers EXACTLY 1 /analise-fix pass (anti-loop), updates diff
+    // Case B: child subagent returns Must finding -> master session in helium-xhigh fixes it in-session (still 1 CreateConversation!)
     createdReqs.length = 0;
     analiseMode = 'must_fix';
     const startB = (
@@ -2088,54 +2265,63 @@ test('13. post-session /analise gate: approved (0 findings), single anti-loop /a
         title: 'Validate numeric add',
         repo: path.basename(repo),
         plan: 'Fix add(a, b) and validate numeric arguments.',
-        executor: 'helium-medium',
+        executor: 'helium-xhigh',
         run_analise: true,
       })
     ).structuredContent;
 
     const pollB = (await mcp.callTool('poll_cycle', { cycle_id: startB.cycle_id, wait_seconds: 10 })).structuredContent;
     assert.equal(pollB.status, 'awaiting_review');
-    assert.equal(createdReqs.length, 3, 'Expected exactly 3 sessions: main + /analise + single /analise-fix (anti-loop)');
-    assert.equal(createdReqs[0].model, 'gemini-helium-medium');
-    assert.equal(createdReqs[1].model, 'gemini-4-neon-high');
-    assert.match(createdReqs[1].title, /\[Carbon \/analise #1\]/);
-    assert.equal(createdReqs[2].model, 'gemini-helium-medium');
-    assert.match(createdReqs[2].title, /\[Carbon \/analise-fix #1\]/);
+    assert.equal(createdReqs.length, 1, 'Single-session policy must NOT open extra /analise or /analise-fix conversations');
+    assert.equal(createdReqs[0].model, 'gemini-helium-xhigh');
 
     assert.equal(pollB.latest_round.analise.ran, true);
+    assert.equal(pollB.latest_round.analise.mode, 'in_session_subagent');
+    assert.equal(pollB.latest_round.analise.model, 'gemini-helium-xhigh');
     assert.equal(pollB.latest_round.analise.passed, false);
     assert.equal(pollB.latest_round.analise.verdict, 'fixed');
     assert.equal(pollB.latest_round.analise.fixApplied, true);
+    assert.equal(pollB.latest_round.analise.subagentConversationId, 'sub_analise_2');
     assert.match(pollB.latest_round.analise.fixSummary, /corrigido/);
-    assert.ok(pollB.latest_round.analise.conversationId);
-    assert.ok(pollB.latest_round.analise.fixConversationId);
-    assert.ok(pollB.latest_round.diff_preview.includes('fixed_by_analise'), 'Diff must be recaptured after /analise-fix');
+    assert.ok(pollB.latest_round.diff_preview.includes('fixed_by_analise'), 'Diff must reflect in-session fix');
 
-    // Case C: Safe stop while /analise sub-session is running cancels the /analise conversation remotely
+    // Case B2: Must findings without explicit "corrigido" in master response must NOT claim fixApplied=true
+    const unfixedCycle = store.getCycle(startB.cycle_id);
+    const unfixedRes = await executor._runPostSessionAnalise(
+      unfixedCycle,
+      unfixedCycle.rounds[0],
+      { backend: 'conversation', stopped: false, stopping: false },
+      'Done without reporting any fix.',
+    );
+    assert.equal(unfixedRes.analise.passed, false);
+    assert.equal(unfixedRes.analise.fixApplied, false);
+    assert.equal(unfixedRes.analise.verdict, 'findings');
+    assert.equal(unfixedRes.analise.subagentConversationId, 'sub_analise_2');
+
+    // Case C: Safe stop while master session is running cancels the master conversation remotely
     createdReqs.length = 0;
     cancelReqs.length = 0;
-    analiseMode = 'hold_analise';
+    analiseMode = 'hold_master';
     const startC = (
       await mcp.callTool('start_cycle', {
-        title: 'Stop during analise',
+        title: 'Stop during master',
         repo: path.basename(repo),
-        plan: 'Edit app.js then stop during analise.',
+        plan: 'Edit app.js then stop during master.',
         executor: 'helium-high',
       })
     ).structuredContent;
 
-    // Wait until /analise sub-session is created and registered
     const deadline = Date.now() + 5000;
-    while (createdReqs.length < 2 && Date.now() < deadline) {
+    while (createdReqs.length < 1 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 30));
     }
-    assert.equal(createdReqs.length, 2);
-    const analiseConvId = store.getCycle(startC.cycle_id).conversationId;
+    assert.equal(createdReqs.length, 1);
+    const masterConvId = store.getCycle(startC.cycle_id).conversationId;
     const stopRes = (await mcp.callTool('control_cycle', { cycle_id: startC.cycle_id, action: 'stop' })).structuredContent;
     assert.equal(stopRes.ok, true);
     const afterStop = await executor.waitForCycle(startC.cycle_id, 5);
     assert.equal(afterStop.status, 'stopped');
-    assert.ok(cancelReqs.includes(analiseConvId), 'Stop must remotely cancel active /analise sub-session');
+    assert.ok(cancelReqs.includes(masterConvId), 'Stop must remotely cancel active master conversation');
   } finally {
     executor.shutdown();
     await new Promise((r) => mockLs.close(r));
@@ -2216,7 +2402,7 @@ test('14. /analise regressions: build.mjs & UTF-8 filenames in patch, prompt foo
     });
     assert.ok(pFix.includes('NÃO faça git commit nem git push'), 'buildAnaliseFixPrompt must preserve no-commit rule');
 
-    // 5. CLI backend with autoAnalise=true restores primary conversationId so startFix resumes implementer (not /analise)
+    // 5. CLI backend with autoAnalise=true stays on single master session and preserves primary conversationId
     const cliMockPath = path.join(tmp, 'mock-agy-analise.mjs');
     const cliLogPath = path.join(tmp, 'cli-calls.jsonl');
     fs.writeFileSync(
@@ -2226,18 +2412,11 @@ import path from 'node:path';
 const args = process.argv.slice(2);
 const convIdx = args.indexOf('--conversation');
 const resumeId = convIdx >= 0 ? args[convIdx + 1] : null;
-const pIdx = args.indexOf('-p');
-const prompt = pIdx >= 0 ? args[pIdx + 1] : '';
-const isAnalise = prompt.startsWith('/analise');
-const cid = resumeId || (isAnalise ? 'conv_cli_analise_ro' : 'conv_cli_main_impl');
-fs.appendFileSync(${JSON.stringify(cliLogPath)}, JSON.stringify({ isAnalise, resumeId, cid }) + '\\n');
+const cid = resumeId || 'conv_cli_main_impl';
+fs.appendFileSync(${JSON.stringify(cliLogPath)}, JSON.stringify({ resumeId, cid }) + '\\n');
 console.log(JSON.stringify({ event: 'init', conversation_id: cid, init: { model: 'mock' } }));
-if (isAnalise) {
-  console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'APROVADO — 0 pontos\\nTudo OK.' } }));
-} else {
-  fs.writeFileSync(path.join(process.cwd(), 'app.js'), 'export const v = ' + (resumeId ? 2 : 1) + ';\\n', 'utf8');
-  console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'Impl done ' + cid } }));
-}
+fs.writeFileSync(path.join(process.cwd(), 'app.js'), 'export const v = ' + (resumeId ? 2 : 1) + ';\\n', 'utf8');
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'Impl done ' + cid + '\\n/analise: APROVADO — 0 pontos' } }));
 `,
       'utf8',
     );
@@ -2268,9 +2447,10 @@ if (isAnalise) {
     const poll1 = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
     assert.equal(poll1.status, 'awaiting_review');
     assert.equal(poll1.latest_round.analise.verdict, 'approved');
-    assert.equal(poll1.conversation_id, 'conv_cli_main_impl', 'Must restore primary conversationId after /analise');
+    assert.equal(poll1.latest_round.analise.mode, 'in_session_subagent');
+    assert.equal(poll1.conversation_id, 'conv_cli_main_impl', 'Must keep primary conversationId under single-session policy');
 
-    // Carbon requests changes -> CLI startFix must resume conv_cli_main_impl, NOT conv_cli_analise_ro
+    // Carbon requests changes -> CLI startFix must resume conv_cli_main_impl
     await mcp.callTool('submit_review', {
       cycle_id: started.cycle_id,
       verdict: 'changes_requested',
@@ -2284,8 +2464,8 @@ if (isAnalise) {
       .trim()
       .split(/\r?\n/)
       .map((l) => JSON.parse(l));
-    assert.equal(calls.length, 4, 'Expected round1 impl + analise + round2 fix + analise');
-    assert.equal(calls[2].resumeId, 'conv_cli_main_impl', 'Round 2 fix must resume main implementer session, not read-only /analise');
+    assert.equal(calls.length, 2, 'Expected single CLI invocation per round (round1 impl + round2 fix)');
+    assert.equal(calls[1].resumeId, 'conv_cli_main_impl', 'Round 2 fix must resume main implementer session');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
@@ -2398,7 +2578,11 @@ test('15. parent conversation waits for active child subagents before settledIdl
           const pLogFile = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
           fs.appendFileSync(
             pLogFile,
-            JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Parent finished with child subagent result.' }) + '\n',
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              content: 'Parent finished with child subagent result.\n/analise: APROVADO — 0 pontos',
+            }) + '\n',
             'utf8',
           );
           parentSettledAfterWakeup = true;
@@ -2406,8 +2590,15 @@ test('15. parent conversation waits for active child subagents before settledIdl
           res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_RUNNING' } }));
           return;
         }
+        // Polls 8..9: RUN_STATE_IDLE with notFullyIdle=true -> must NOT settle prematurely
+        analisePolls += 1;
+        if (parentPolls <= 9) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE', notFullyIdle: true } }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE', summary: 'Parent done' } }));
+        res.end(JSON.stringify({ id: cid, state: { runState: 'RUN_STATE_IDLE', notFullyIdle: false, summary: 'Parent done' } }));
         return;
       }
       if (cid === analiseId) {
@@ -2553,8 +2744,8 @@ test('15. parent conversation waits for active child subagents before settledIdl
       polled.latest_round.response.includes('Parent finished with child subagent result.'),
       'Final response must come from parent after child completed',
     );
-    assert.equal(polled.latest_round.analise?.verdict, 'approved', '/analise sub-session must finish cleanly after notFullyIdle clears');
-    assert.ok(analisePolls >= 3, `Expected >=3 /analise polls waiting on notFullyIdle, got ${analisePolls}`);
+    assert.equal(polled.latest_round.analise?.verdict, 'approved', 'In-session /analise must be extracted cleanly after notFullyIdle clears');
+    assert.ok(analisePolls >= 3, `Expected >=3 parent polls waiting on notFullyIdle, got ${analisePolls}`);
   } finally {
     process.env.AGY_ORCHESTRATOR_CONFIG = prevCfgEnv;
     process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = prevAutoEnv;
@@ -4250,6 +4441,9 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
   initGitRepo(repo);
 
   // 1. Unit checks for TRANSLATION_EXECUTOR_ALIASES, isClaudeTranslationModel, isTranslationCycle, resolveCycleExecutorModel
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['helium-high'], 'gemini-helium-high');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['neon-high'], 'gemini-4-neon-high');
+  assert.equal(TRANSLATION_EXECUTOR_ALIASES['carbon-high'], 'gemini-4-carbon-high');
   assert.equal(TRANSLATION_EXECUTOR_ALIASES.opus, 'claude-opus-5-5-high');
   assert.equal(TRANSLATION_EXECUTOR_ALIASES['opus-high'], 'claude-opus-5-5-high');
   assert.equal(TRANSLATION_EXECUTOR_ALIASES['opus-medium'], 'claude-opus-5-5-medium');
@@ -4308,6 +4502,8 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
   assert.equal(nextQuotaFallbackModel('claude-sonnet-5-5-low'), 'gemini-4-neon-high');
   assert.equal(nextQuotaFallbackModel('gemini-4-neon-high'), null);
   assert.equal(nextQuotaFallbackModel('gemini-4-neon-high', { fromClaudeFallback: true }), 'gemini-helium-high');
+  assert.equal(nextQuotaFallbackModel('gemini-helium-high'), null);
+  assert.equal(nextQuotaFallbackModel('gemini-helium-high', { fromClaudeFallback: true }), null);
   for (const quotaMsg of [
     '429 RESOURCE_EXHAUSTED: quota exceeded',
     'rate_limit_exceeded',
@@ -4331,7 +4527,7 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
   // 2. Mock LS HTTP 429 cascade: opus -> sonnet -> neon-high + /analise strictly on gemini-4-neon-high
   const createdReqs = [];
   let convSeq = 0;
-  let scenarioMode = 'http429'; // 'http429' | 'state_0step' | 'state_1step' | 'state_gt1step' | 'analise_fix_429'
+  let scenarioMode = 'http429'; // 'http429' | 'state_0step' | 'state_1step' | 'state_gt1step' | 'analise_in_session_fix'
   const mockLs = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -4348,26 +4544,21 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
         res.end(JSON.stringify({ error: 'RESOURCE_EXHAUSTED: quota exceeded' }));
         return;
       }
-      if (scenarioMode === 'state_0step' && body.model === 'gemini-4-neon-high' && !isAnalise) {
+      if (scenarioMode === 'state_0step' && body.model === 'gemini-4-neon-high') {
         res.writeHead(429, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'too_many_requests: capacity limit' }));
-        return;
-      }
-      if (scenarioMode === 'analise_fix_429' && isAnaliseFix && body.model === 'claude-opus-5-5-high') {
-        res.writeHead(429, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'rate_limit_exceeded' }));
         return;
       }
       convSeq += 1;
       const id = `conv_tr_${convSeq}`;
       const logDir = path.join(brainDir, id, '.system_generated', 'logs');
       fs.mkdirSync(logDir, { recursive: true });
-      const failState0Step = scenarioMode === 'state_0step' && !isAnalise && body.model === 'claude-sonnet-5-5-high';
-      const failState1Step = scenarioMode === 'state_1step' && !isAnalise && body.model === 'claude-opus-5-5-high';
-      const failStateGt1Step = scenarioMode === 'state_gt1step' && !isAnalise && body.model === 'claude-opus-5-5-high';
+      const failState0Step = scenarioMode === 'state_0step' && body.model === 'claude-sonnet-5-5-high';
+      const failState1Step = scenarioMode === 'state_1step' && body.model === 'claude-opus-5-5-high';
+      const failStateGt1Step = scenarioMode === 'state_gt1step' && body.model === 'claude-opus-5-5-high';
       const failWithState = failState0Step || failState1Step || failStateGt1Step;
 
-      if (!isAnalise && !failWithState) {
+      if (!failWithState) {
         fs.writeFileSync(path.join(repo, 'scene_01.txt'), `Translated scene line (${body.model})\n`, 'utf8');
       }
       let transcriptText = '';
@@ -4386,13 +4577,29 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
             tool_calls: [{ name: 'read_file' }, { name: 'edit_file' }],
           }) + '\n';
       } else if (!failState0Step) {
-        const content = isAnalise
-          ? scenarioMode === 'analise_fix_429'
-            ? 'Qualidade\n1. Must: ajustar pontuação em scene_01.txt:1'
-            : 'APROVADO — 0 pontos\nConferido scene_01.txt.'
-          : isAnaliseFix
-            ? `Fixed scene_01 via ${body.model}.`
-            : `Translated scene_01 via ${body.model}.`;
+        let content = `Translated scene_01 via ${body.model}.\n/analise: APROVADO — 0 pontos`;
+        if (scenarioMode === 'analise_in_session_fix') {
+          const subDir = path.join(brainDir, id, '.system_generated', 'subagents');
+          fs.mkdirSync(subDir, { recursive: true });
+          const subId = `sub_tr_fix_${convSeq}`;
+          fs.writeFileSync(
+            path.join(subDir, `${subId}.json`),
+            JSON.stringify({ conversationId: subId, subagentDescriptor: { role: 'Clean Code Reviewer', typeName: 'research' }, state: 'SUBAGENT_STATE_ALIVE' }),
+            'utf8',
+          );
+          const subLogDir = path.join(brainDir, subId, '.system_generated', 'logs');
+          fs.mkdirSync(subLogDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(subLogDir, 'transcript.jsonl'),
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              content: '## Qualidade\n1. Must: ajustar pontuação em scene_01.txt:1',
+            }) + '\n',
+            'utf8',
+          );
+          content = `Fixed scene_01 via ${body.model}.\n/analise:\n- scene_01.txt:1: corrigido (pontuação)`;
+        }
         transcriptText =
           JSON.stringify({
             type: 'PLANNER_RESPONSE',
@@ -4550,9 +4757,10 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
     );
     assert.deepEqual(
       createdReqs.map((r) => r.model),
-      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high', 'gemini-4-neon-high'],
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high'],
     );
-    assert.ok(createdReqs[3].title.includes('/analise'), '/analise must run strictly on gemini-4-neon-high');
+    assert.equal(polled.latest_round.analise?.mode, 'in_session_subagent');
+    assert.equal(polled.latest_round.analise?.model, 'gemini-4-neon-high');
 
     // Approve cycle #1 before running stateError + 4th-hop fallback test on same repo
     const revOk = await mcp.callTool('submit_review', {
@@ -4561,6 +4769,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
       summary: 'Fallback translation + /analise ok',
     });
     assert.equal(revOk.structuredContent.status, 'approved');
+    assert.match(revOk.structuredContent.next_action, /continue the Plan -> start_cycle -> poll_cycle -> submit_review loop/i);
 
     // 2b. Polling stateError on zero-step Claude session cascades sonnet -> neon-high (429) -> helium-high
     scenarioMode = 'state_0step';
@@ -4624,8 +4833,8 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
     assert.equal(gt1Polled.executor_model, 'claude-opus-5-5-high');
     assert.match(gt1Polled.latest_round.error || '', /rate_limit_exceeded/);
 
-    // 2e. Quota 429 on /analise-fix cascades opus -> sonnet and finishes fixed
-    scenarioMode = 'analise_fix_429';
+    // 2e. In-session /analise Must finding fixed inside single master session (no extra /analise or /analise-fix CreateConversation)
+    scenarioMode = 'analise_in_session_fix';
     const reqsBeforeAnaliseFix = createdReqs.length;
     const analiseFixStarted = await mcp.callTool('start_cycle', {
       title: 'gametrans scene_05 (ZH -> EN)',
@@ -4639,18 +4848,16 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
       await mcp.callTool('poll_cycle', { cycle_id: analiseFixStarted.structuredContent.cycle_id, wait_seconds: 10 })
     ).structuredContent;
     assert.equal(analiseFixPolled.status, 'awaiting_review');
-    assert.equal(analiseFixPolled.executor_model, 'claude-sonnet-5-5-high');
+    assert.equal(analiseFixPolled.executor_model, 'claude-opus-5-5-high');
+    assert.equal(analiseFixPolled.latest_round.analise?.mode, 'in_session_subagent');
+    assert.equal(analiseFixPolled.latest_round.analise?.model, 'claude-opus-5-5-high');
     assert.equal(analiseFixPolled.latest_round.analise?.verdict, 'fixed');
     assert.equal(analiseFixPolled.latest_round.analise?.fixApplied, true);
-    const analiseFixReqs = createdReqs.slice(reqsBeforeAnaliseFix).filter((r) => r.title.includes('/analise-fix'));
-    assert.deepEqual(
-      analiseFixReqs.map((r) => r.model),
-      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high'],
-    );
+    assert.equal(createdReqs.slice(reqsBeforeAnaliseFix).length, 1, 'Expected single master session CreateConversation');
     await mcp.callTool('submit_review', {
       cycle_id: analiseFixStarted.structuredContent.cycle_id,
       verdict: 'approved',
-      summary: '/analise-fix 429 fallback ok',
+      summary: 'in-session /analise fix ok',
     });
 
     // 3. Verify CLI quota fallback (implement: opus -> sonnet -> neon-high, plus fix-round full-prompt fallback without stale --conversation)
@@ -4870,26 +5077,45 @@ test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing
       ];
 
       const isClaudeSilent =
-        (mode === 'silent_ls' && !isAnalise && body.model.startsWith('claude-')) ||
-        (mode === 'analise_fix_silent' && isAnaliseFix && body.model.startsWith('claude-'));
+        (mode === 'silent_ls' && body.model.startsWith('claude-')) ||
+        (mode === 'analise_fix_silent' && body.model.startsWith('claude-'));
       const isTranscriptErr =
-        mode === 'transcript_err' && !isAnalise && body.model === 'claude-opus-5-5-high';
-      const isNonClaudeEmpty = mode === 'non_claude_empty' && !isAnalise && body.model === 'gemini-4-neon-high';
+        mode === 'transcript_err' && body.model === 'claude-opus-5-5-high';
+      const isNonClaudeEmpty = mode === 'non_claude_empty' && body.model === 'gemini-4-neon-high';
 
       if (isTranscriptErr) {
         headerLines.push(
           JSON.stringify({ step_index: 2, type: 'ERROR', error: { message: '429 rate_limit_exceeded in transcript' } }),
         );
       } else if (!isClaudeSilent && !isNonClaudeEmpty) {
-        if (!isAnalise) {
-          fs.writeFileSync(path.join(repo, 'scene_silent.txt'), `Translated by ${body.model}\n`, 'utf8');
+        fs.writeFileSync(path.join(repo, 'scene_silent.txt'), `Translated by ${body.model}\n`, 'utf8');
+        if (mode === 'silent_ls' || mode === 'analise_fix_silent') {
+          const subDir = path.join(brainDir, id, '.system_generated', 'subagents');
+          fs.mkdirSync(subDir, { recursive: true });
+          const subId = `sub_silent_${seq}`;
+          fs.writeFileSync(
+            path.join(subDir, `${subId}.json`),
+            JSON.stringify({ conversationId: subId, subagentDescriptor: { role: 'Clean Code Reviewer', typeName: 'research' }, state: 'SUBAGENT_STATE_ALIVE' }),
+            'utf8',
+          );
+          const subLogDir = path.join(brainDir, subId, '.system_generated', 'logs');
+          fs.mkdirSync(subLogDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(subLogDir, 'transcript.jsonl'),
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              content:
+                mode === 'analise_fix_silent'
+                  ? 'Qualidade\n1. Must: ajustar scene_silent.txt:1'
+                  : 'APROVADO — 0 pontos\nConferido scene_silent.txt.',
+            }) + '\n',
+            'utf8',
+          );
         }
-        const content = isAnalise
-          ? mode === 'analise_fix_silent'
-            ? 'Qualidade\n1. Must: ajustar scene_silent.txt:1'
-            : 'APROVADO — 0 pontos\nConferido scene_silent.txt.'
-          : isAnaliseFix
-            ? `Analise-fix completed by ${body.model}`
+        const content =
+          mode === 'analise_fix_silent'
+            ? `Completed by ${body.model}.\n/analise:\n- scene_silent.txt:1: corrigido`
             : `Completed by ${body.model}`;
         headerLines.push(
           JSON.stringify({
@@ -4976,9 +5202,11 @@ test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing
     assert.equal(p1.latest_round.response, 'Completed by gemini-4-neon-high');
     assert.doesNotMatch(p1.latest_round.response, /You are executing/);
     assert.equal(p1.latest_round.analise?.verdict, 'approved');
+    assert.equal(p1.latest_round.analise?.mode, 'in_session_subagent');
+    assert.equal(p1.latest_round.analise?.model, 'gemini-4-neon-high');
     assert.deepEqual(
       createdReqs.map((r) => r.model),
-      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high', 'gemini-4-neon-high'],
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high'],
     );
     assert.equal(JSON.parse(fs.readFileSync(syncRouterPath, 'utf8')).claudeQuotaExhausted, true);
     await mcp.callTool('submit_review', { cycle_id: p1.cycle_id, verdict: 'approved', summary: 'Silent fallback ok' });
@@ -5002,7 +5230,7 @@ test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing
     );
     await mcp.callTool('submit_review', { cycle_id: p2.cycle_id, verdict: 'approved', summary: 'Transcript error fallback ok' });
 
-    // 3c. /analise-fix silent 0-step exit on opus -> sonnet -> neon-high
+    // 3c. Single master session silent 0-step exit cascades opus -> sonnet -> neon-high and records in-session /analise fix
     mode = 'analise_fix_silent';
     const reqsBefore3c = createdReqs.length;
     const s3 = await mcp.callTool('start_cycle', {
@@ -5015,13 +5243,15 @@ test('24. Silent 0-step Antigravity LS/CLI Claude exits, transcriptError parsing
     const p3 = (await mcp.callTool('poll_cycle', { cycle_id: s3.structuredContent.cycle_id, wait_seconds: 10 })).structuredContent;
     assert.equal(p3.status, 'awaiting_review');
     assert.equal(p3.executor_model, 'gemini-4-neon-high');
+    assert.equal(p3.latest_round.analise?.mode, 'in_session_subagent');
+    assert.equal(p3.latest_round.analise?.model, 'gemini-4-neon-high');
     assert.equal(p3.latest_round.analise?.verdict, 'fixed');
-    assert.equal(p3.latest_round.analise?.fixSummary, 'Analise-fix completed by gemini-4-neon-high');
-    const fixModels3c = createdReqs
-      .slice(reqsBefore3c)
-      .filter((r) => r.title.includes('/analise-fix'))
-      .map((r) => r.model);
-    assert.deepEqual(fixModels3c, ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high']);
+    assert.equal(p3.latest_round.analise?.fixApplied, true);
+    assert.match(p3.latest_round.analise?.fixSummary || '', /corrigido/);
+    assert.deepEqual(
+      createdReqs.slice(reqsBefore3c).map((r) => r.model),
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high'],
+    );
     await mcp.callTool('submit_review', { cycle_id: p3.cycle_id, verdict: 'approved', summary: 'analise-fix silent fallback ok' });
 
     // 3d. Non-Claude 0-step idle MUST NOT echo st.summary ("You are executing...") as response

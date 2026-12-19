@@ -7,11 +7,12 @@ import {
   isClaudeTranslationModel,
   isPidAlive,
   readLsBridge,
+  resolveCycleExecutorModel,
   resolveLiveCycleDefaults,
   resolveProjectIdForRepo,
   stripBom,
 } from './config.mjs';
-import { getAnaliseSnapshot, getGitSnapshot, redactSecrets } from './workspace.mjs';
+import { getGitSnapshot, redactSecrets } from './workspace.mjs';
 import { appendToolkitActivity, writeJsonAtomic } from './store.mjs';
 
 export const CLAUDE_QUOTA_ERROR_RE =
@@ -32,7 +33,7 @@ export function nextQuotaFallbackModel(modelId, { fromClaudeFallback = false } =
 }
 
 const MAX_PROMPT_CHARS = 24_000;
-const ANALISE_MODEL = 'gemini-4-neon-high';
+const ANALISE_MODEL = 'gemini-helium-xhigh';
 const ANALISE_APPROVED_RE = /APROVADO\s*(?:—|–|-|:)?\s*0\s*pontos/i;
 const LANG_GUIDE_RULES = [
   [/\.rs$/i, 'rust.md'],
@@ -160,10 +161,89 @@ function clipPrompt(text) {
   return s.slice(0, MAX_PROMPT_CHARS) + '\n\n[Prompt truncated at 24,000 chars]';
 }
 
-function buildImplementPrompt(cycle) {
+export function resolveCycleAutoAnalise(cycle, config) {
+  return (cycle?.autoAnalise !== undefined ? cycle.autoAnalise : resolveLiveCycleDefaults(config).autoAnalise) !== false;
+}
+
+function buildInSessionAnaliseBlock() {
+  return (
+    `\n\nMandatory In-Session /analise Subagent Gate (Single-Session Policy — Same Model & Effort):\n` +
+    `After implementing and running initial build/tests, whenever files were modified or created in the repository, before finishing this master session:\n` +
+    `1. Materialize the clean diff (\`git diff HEAD\` plus relevant untracked new files, excluding lockfiles/\`target\`/\`build\`/\`dist\`/\`node_modules\`) to \`<Artifact Directory Path>/scratch/analise-diff.patch\`.\n` +
+    `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
+    `3. Receive the subagent findings back inside THIS master session: if it returns \`APROVADO — 0 pontos\`, proceed to the final summary; otherwise inspect and fix ALL confirmed findings directly in this master session (single anti-loop pass — do NOT re-run \`/analise\` on the fix) and re-run builds/tests synchronously after the last edit.\n` +
+    `4. Include in the final summary a \`/analise:\` line/section with \`APROVADO — 0 pontos\` or 1 line per finding (\`corrigido\`, \`falso (<motivo>)\`, \`não corrigido (<motivo>)\`).`
+  );
+}
+
+function readSubagentReport(brainDir, subId) {
+  const logsDir = path.join(brainDir, String(subId), '.system_generated', 'logs');
+  const compactPath = path.join(logsDir, 'transcript.jsonl');
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  const targetPath = fs.existsSync(fullPath) ? fullPath : compactPath;
+  if (!fs.existsSync(targetPath)) return { report: '', mtimeMs: 0 };
+  let lastSentMessage = '';
+  let lastText = '';
+  let finalResponse = '';
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(targetPath).mtimeMs || 0;
+    const lines = fs.readFileSync(targetPath, 'utf8').split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (obj?.type !== 'PLANNER_RESPONSE') continue;
+      const statusUpper = String(obj.status || '').toUpperCase();
+      if (statusUpper === 'ERROR' || statusUpper === 'FAILED') continue;
+      const tcs = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+      for (const tc of tcs) {
+        if ((tc?.name || tc?.tool_name) !== 'send_message') continue;
+        let args = tc?.args ?? tc?.arguments ?? tc?.input;
+        if (typeof args === 'string') {
+          try {
+            args = JSON.parse(args);
+          } catch {
+            args = null;
+          }
+        }
+        const msg = args?.Message ?? args?.message;
+        if (typeof msg === 'string' && msg.trim()) {
+          lastSentMessage = msg.trim();
+        }
+      }
+      if (typeof obj.content === 'string' && obj.content.trim()) {
+        lastText = obj.content.trim();
+        if (tcs.length === 0) finalResponse = lastText;
+      }
+    }
+  } catch {
+    return { report: '', mtimeMs: 0 };
+  }
+  return { report: lastSentMessage || finalResponse || lastText, mtimeMs };
+}
+
+function extractMainAnaliseSection(mainResponse) {
+  const raw = String(mainResponse || '').trim();
+  if (!raw) return { section: '', fixSummary: '' };
+  const headingRe = /(?:^|\n)[ \t]*#{1,4}[ \t]+\/?analise\b[^\n]*\n([\s\S]*?)(?=\n#{1,4}[ \t]+|$)/i;
+  const lineRe =
+    /(?:^|\n)[ \t]*(?:[-*][ \t]+)?(?:\*\*|`)?\/analise(?::(?:\*\*|`)|(?:\*\*|`)?[ \t]*:)[ \t]*([\s\S]*?)(?=\n#{1,4}[ \t]+|\n[ \t]*(?:[-*][ \t]+)?(?:\*\*|`)?(?:arquivos|files|testes|tests|riscos|risks|resumo|summary|verificação|verification)(?::(?:\*\*|`)|(?:\*\*|`)?[ \t]*:)|$)/i;
+  const headingMatch = raw.match(headingRe);
+  const lineMatch = headingMatch ? null : raw.match(lineRe);
+  const section = (headingMatch?.[0] || lineMatch?.[0] || '').trim();
+  const body = (headingMatch?.[1] || lineMatch?.[1] || '').trim();
+  return { section, fixSummary: body || section };
+}
+
+function buildImplementPrompt(cycle, { autoAnalise = true } = {}) {
   const criteria = cycle.acceptanceCriteria.length
     ? `\n\nAcceptance Criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
     : '';
+  const analiseBlock = autoAnalise ? buildInSessionAnaliseBlock() : '';
   return clipPrompt(
     `You are executing an implementation plan authored by Carbon (architect/reviewer) in repository "${cycle.repoName}" (${cycle.repo}).\n` +
       `Task: ${cycle.title}\n\n` +
@@ -171,18 +251,21 @@ function buildImplementPrompt(cycle) {
       `Instructions:\n` +
       `- Implement the plan cleanly in "${cycle.repo}".\n` +
       `- Run relevant build/tests to verify your changes.\n` +
+      `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
       `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
       `- Do NOT push to remote.\n` +
-      `- End with a concise summary of changed files, test results, and any remaining risk so Carbon can review your work.`,
+      `- End with a concise summary of changed files, test results, and any remaining risk so Carbon can review your work.` +
+      analiseBlock,
   );
 }
 
-function buildFixPrompt(cycle, review, isResume) {
+function buildFixPrompt(cycle, review, isResume, { autoAnalise = true } = {}) {
   const latestRound = cycle.rounds[cycle.rounds.length - 1];
   const prevDiffBlock = !isResume && latestRound?.diffStat ? `\n\nPrevious Round Diff Stat:\n${latestRound.diffStat}` : '';
   const header = isResume
     ? `Carbon reviewed your previous round (#${cycle.iteration}) and requested fixes.`
     : `You are continuing task "${cycle.title}" in repository "${cycle.repoName}" (${cycle.repo}). Carbon reviewed round #${cycle.iteration} and requested fixes.\n\nOriginal Plan:\n${cycle.plan}${prevDiffBlock}`;
+  const analiseBlock = autoAnalise ? buildInSessionAnaliseBlock() : '';
   return clipPrompt(
     `${header}\n\n` +
       `Review Verdict: ${review.verdict}\n` +
@@ -191,9 +274,11 @@ function buildFixPrompt(cycle, review, isResume) {
       `Instructions:\n` +
       `- Fix every confirmed issue above cleanly in "${cycle.repo}".\n` +
       `- Re-run relevant build/tests to verify.\n` +
+      `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
       `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
       `- Do NOT push to remote.\n` +
-      `- End with a concise summary of fixes and verification results.`,
+      `- End with a concise summary of fixes and verification results.` +
+      analiseBlock,
   );
 }
 
@@ -510,6 +595,8 @@ function processTranscriptLine(line, state) {
     return;
   }
   if (obj?.type !== 'PLANNER_RESPONSE') return;
+  const statusUpper = String(obj.status || '').toUpperCase();
+  if (statusUpper === 'ERROR' || statusUpper === 'FAILED') return;
   // A subsequent healthy PLANNER_RESPONSE indicates the session continued past any earlier transient error.
   state.transcriptError = '';
   const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
@@ -720,7 +807,7 @@ export class LoopExecutor extends EventEmitter {
   startImplementation(cycleId) {
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
-    const prompt = buildImplementPrompt(cycle);
+    const prompt = buildImplementPrompt(cycle, { autoAnalise: resolveCycleAutoAnalise(cycle, this.config) });
     return this._launchRound(cycle, { kind: 'implement', prompt, resume: false });
   }
 
@@ -736,8 +823,9 @@ export class LoopExecutor extends EventEmitter {
     }
     const useConversationApi = this.hasConversationService();
     const resume = !useConversationApi && Boolean(cycle.conversationId);
-    const prompt = buildFixPrompt(cycle, review, resume);
-    const fallbackPrompt = resume ? buildFixPrompt(cycle, review, false) : prompt;
+    const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
+    const prompt = buildFixPrompt(cycle, review, resume, { autoAnalise });
+    const fallbackPrompt = resume ? buildFixPrompt(cycle, review, false, { autoAnalise }) : prompt;
     return this._launchRound(cycle, { kind: 'fix', prompt, fallbackPrompt, resume });
   }
 
@@ -751,6 +839,13 @@ export class LoopExecutor extends EventEmitter {
       throw new Error(`Cycle ${cycle.id} is already running.`);
     }
 
+    if (!cycle.executorModel || cycle.executorModel === 'auto') {
+      cycle.executorModel = resolveCycleExecutorModel({
+        executor: 'auto',
+        title: cycle.title,
+        plan: cycle.plan,
+      });
+    }
     const round = this.store.beginRound(cycle.id, {
       kind,
       prompt,
@@ -1455,7 +1550,7 @@ export class LoopExecutor extends EventEmitter {
                   }
                   const summary = outcome.response || 'Antigravity session completed.';
                   this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
-                  const post = await this._runPostSessionAnalise(cycle, round, runState);
+                  const post = await this._runPostSessionAnalise(cycle, round, runState, summary);
                   if (post.cancelled || runState.stopped || runState.stopping || runState.finalizing) {
                     settleAttempt({ done: true });
                     return;
@@ -1782,7 +1877,7 @@ export class LoopExecutor extends EventEmitter {
         !(exitCode !== 0 && !res) &&
         !silentClaudeEmptyTurn;
       if (mainSucceeded) {
-        const post = await this._runPostSessionAnalise(cycle, round, runState);
+        const post = await this._runPostSessionAnalise(cycle, round, runState, responseText);
         if (post.cancelled || runState.stopped) {
           await finalize(exitCode, spawnError);
           return;
@@ -1874,625 +1969,144 @@ export class LoopExecutor extends EventEmitter {
     };
   }
 
-  async _runConversationSubSession({
-    cycle,
-    round,
-    runState,
-    title,
-    model,
-    prompt,
-    tags,
-    startedAsClaude: startedAsClaudeOpt = false,
-  }) {
-    let activeModel = model;
-    const startedAsClaude = Boolean(startedAsClaudeOpt || isClaudeTranslationModel(activeModel));
-    const triedModels = new Set([activeModel]);
-
-    while (true) {
-      if (runState.stopped || runState.stopping) {
-        return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
-      }
-      const res = await this._runSingleConversationSubAttempt({
-        cycle,
-        round,
-        runState,
-        title,
-        model: activeModel,
-        prompt,
-        tags,
-        startedAsClaude,
-        triedModels,
-      });
-      if (res?.retryModel) {
-        activeModel = res.retryModel;
-        continue;
-      }
-      return res;
-    }
-  }
-
-  async _runSingleConversationSubAttempt({
-    cycle,
-    round,
-    runState,
-    title,
-    model,
-    prompt,
-    tags,
-    startedAsClaude,
-    triedModels,
-  }) {
-    if (runState.stopped || runState.stopping) {
-      return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
-    }
-    const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap, this.config.homeDir);
-    const body = {
-      title: String(title || '').slice(0, 140),
-      model,
-      tags,
-      prompt: [{ text: prompt }],
-      ...(projectId ? { projectId } : {}),
-    };
-
-    let created;
-    try {
-      created = await this._callConversationApi('CreateConversation', body);
-    } catch (err) {
-      if (!runState.stopped && !runState.stopping) {
-        const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
-          activeModel: model,
-          startedAsClaude,
-          triedModels,
-          errorText: err?.message || String(err),
-          stepCount: 0,
-        });
-        if (nextModel) return { retryModel: nextModel };
-      }
-      return { ok: false, cancelled: Boolean(runState.stopped || runState.stopping), conversationId: null, response: '', error: err?.message || String(err) };
-    }
-
-    const convId = created?.conversation?.id;
-    if (!convId) {
-      return { ok: false, cancelled: false, conversationId: null, response: '', error: 'CreateConversation returned no conversation.id' };
-    }
-
-    if (runState.stopped || runState.stopping) {
-      this.store.setConversationId(cycle.id, convId, round.iteration);
-      void this._cancelRemoteConversation(convId).then((res) => {
-        if (!res.stopped) this._markLingering(runState.rKey, convId);
-      });
-      return { ok: false, cancelled: true, conversationId: convId, response: '', error: 'Stopped.' };
-    }
-
-    runState.conversationId = convId;
-    this.store.setConversationId(cycle.id, convId, round.iteration);
-
-    const idleTimeoutSec = this.config.idleTimeoutSec || this.config.printTimeoutSec || 600;
-    const maxWallTimeoutSec = this.config.maxWallTimeoutSec || Math.max(idleTimeoutSec, 2400);
-    const idleTimeoutMs = idleTimeoutSec * 1000;
-    const maxWallTimeoutMs = maxWallTimeoutSec * 1000;
-    const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
-
-    const sub = {
-      sawRunning: created?.conversation?.state?.runState === 'RUN_STATE_RUNNING',
-      sawCancelling: false,
-      pollStartedAtMs: Date.now(),
-      lastActivityAtMs: Date.now(),
-      lastTranscriptBytes: 0,
-      lastStepCount: 0,
-      consecutivePollErrors: 0,
-      transcriptCache: {},
-      subTracker: { lastChildBusyAtMs: 0, parentBytesAtChildBusy: 0, childBytes: new Map() },
-      inFlight: false,
-      done: false,
-    };
-
-    return await new Promise((resolve) => {
-      const finish = (result) => {
-        if (sub.done) return;
-        sub.done = true;
-        if (runState.pollTimer) {
-          clearInterval(runState.pollTimer);
-          runState.pollTimer = null;
-        }
-        runState.cancelSubSession = null;
-        resolve(result);
-      };
-
-      runState.cancelSubSession = () => finish({ ok: false, cancelled: true, conversationId: convId, response: '', error: 'Stopped.' });
-
-      const pollOnce = async () => {
-        if (sub.done || runState.stopped || runState.stopping || runState.finalizing || sub.inFlight) return;
-        sub.inFlight = true;
-        try {
-          const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
-          if (sub.done || runState.stopped || runState.stopping || runState.finalizing) return;
-
-          sub.consecutivePollErrors = 0;
-          const st = conv?.state || conv?.conversation?.state || {};
-          const rs = String(st.runState || '');
-          const progress = readTranscriptProgress(this.config.brainDir, convId, sub.transcriptCache);
-
-          if (progress.steps.length > sub.lastStepCount || progress.byteLength > sub.lastTranscriptBytes) {
-            sub.lastStepCount = progress.steps.length;
-            sub.lastTranscriptBytes = progress.byteLength;
-            sub.lastActivityAtMs = Date.now();
-          }
-
-          const notFullyIdle = Boolean(st.notFullyIdle);
-          const { hasRunningChild, childProgressed } = await this._inspectChildSubagents(
-            convId,
-            sub.subTracker,
-            progress.byteLength,
-          );
-          if (sub.done || runState.stopped || runState.stopping || runState.finalizing) return;
-          if (notFullyIdle || hasRunningChild || childProgressed) {
-            sub.lastActivityAtMs = Date.now();
-          }
-          if (notFullyIdle || hasRunningChild) {
-            sub.sawRunning = true;
-          }
-
-          const now = Date.now();
-          const elapsed = now - sub.pollStartedAtMs;
-          const childWakeGraceMs = Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
-          const inChildWakeGrace =
-            sub.subTracker.lastChildBusyAtMs > 0 &&
-            now - sub.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
-            progress.byteLength <= sub.subTracker.parentBytesAtChildBusy;
-          const childBlocked = notFullyIdle || hasRunningChild || inChildWakeGrace;
-          const effectiveError = extractStateError(st.error) || progress.transcriptError || '';
-          const settledIdle =
-            rs === 'RUN_STATE_IDLE' &&
-            !childBlocked &&
-            (sub.sawRunning || progress.hasFinalPlanner || Boolean(effectiveError) || elapsed >= minInitialIdleMs);
-
-          if (settledIdle) {
-            const outcome = evaluateConversationIdle({
-              activeModel: model,
-              st,
-              progress,
-              stepCount: sub.lastStepCount,
-              sawCancelling: sub.sawCancelling,
-            });
-            if (outcome.kind === 'error') {
-              const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
-                activeModel: model,
-                startedAsClaude,
-                triedModels,
-                errorText: outcome.error,
-                stepCount: sub.lastStepCount,
-                silentEmpty: outcome.silentEmpty,
-              });
-              if (nextModel) {
-                finish({ retryModel: nextModel });
-                return;
-              }
-              finish({ ok: false, cancelled: false, conversationId: convId, response: outcome.response, error: outcome.error });
-              return;
-            }
-            if (outcome.kind === 'cancelled') {
-              finish({ ok: false, cancelled: true, conversationId: convId, response: outcome.response, error: outcome.error });
-              return;
-            }
-            finish({ ok: true, cancelled: false, conversationId: convId, response: outcome.response, error: null });
-            return;
-          }
-
-          if (rs === 'RUN_STATE_RUNNING') {
-            sub.sawRunning = true;
-          } else if (rs === 'RUN_STATE_CANCELLING') {
-            sub.sawRunning = true;
-            sub.sawCancelling = true;
-          }
-
-          const lastStep = progress.steps[progress.steps.length - 1] || '';
-          const isWaitingOnQueueTool = rs === 'RUN_STATE_RUNNING' && isQueueWaitStep(lastStep);
-          const wallTimedOut = now - sub.pollStartedAtMs > maxWallTimeoutMs;
-          const idleTimedOut = !isWaitingOnQueueTool && now - sub.lastActivityAtMs > idleTimeoutMs;
-          if (wallTimedOut || idleTimedOut) {
-            const cancelRes = await this._cancelRemoteConversation(convId);
-            if (!cancelRes.stopped) this._markLingering(runState.rKey, convId);
-            const reason = wallTimedOut
-              ? `/analise timed out after max wall limit (${maxWallTimeoutSec}s).`
-              : `/analise timed out after ${idleTimeoutSec}s of inactivity.`;
-            finish({ ok: false, cancelled: false, conversationId: convId, response: progress.finalResponse, error: reason });
-            return;
-          }
-        } catch (err) {
-          if (sub.done || runState.stopped || runState.stopping || runState.finalizing) return;
-          sub.consecutivePollErrors += 1;
-          const httpStatus = Number(err?.status) || 0;
-          const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
-          const timedOut =
-            Date.now() - sub.pollStartedAtMs > maxWallTimeoutMs ||
-            Date.now() - sub.lastActivityAtMs > idleTimeoutMs;
-          if (fatalHttp || sub.consecutivePollErrors >= 5 || timedOut) {
-            if (!fatalHttp) {
-              const cancelRes = await this._cancelRemoteConversation(convId);
-              if (!cancelRes.stopped) this._markLingering(runState.rKey, convId);
-            }
-            finish({ ok: false, cancelled: false, conversationId: convId, response: '', error: err?.message || String(err) });
-          }
-        } finally {
-          sub.inFlight = false;
-        }
-      };
-
-      runState.pollTimer = setInterval(() => {
-        void pollOnce();
-      }, this.config.pollIntervalMs || 2000);
-      runState.pollTimer.unref?.();
-      void pollOnce();
-    });
-  }
-
-  async _runCliSubSession({ cycle, round, runState, model, prompt, startedAsClaude: startedAsClaudeOpt = false }) {
-    let activeModel = model;
-    const startedAsClaude = Boolean(startedAsClaudeOpt || isClaudeTranslationModel(activeModel));
-    const triedModels = new Set([activeModel]);
-
-    while (true) {
-      if (runState.stopped) {
-        return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
-      }
-      const res = await this._runSingleCliSubAttempt({ cycle, round, runState, model: activeModel, prompt });
-      if (!res.ok && !res.cancelled) {
-        const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
-          activeModel,
-          startedAsClaude,
-          triedModels,
-          errorText: res.error,
-          stepCount: res.stepCount || 0,
-          silentEmpty: Boolean(res.silentEmpty),
-        });
-        if (nextModel) {
-          activeModel = nextModel;
-          continue;
-        }
-      }
-      return res;
-    }
-  }
-
-  async _runSingleCliSubAttempt({ cycle, round, runState, model, prompt }) {
-    if (runState.stopped) {
-      return { ok: false, cancelled: true, conversationId: null, response: '', error: 'Stopped.' };
-    }
-    const args = [
-      '--model',
-      model,
-      '--mode',
-      this.config.agyMode || 'accept-edits',
-      '--disable-slash-commands',
-      '--output-format',
-      'stream-json',
-      '--print-timeout',
-      `${Math.max(1, Math.round(this.config.printTimeoutSec || 600))}s`,
-      '-p',
-      prompt,
-    ];
-    const binSpec = this.config.agyBin || 'agy';
-    const [exe, ...prefixArgs] = Array.isArray(binSpec) ? binSpec : [binSpec];
-    const finalArgs = [...prefixArgs, ...args];
-
-    return await new Promise((resolve) => {
-      let child;
-      try {
-        child = spawn(exe, finalArgs, {
-          cwd: cycle.repo,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env },
-        });
-      } catch (err) {
-        resolve({ ok: false, cancelled: false, conversationId: null, response: '', error: err?.message || String(err), stepCount: 0 });
-        return;
-      }
-
-      runState.child = child;
-      let stdoutBuf = '';
-      const stderrChunks = [];
-      const textParts = [];
-      let resultObj = null;
-      let convId = null;
-      let stepCount = 0;
-      let settled = false;
-
-      const parseLine = (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        let ev;
-        try {
-          ev = JSON.parse(trimmed);
-        } catch {
-          return;
-        }
-        const cid = ev.conversation_id || ev.init?.conversation_id || ev.step_update?.conversation_id || ev.result?.conversation_id;
-        if (cid && cid !== convId) {
-          convId = String(cid);
-          this.store.setConversationId(cycle.id, convId, round.iteration);
-        }
-        if (ev.event === 'step_update') {
-          if (ev.step_update?.step_type && ev.step_update.step_type !== 'system_message' && ev.step_update.step_type !== 'user_input') {
-            stepCount += 1;
-          }
-          if (ev.step_update?.text_delta) {
-            textParts.push(String(ev.step_update.text_delta));
-          }
-        }
-        if (ev.event === 'result' && ev.result) {
-          resultObj = ev.result;
-        }
-      };
-
-      child.stdout.on('data', (chunk) => {
-        stdoutBuf += chunk.toString('utf8');
-        const lines = stdoutBuf.split(/\r?\n/);
-        stdoutBuf = lines.pop() ?? '';
-        for (const l of lines) parseLine(l);
-      });
-      child.stderr.on('data', (chunk) => {
-        if (stderrChunks.length < 20) stderrChunks.push(chunk.toString('utf8'));
-      });
-
-      const done = (exitCode, spawnErr = null) => {
-        if (settled) return;
-        settled = true;
-        if (stdoutBuf.trim()) parseLine(stdoutBuf);
-        const response = (resultObj?.response || textParts.join('')).trim();
-        if (runState.stopped) {
-          resolve({ ok: false, cancelled: true, conversationId: convId, response, error: 'Stopped by user.', stepCount });
-          return;
-        }
-        if (spawnErr) {
-          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: spawnErr.message, stepCount });
-          return;
-        }
-        if (resultObj && resultObj.status && resultObj.status !== 'SUCCESS') {
-          resolve({ ok: false, cancelled: false, conversationId: convId, response, error: resultObj.error || `agy exited with ${resultObj.status}`, stepCount });
-          return;
-        }
-        if (exitCode !== 0 && !resultObj) {
-          const stderrText = stderrChunks.join('').trim();
-          const silentEmpty = isClaudeTranslationModel(model) && stepCount === 0 && !response && !stderrText;
-          resolve({
-            ok: false,
-            cancelled: false,
-            conversationId: convId,
-            response,
-            error: silentEmpty
-              ? `Claude CLI (${model}) exited with 0 steps and empty response.`
-              : redactSecrets(stderrText || `agy exited with code ${exitCode}`).slice(0, 600),
-            stepCount,
-            silentEmpty,
-          });
-          return;
-        }
-        if (isClaudeTranslationModel(model) && stepCount === 0 && !response) {
-          resolve({
-            ok: false,
-            cancelled: false,
-            conversationId: convId,
-            response,
-            error: `Claude CLI (${model}) exited with 0 steps and empty response.`,
-            stepCount,
-            silentEmpty: true,
-          });
-          return;
-        }
-        resolve({ ok: true, cancelled: false, conversationId: convId, response, error: null, stepCount });
-      };
-
-      child.on('error', (err) => done(1, err));
-      child.on('close', (code) => done(code ?? 1, null));
-    });
-  }
-
-  async _runPostSessionAnalise(cycle, round, runState) {
-    const enabled =
-      (cycle.autoAnalise !== undefined ? cycle.autoAnalise : resolveLiveCycleDefaults(this.config).autoAnalise) !== false;
-    if (!enabled) {
+  async _runPostSessionAnalise(cycle, round, runState, mainResponse = '') {
+    if (!resolveCycleAutoAnalise(cycle, this.config)) {
       return { cancelled: false, analise: null, git: null };
     }
 
-    let git = await getGitSnapshot(cycle.repo).catch(() => ({
+    const startedAt = Date.now();
+    const primaryConvId = round.conversationId || cycle.conversationId || null;
+    const activeModel = round.model || cycle.executorModel || ANALISE_MODEL;
+    const git = await getGitSnapshot(cycle.repo).catch(() => ({
       isGit: false,
       branch: null,
       status: '',
       diffStat: '',
       diff: '',
     }));
-    if (!git.status && !git.diff) {
-      return {
-        cancelled: false,
-        git,
-        analise: { ran: false, skippedReason: 'empty_diff' },
-      };
-    }
 
-    const startedAt = Date.now();
-    const primaryConvId = round.conversationId || cycle.conversationId || null;
-    const restorePrimaryConv = (nextId = primaryConvId) => {
-      if (nextId) {
-        this.store.setConversationId(cycle.id, nextId, round.iteration);
+    // Single-session policy: inspect child subagents spawned by this master session (never open extra CreateConversation/CLI runs)
+    let analiseSub = null;
+    if (this.config.brainDir && primaryConvId) {
+      const subDir = path.join(this.config.brainDir, String(primaryConvId), '.system_generated', 'subagents');
+      if (fs.existsSync(subDir)) {
+        let entries = [];
+        try {
+          entries = fs.readdirSync(subDir);
+        } catch {
+          entries = [];
+        }
+        const descriptors = [];
+        for (const name of entries) {
+          if (!name.endsWith('.json')) continue;
+          try {
+            const parsed = JSON.parse(stripBom(fs.readFileSync(path.join(subDir, name), 'utf8')));
+            if (!parsed || typeof parsed !== 'object') continue;
+            const subId = String(parsed.conversationId || name.slice(0, -5)).trim();
+            if (!subId || subId === String(primaryConvId) || subId.includes('/') || subId.includes('\\') || subId === '..') {
+              continue;
+            }
+            const desc = parsed.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
+            const metaText = [
+              desc.role,
+              desc.title,
+              desc.agentName,
+              desc.name,
+              desc.type,
+              desc.typeName,
+              parsed.role,
+              parsed.title,
+              parsed.agentName,
+              parsed.name,
+              parsed.type,
+              parsed.typeName,
+            ]
+              .filter(Boolean)
+              .join(' ');
+            descriptors.push({
+              subId,
+              state: String(parsed.state || ''),
+              metaMatch: /clean\s*code\s*reviewer|\/analise|\banalise\b|ponytail-review/i.test(metaText),
+            });
+          } catch {
+            // ignore unreadable descriptor
+          }
+        }
+        const nonKilled = descriptors.filter((d) => d.state !== 'SUBAGENT_STATE_KILLED');
+        const candidates = nonKilled.length > 0 ? nonKilled : descriptors;
+        const matches = [];
+        for (const cand of candidates) {
+          const { report: subText, mtimeMs } = readSubagentReport(this.config.brainDir, cand.subId);
+          const contentMatch =
+            ANALISE_APPROVED_RE.test(subText) ||
+            /ponytail-review|fez o que ela pediu|##\s*qualidade|\/analise/i.test(subText);
+          if (cand.metaMatch || contentMatch) {
+            matches.push({ subId: cand.subId, report: subText, mtimeMs, metaMatch: cand.metaMatch });
+          }
+        }
+        matches.sort((a, b) => (Number(b.metaMatch) - Number(a.metaMatch)) || (b.mtimeMs - a.mtimeMs));
+        if (matches.length > 0) {
+          analiseSub = matches[0];
+        }
       }
-    };
-    const snap = await getAnaliseSnapshot(cycle.repo, { maxBytes: 128 * 1024 }).catch(() => ({
-      branch: git.branch,
-      status: git.status,
-      diffStat: git.diffStat,
-      touchedFiles: [],
-      patchText: [git.status, git.diffStat, git.diff].filter(Boolean).join('\n\n'),
-    }));
-
-    const patchPath = path.join(this.store.cyclesDir, `${cycle.id}-r${round.iteration}-analise.patch`);
-    try {
-      fs.mkdirSync(this.store.cyclesDir, { recursive: true });
-      fs.writeFileSync(patchPath, snap.patchText || '', 'utf8');
-    } catch {
-      // non-fatal if patch file cannot be written; diffStat still included in prompt
     }
 
-    const { guides, uiTouched } = detectAnaliseGuides(snap.touchedFiles);
-    this.store.pushLiveStep(cycle.id, round.iteration, 'Running /analise clean-context review (Neon High)…', {
-      forceFlush: true,
-    });
+    const { section: extractedMainAnalise, fixSummary: extractedMainFixSummary } = extractMainAnaliseSection(mainResponse);
+    const subReport = String(analiseSub?.report || '').trim();
+    const analiseSubId = analiseSub?.subId || null;
 
-    if (runState.stopped || runState.stopping) {
-      return { cancelled: true, analise: null, git };
-    }
-
-    const analisePrompt = buildAnalisePrompt({
-      cycle,
-      branch: snap.branch || git.branch,
-      patchPath,
-      diffStat: snap.diffStat || git.diffStat,
-      guides,
-      uiTouched,
-    });
-    const analiseTitle = `[Carbon /analise #${round.iteration}] ${cycle.title}`.slice(0, 140);
-    const reviewRes =
-      runState.backend === 'conversation'
-        ? await this._runConversationSubSession({
-            cycle,
-            round,
-            runState,
-            title: analiseTitle,
-            model: ANALISE_MODEL,
-            prompt: analisePrompt,
-            tags: ['carbon-loop', 'analise', cycle.id],
-          })
-        : await this._runCliSubSession({
-            cycle,
-            round,
-            runState,
-            model: ANALISE_MODEL,
-            prompt: analisePrompt,
-          });
-
-    if (runState.stopped || runState.stopping || reviewRes.cancelled) {
-      return { cancelled: true, analise: null, git };
-    }
-
-    if (!reviewRes.ok) {
-      restorePrimaryConv();
-      this.store.pushLiveStep(cycle.id, round.iteration, `/analise failed: ${reviewRes.error || 'unknown error'}`, {
-        forceFlush: true,
-      });
+    if (!git.status && !git.diff && !analiseSub && !extractedMainAnalise) {
       return {
         cancelled: false,
         git,
-        analise: {
-          ran: true,
-          status: 'failed',
-          passed: false,
-          verdict: 'error',
-          report: reviewRes.response || '',
-          fixApplied: false,
-          fixSummary: '',
-          conversationId: reviewRes.conversationId || null,
-          durationMs: Date.now() - startedAt,
-          error: reviewRes.error || '/analise failed',
-        },
+        analise: { ran: false, mode: 'in_session_subagent', model: activeModel, skippedReason: 'empty_diff' },
       };
     }
 
-    const analiseReport = String(reviewRes.response || '').trim();
-    const passed = ANALISE_APPROVED_RE.test(analiseReport);
-    if (passed) {
-      restorePrimaryConv();
-      this.store.pushLiveStep(cycle.id, round.iteration, '/analise approved (0 findings)', { forceFlush: true });
+    if (subReport || extractedMainAnalise) {
+      const report = subReport || extractedMainAnalise;
+      const passed = subReport ? ANALISE_APPROVED_RE.test(subReport) : ANALISE_APPROVED_RE.test(extractedMainAnalise);
+      const strippedFixText = extractedMainFixSummary.replace(/n[ãa]o\s+corrigido/gi, '');
+      const fixApplied = !passed && Boolean(extractedMainAnalise) && /\bcorrigido\b/i.test(strippedFixText);
+      const verdict = passed ? 'approved' : fixApplied ? 'fixed' : 'findings';
+      this.store.pushLiveStep(
+        cycle.id,
+        round.iteration,
+        passed
+          ? `/analise subagent (${activeModel}): approved (0 findings)`
+          : fixApplied
+            ? `/analise subagent (${activeModel}): findings fixed in master session`
+            : `/analise subagent (${activeModel}): findings reported`,
+        { forceFlush: true },
+      );
       return {
         cancelled: false,
         git,
         analise: {
           ran: true,
+          mode: 'in_session_subagent',
+          model: activeModel,
           status: 'completed',
-          passed: true,
-          verdict: 'approved',
-          report: analiseReport,
-          fixApplied: false,
-          fixSummary: '',
-          conversationId: reviewRes.conversationId || null,
+          passed,
+          verdict,
+          report,
+          fixApplied,
+          fixSummary: fixApplied ? extractedMainFixSummary : '',
+          conversationId: analiseSubId || primaryConvId,
+          subagentConversationId: analiseSubId,
           durationMs: Date.now() - startedAt,
         },
       };
     }
 
-    this.store.pushLiveStep(cycle.id, round.iteration, '/analise found issues — running single /analise-fix pass…', {
-      forceFlush: true,
-    });
-    const fixPrompt = buildAnaliseFixPrompt({ cycle, analiseReport });
-    const fixTitle = `[Carbon /analise-fix #${round.iteration}] ${cycle.title}`.slice(0, 140);
-    const fixModel = round.model || cycle.executorModel || ANALISE_MODEL;
-    const fixRes =
-      runState.backend === 'conversation'
-        ? await this._runConversationSubSession({
-            cycle,
-            round,
-            runState,
-            title: fixTitle,
-            model: fixModel,
-            prompt: fixPrompt,
-            tags: ['carbon-loop', 'analise-fix', cycle.id],
-            startedAsClaude: Boolean(runState.startedAsClaude),
-          })
-        : await this._runCliSubSession({
-            cycle,
-            round,
-            runState,
-            model: fixModel,
-            prompt: fixPrompt,
-            startedAsClaude: Boolean(runState.startedAsClaude),
-          });
-
-    if (runState.stopped || runState.stopping || fixRes.cancelled) {
-      return { cancelled: true, analise: null, git };
-    }
-
-    git = await getGitSnapshot(cycle.repo).catch(() => git);
-
-    if (!fixRes.ok) {
-      restorePrimaryConv();
-      this.store.pushLiveStep(cycle.id, round.iteration, `/analise-fix failed: ${fixRes.error || 'unknown error'}`, {
-        forceFlush: true,
-      });
-      return {
-        cancelled: false,
-        git,
-        analise: {
-          ran: true,
-          status: 'failed',
-          passed: false,
-          verdict: 'fix_failed',
-          report: analiseReport,
-          fixApplied: false,
-          fixSummary: fixRes.response || '',
-          conversationId: reviewRes.conversationId || null,
-          fixConversationId: fixRes.conversationId || null,
-          durationMs: Date.now() - startedAt,
-          error: fixRes.error || '/analise-fix failed',
-        },
-      };
-    }
-
-    restorePrimaryConv(fixRes.conversationId || primaryConvId);
-    this.store.pushLiveStep(cycle.id, round.iteration, '/analise-fix completed', { forceFlush: true });
     return {
       cancelled: false,
       git,
       analise: {
-        ran: true,
-        status: 'completed',
-        passed: false,
-        verdict: 'fixed',
-        report: analiseReport,
-        fixApplied: true,
-        fixSummary: String(fixRes.response || '').trim(),
-        conversationId: reviewRes.conversationId || null,
-        fixConversationId: fixRes.conversationId || null,
-        durationMs: Date.now() - startedAt,
+        ran: false,
+        mode: 'in_session_subagent',
+        model: activeModel,
+        skippedReason: 'not_reported_by_master',
       },
     };
   }

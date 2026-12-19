@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Official MCP bridge for the Carbon (Gemini Web) <-> Antigravity (Neon/Hydrogen) automated plan-execute-review-fix loop.",
+  "description": "Official MCP bridge for the Carbon (Gemini Web) <-> Antigravity (Neon/Helium) automated plan-execute-review-fix loop.",
   "bin": {
     "agy-orchestrator": "./src/cli.mjs"
   },

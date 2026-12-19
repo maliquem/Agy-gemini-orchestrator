@@ -1,15 +1,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export const PARETO_EXECUTOR_ALIASES = Object.freeze({
+  auto: 'auto',
   'helium-mid': 'gemini-helium-medium',
   'helium-medium': 'gemini-helium-medium',
-  'helium-high': 'gemini-helium-high',
-  'neon-high': 'gemini-4-neon-high',
+  'hydrogen-high': 'gemini-4-hydrogen-high',
+  'helium-xhigh': 'gemini-helium-xhigh',
+  'neon-xhigh': 'gemini-4-neon-xhigh',
 });
 
 export const TRANSLATION_EXECUTOR_ALIASES = Object.freeze({
+  'helium-high': 'gemini-helium-high',
+  'neon-high': 'gemini-4-neon-high',
+  'carbon-high': 'gemini-4-carbon-high',
   opus: 'claude-opus-5-5-high',
   'opus-high': 'claude-opus-5-5-high',
   'opus-medium': 'claude-opus-5-5-medium',
@@ -23,28 +29,33 @@ export const TRANSLATION_EXECUTOR_ALIASES = Object.freeze({
 });
 
 export const MODEL_ALIASES = Object.freeze({
-  // 3 Pareto-optimal combinations (Helium Mid, Helium High, Neon High)
+  auto: 'auto',
+  'model-router': 'auto',
+  router: 'auto',
+  // 4 Engineering Pareto-optimal tiers (Helium Mid, Hydrogen High, Helium XHigh, Neon XHigh)
   'helium-mid': 'gemini-helium-medium',
   'helium-med': 'gemini-helium-medium',
   'helium-medium': 'gemini-helium-medium',
   'helium-low': 'gemini-helium-medium',
   'neon-low': 'gemini-helium-medium',
-  helium: 'gemini-helium-high',
-  'helium-high': 'gemini-helium-high',
-  'helium-xhigh': 'gemini-helium-high',
-  'neon-mid': 'gemini-helium-high',
-  'neon-medium': 'gemini-helium-high',
-  neon: 'gemini-4-neon-high',
-  'neon-high': 'gemini-4-neon-high',
-  'neon-xhigh': 'gemini-4-neon-high',
-  // Legacy Hydrogen aliases normalized transparently onto Helium Mid/High
   'hydrogen-mid': 'gemini-helium-medium',
   'hydrogen-med': 'gemini-helium-medium',
   'hydrogen-medium': 'gemini-helium-medium',
   'hydrogen-low': 'gemini-helium-medium',
-  hydrogen: 'gemini-helium-high',
-  'hydrogen-high': 'gemini-helium-high',
-  'hydrogen-xhigh': 'gemini-helium-high',
+  hydrogen: 'gemini-4-hydrogen-high',
+  'hydrogen-high': 'gemini-4-hydrogen-high',
+  'hydrogen-xhigh': 'gemini-4-hydrogen-high',
+  'neon-mid': 'gemini-4-hydrogen-high',
+  'neon-medium': 'gemini-4-hydrogen-high',
+  'helium-xhigh': 'gemini-helium-xhigh',
+  'helium-x-high': 'gemini-helium-xhigh',
+  neon: 'gemini-4-neon-xhigh',
+  'neon-xhigh': 'gemini-4-neon-xhigh',
+  'neon-x-high': 'gemini-4-neon-xhigh',
+  // Benchmarked Gemini Literary Translation tiers (also usable when explicitly requested)
+  helium: 'gemini-helium-high',
+  'helium-high': 'gemini-helium-high',
+  'neon-high': 'gemini-4-neon-high',
   // Explicit-only non-default aliases
   carbon: 'gemini-4-carbon-high',
   'carbon-low': 'gemini-4-carbon-low',
@@ -56,11 +67,11 @@ export const MODEL_ALIASES = Object.freeze({
 });
 
 export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
-export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES));
+export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES).filter((m) => m !== 'auto'));
 export const ALLOWED_TRANSLATION_MODELS = new Set(Object.values(TRANSLATION_EXECUTOR_ALIASES));
 
 const TRANSLATION_EXCLUSIVITY_ERR =
-  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use helium-medium, helium-high, or neon-high for non-translation tasks.';
+  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use auto, helium-medium, hydrogen-high, helium-xhigh, or neon-xhigh for non-translation tasks.';
 
 const TRANSLATION_CYCLE_RE =
   /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:scenes?|dialog(?:ue)?s?|lines?|script|strings)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
@@ -136,18 +147,118 @@ export function getActivityLogPath() {
   return path.join(getToolkitDataDir(), 'activity.jsonl');
 }
 
+let externalClassifyTask = null;
+for (const candidate of [
+  process.env.AGY_MODEL_ROUTER_CLASSIFIER,
+  path.resolve(import.meta.dirname, '..', '..', 'agy-toolkit', 'modules', 'model-router', 'lib', 'classifier.mjs'),
+  path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-toolkit', 'modules', 'model-router', 'lib', 'classifier.mjs'),
+].filter(Boolean)) {
+  try {
+    if (fs.existsSync(candidate)) {
+      const mod = await import(pathToFileURL(path.resolve(candidate)).href);
+      if (typeof mod?.classifyTask === 'function') {
+        externalClassifyTask = mod.classifyTask;
+        break;
+      }
+    }
+  } catch {
+    // try next candidate or fall back to built-in Pareto classifier
+  }
+}
+
+function fallbackClassifyCycle(promptText) {
+  const norm = String(promptText || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const codeSignal =
+    /\b(?:[\w-]+\.(?:cpp|cc|c|h|hpp|rs|py|mjs|js|ts|ps1|glsl|hlsl|wgsl)|cargo|rustc|cmake|ninja|pytest|node\s+--test|npm\s+test|unit\s+tests?)\b/.test(
+      norm,
+    );
+  if (
+    !codeSignal &&
+    /\b(?:av_check_dump|av_check_l10n|av_plan_l10n|av_ocr_status|av_run_scene|av_run_batch|av_suite_status|av_diff_golden|av_promote_golden|av_build_gallery|insert_qa_vision|fotografar|take\s+screenshots?|qa\s+visual)\b/.test(
+      norm,
+    )
+  ) {
+    return { modelId: 'gemini-helium-medium', isTranslation: false, reasons: ['agy-vision / visual QA (Helium Medium)'] };
+  }
+  if (!codeSignal && (TRANSLATION_CYCLE_RE.test(norm) || /\b(?:vwf_shorten_overflows|biblia\.md)\b/.test(norm))) {
+    if (/\b(?:biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|biblia\.md|bible_sync|glossary_upsert|glossary_promote_to_series)\b/.test(norm)) {
+      return { modelId: 'gemini-4-carbon-high', isTranslation: true, reasons: ['Localization Bible / Glossary (Carbon High)'] };
+    }
+    if (/\b(?:cenas?-chave|key\s+scenes?|poemas?|poetry|trocadilhos?|wordplay|kakekotoba|shuangguan|duilian|cross-?scene|passo\s*4|step\s*4|desempate\s+cego)\b/.test(norm)) {
+      return { modelId: 'gemini-4-neon-high', isTranslation: true, reasons: ['Key scenes / poetry / wordplay / Step 4 (Neon High)'] };
+    }
+    return { modelId: 'gemini-helium-high', isTranslation: true, reasons: ['General literary translation (Helium High)'] };
+  }
+  if (
+    /\b(?:psxrecomp|ps2recomp|recomp|spu2|vulkan|spir-?v|glsl|hlsl|wgsl|shader|deadlocks?|race\s+conditions?|data\s+races?|mvcc|wal\b|memory\s+corruption|use-?after-?free|undefined\s+behavior|segfaults?|oauth|jwt\b|crypto|criptografia|auditoria|ponytail-audit)\b/.test(
+      norm,
+    )
+  ) {
+    return { modelId: 'gemini-4-neon-xhigh', isTranslation: false, reasons: ['Critical systems / security / audit (Neon XHigh)'] };
+  }
+  if (/\b(?:arquitetura|architecture|redesign|inserir-iso|watcher|desempenho|frametime|profiling|root\s+cause|causa\s+raiz|edge\s+cases?|retry|segunda\s+tentativa)\b/.test(norm)) {
+    return { modelId: 'gemini-helium-xhigh', isTranslation: false, reasons: ['Architecture / inserir-iso / root-cause / perf (Helium XHigh)'] };
+  }
+  if (
+    !codeSignal &&
+    /\b(?:listar|list\s+files|resumir|summarize|typo|erro\s+de\s+digitacao|rename\s+variable)\b/.test(norm)
+  ) {
+    return { modelId: 'gemini-helium-medium', isTranslation: false, reasons: ['Read-only lookup / trivial edit (Helium Medium)'] };
+  }
+  return { modelId: 'gemini-4-hydrogen-high', isTranslation: false, reasons: ['Engineering workhorse (Hydrogen High)'] };
+}
+
+export function classifyCycleWithModelRouter({ title = '', plan = '', config = null } = {}) {
+  const prompt = `${String(title || '').trim()}\n${String(plan || '').trim()}`.trim();
+  if (externalClassifyTask) {
+    const res = externalClassifyTask({
+      prompt,
+      kind: 'session',
+      ...(config ? { config } : {}),
+    });
+    if (res?.skipped) {
+      return {
+        modelId: res.modelId || 'gemini-4-hydrogen-high',
+        isTranslation: false,
+        reasons: Array.isArray(res.reasons) ? res.reasons : ['skipped'],
+        skipped: true,
+        source: 'agy-toolkit/model-router',
+      };
+    }
+    if (res && res.modelId) {
+      return {
+        modelId: res.modelId,
+        isTranslation: Boolean(res.isTranslation),
+        reasons: Array.isArray(res.reasons) ? res.reasons : [],
+        skipped: false,
+        source: 'agy-toolkit/model-router',
+      };
+    }
+  }
+  return { ...fallbackClassifyCycle(prompt), skipped: false, source: 'fallback' };
+}
+
 export function resolveExecutorModel(input, effort = '', { allowTranslationModels = false } = {}) {
-  const raw = String(input || 'neon').trim().toLowerCase();
+  const raw = String(input || 'auto').trim().toLowerCase();
   const eff = String(effort || '').trim().toLowerCase();
   if (eff && !VALID_EFFORTS.has(eff)) {
     throw new Error(`Unsupported effort "${effort}". Use one of: ${[...VALID_EFFORTS].join(', ')}`);
   }
   const ownAlias = (map, key) => (Object.hasOwn(map, key) ? map[key] : null);
 
+  if (raw === 'auto' || raw === 'model-router' || raw === 'router') {
+    return 'auto';
+  }
+
   const claudeFamilyMatch = raw.match(/^(?:claude-)?(opus|sonnet)(?:-(?:5-5-)?(?:low|med|mid|medium|high|xhigh))?$/);
   const directTranslationModel =
     ownAlias(TRANSLATION_EXECUTOR_ALIASES, raw) || (ALLOWED_TRANSLATION_MODELS.has(raw) ? raw : null);
-  if (claudeFamilyMatch || directTranslationModel || isClaudeTranslationModel(raw)) {
+  const isClaudeRequest =
+    Boolean(claudeFamilyMatch) || isClaudeTranslationModel(raw) || isClaudeTranslationModel(directTranslationModel);
+  if (isClaudeRequest) {
     if (!allowTranslationModels) {
       throw new Error(TRANSLATION_EXCLUSIVITY_ERR);
     }
@@ -162,7 +273,7 @@ export function resolveExecutorModel(input, effort = '', { allowTranslationModel
 
   if (eff) {
     // Combine base family (neon/helium/hydrogen/carbon or full model ID) with explicit effort onto Pareto tiers
-    const familyMatch = raw.match(/^(?:gemini-(?:4-)?)?(neon|helium|hydrogen|carbon)(?:-(?:low|med|mid|medium|high|xhigh))?$/);
+    const familyMatch = raw.match(/^(?:gemini-(?:4-)?)?(neon|helium|hydrogen|carbon)(?:-(?:low|med|mid|medium|high|xhigh|x-high))?$/);
     if (familyMatch) {
       const combined = `${familyMatch[1]}-${eff}`;
       const resolved = ownAlias(MODEL_ALIASES, combined);
@@ -187,7 +298,13 @@ export function resolveExecutorModel(input, effort = '', { allowTranslationModel
 
 export function resolveCycleExecutorModel({ executor, effort = '', defaultExecutor, title = '', plan = '' } = {}) {
   const translationCycle = isTranslationCycle({ title, plan });
-  return resolveExecutorModel(executor || defaultExecutor, effort, { allowTranslationModels: translationCycle });
+  const resolved = resolveExecutorModel(executor || defaultExecutor || 'auto', effort, {
+    allowTranslationModels: translationCycle,
+  });
+  if (resolved === 'auto') {
+    return classifyCycleWithModelRouter({ title, plan }).modelId;
+  }
+  return resolved;
 }
 
 export const resolveExecutorModelForCycle = resolveCycleExecutorModel;
@@ -502,7 +619,7 @@ export function loadConfig(overrides = {}) {
 
   const publicUrl = String(overrides.publicUrl || process.env.AGY_ORCHESTRATOR_PUBLIC_URL || fileCfg.publicUrl || '').replace(/\/+$/, '');
   const explicitDefaultExecutor = overrides.defaultExecutor !== undefined;
-  const defaultExecutor = resolveExecutorModel(overrides.defaultExecutor || fileCfg.defaultExecutor || 'neon');
+  const defaultExecutor = resolveExecutorModel(overrides.defaultExecutor || fileCfg.defaultExecutor || 'auto');
   const explicitMaxIterations = overrides.maxIterations !== undefined;
   const rawMaxIter = overrides.maxIterations ?? fileCfg.maxIterations ?? 3;
   const maxIterNum = Number(rawMaxIter);
@@ -712,7 +829,7 @@ export function resolveLiveAllowedRepos(config = {}) {
 }
 
 export function resolveLiveCycleDefaults(config = {}) {
-  let defaultExecutor = config.defaultExecutor || resolveExecutorModel('neon');
+  let defaultExecutor = config.defaultExecutor || 'auto';
   let autoAnalise = config.autoAnalise !== undefined ? Boolean(config.autoAnalise) : true;
   let maxIterations = Number.isInteger(config.maxIterations) ? config.maxIterations : 3;
 

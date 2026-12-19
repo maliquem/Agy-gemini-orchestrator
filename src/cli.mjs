@@ -55,13 +55,16 @@ Options:
   --repos <a,b>          Comma-separated allowed repository paths
   --repo-roots <a,b>     Comma-separated workspace root directories to scan for Git repos
   --exclude-repos <a,b>  Comma-separated repository paths or names to exclude
-  --executor <alias>     Default Pareto executor (helium-medium|helium-high|neon-high)
-                         - helium-medium (Helium Mid): reads, docs, simple UI, 1-2 file fixes
-                         - helium-high (Helium High): multi-file features, parsers, tests, CLI, refactors
-                         - neon-high (Neon High): critical systems (recomp/Vulkan/C++/Rust/OAuth/root-cause/analise)
+  --executor <alias>     Default executor (auto|helium-medium|hydrogen-high|helium-xhigh|neon-xhigh|helium-high|neon-high)
+                         - auto (Model Router, default): classifies cycle title+plan via agy-toolkit/model-router
+                         - helium-medium (Helium Mid): reads, docs, simple UI, agy-vision QA, 1-2 file fixes
+                         - hydrogen-high (Hydrogen High): main coding workhorse (multi-file features, parsers, tests, CLI/MCP)
+                         - helium-xhigh (Helium XHigh): architecture/redesign, inserir-iso, watcher, perf, root-cause, 1st retry
+                         - neon-xhigh (Neon XHigh): surgical ceiling (recomp/Vulkan/GS/SPU2/concurrency/UB/security/auditoria)
+                         - helium-high / neon-high: literary translation (~88% general scenes vs key scenes/poetry/puns)
   --max-iterations <1-5> Max execute/fix rounds per cycle (default: 3)
   --backend <mode>       Execution backend: auto|conversation|cli (default: auto)
-  --no-analise           Disable automatic /analise post-session review (default: enabled)
+  --no-analise           Disable mandatory in-session /analise subagent (same model/effort) (default: enabled)
   --no-auth              Disable OAuth ONLY for local 127.0.0.1 testing
 `);
 }
@@ -143,7 +146,7 @@ async function runServe(opts) {
     console.log(`Auth         : DISABLED (loopback test mode only)`);
   }
   console.log(`Default exec : ${config.defaultExecutor} (max ${config.maxIterations} rounds)`);
-  console.log(`Auto /analise: ${config.autoAnalise ? 'enabled (Neon High clean-context gate)' : 'disabled'}`);
+  console.log(`Auto /analise: ${config.autoAnalise ? 'enabled (in-session same-model/effort subagent)' : 'disabled'}`);
   const backendLabel = executor.hasConversationService()
     ? `Antigravity UI (ConversationService @ ${config.lsAddress})`
     : config.executionBackend === 'conversation'

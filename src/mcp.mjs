@@ -1,6 +1,7 @@
 import {
   PARETO_EXECUTOR_ALIASES,
   TRANSLATION_EXECUTOR_ALIASES,
+  classifyCycleWithModelRouter,
   resolveCycleExecutorModel,
   resolveLiveAllowedRepos,
   resolveLiveCycleDefaults,
@@ -97,7 +98,7 @@ export const TOOLS = [
   {
     name: 'start_cycle',
     description:
-      'Submits Carbon’s implementation plan and launches Antigravity to execute it. For non-translation tasks, Carbon MUST choose strictly among the 3 Pareto-optimal combinations: helium-medium (Helium Mid: reads, searches, docs, simple CSS/UI, small 1-2 file fixes), helium-high (Helium High: multi-file features, parsers/algorithms, tests, CLI/scripts, medium refactors — faster/cheaper/more accurate than Neon Mid), or neon-high (Neon High: critical systems — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, OAuth/security, hard root-cause bugs, /analise reviews). Literary translation / gametrans cycles may also use opus-high (Bible/Glossary/key scenes) or sonnet-high (batch Passo 1->2->3), with automatic quota fallback to neon-high/helium-high. When run_analise is enabled (default), an automatic clean-context /analise review (Neon High) runs after each round before Carbon evaluates. Carbon’s plan is immediately shown live in the AGY Toolkit monitor.',
+      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Leave executor="auto" (or omit executor) to delegate directly to agy-toolkit’s model-router, or choose among the 4 Pareto-optimal engineering tiers: helium-medium (Helium Mid: reads, searches, docs, simple CSS/UI, deterministic agy-vision QA, small 1-2 file fixes), hydrogen-high (Hydrogen High: main engineering workhorse for multi-file features, parsers/algorithms, bug fixes, tests, VWF/ETE code, CLI/MCP tools), helium-xhigh (Helium XHigh: large-repo sweeps, architecture/redesign, inserir-iso, /watcher, /desempenho, root-cause/edge-case debugging, 1st retry), or neon-xhigh (Neon XHigh: ONLY surgical high-precision cases — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, WAL/MVCC, memory corruption/UB, OAuth/security/crypto, /auditoria, and escalation after Helium XHigh failure). Literary translation / gametrans cycles use helium-high (general ~88% volume: Passo 1-2, NPCs, UI, VWF shorten), neon-high (key scenes, poems, homophonic wordplay, cross-scene voice review, Step 4 votes), or carbon-high (Localization Bible & Glossary), with optional explicit Claude opt-in via opus-high or sonnet-high (cascading on quota exhaustion to neon-high -> helium-high). When run_analise is enabled (default), the single worker session runs an in-session clean-context /analise subagent (Model="inherit" on non-Carbon workers; model-router routes Carbon/Orchestrator parent /analise to Helium XHigh / Neon XHigh), fixing findings inside the session without spawning extra sessions. When the user’s request or plan has multiple phases or tasks, Carbon MUST execute the entire plan end-to-end in a continuous Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without stopping after each task to ask permission to continue.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -111,12 +112,12 @@ export const TOOLS = [
         },
         executor: {
           type: 'string',
-          description: `Executor chosen by Carbon. Non-translation tasks MUST strictly use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (helium-medium, helium-high, or neon-high). Literary translation / gametrans cycles may also use ${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')} (opus-high for Bible/Glossary/key scenes, sonnet-high for batch Passo 1->2->3 scene translation, with automatic runtime fallback to neon-high/helium-high on Claude quota exhaustion; Opus/Sonnet are rejected on non-translation cycles).`,
+          description: `Executor chosen by Carbon (default "auto" delegates to agy-toolkit model-router). Engineering tasks use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (auto, helium-medium, hydrogen-high, helium-xhigh, or neon-xhigh). Literary translation / gametrans cycles use helium-high (~88% general scenes/VWF), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in (${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')}; Opus/Sonnet are rejected on non-translation cycles).`,
         },
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh'],
-          description: 'Optional reasoning effort combined with executor family and normalized onto the 3 Pareto tiers (helium+low/medium -> helium-medium; helium+high/xhigh or neon+medium -> helium-high; neon+high/xhigh -> neon-high).',
+          description: 'Optional reasoning effort combined with executor family and normalized onto Pareto tiers (helium/hydrogen+low/medium -> helium-medium; hydrogen+high -> hydrogen-high; helium+high -> helium-high; helium+xhigh -> helium-xhigh; neon+high -> neon-high; neon+xhigh -> neon-xhigh).',
         },
         model_reason: {
           type: 'string',
@@ -136,7 +137,7 @@ export const TOOLS = [
         },
         run_analise: {
           type: 'boolean',
-          description: 'Run automatic clean-context /analise review (Neon High) after each completed round before Carbon review (default: server autoAnalise setting, true).',
+          description: 'Run mandatory in-session clean-context /analise subagent of the exact same model and effort (Model="inherit") inside the single master session before Carbon review, fixing findings in-session without spawning extra sessions (default: server autoAnalise setting, true).',
         },
       },
       required: ['title', 'repo', 'plan'],
@@ -158,7 +159,7 @@ export const TOOLS = [
   {
     name: 'submit_review',
     description:
-      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues.',
+      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues. When verdict="approved" and the user’s plan has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without asking permission to continue.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -233,7 +234,7 @@ export function summarizeCycleForPoll(
     : cycle.status === 'awaiting_review'
       ? 'Review the executor response and git diff below, then call submit_review(verdict="approved"|"changes_requested", summary=..., feedback=...).'
       : cycle.status === 'approved'
-        ? 'Cycle approved and complete.'
+        ? 'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> submit_review loop in this turn without asking permission; yield only once the entire plan is finished.'
         : cycle.status === 'paused'
           ? 'Cycle is paused (user paused or reached max_iterations). Inform the user.'
           : cycle.status === 'stopped'
@@ -313,32 +314,46 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           return okJson({
             workflow: [
               '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
-              '2. For non-translation tasks, choose strictly among the 3 Pareto-optimal executor tiers: helium-medium (Helium Mid), helium-high (Helium High), or neon-high (Neon High). Literary translation / gametrans cycles may also use opus-high or sonnet-high (see translation_executors).',
+              '2. Leave executor="auto" (recommended — delegates directly to agy-toolkit model-router) or pick from the 4 engineering Pareto tiers: helium-medium (Helium Mid + agy-vision QA), hydrogen-high (Hydrogen High main coding workhorse), helium-xhigh (Helium XHigh architecture/inserir-iso/watcher/perf/root-cause), or neon-xhigh (Neon XHigh surgical ceiling). Literary translation / gametrans cycles use helium-high (~88% general scenes), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in opus-high / sonnet-high.',
               '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
-              '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, a clean-context /analise gate in Neon High runs automatically before awaiting_review).',
+              '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, the single worker session runs a clean-context /analise subagent via Model="inherit" — protected against Carbon inheritance by model-router — and fixes findings in-session without spawning extra sessions).',
               '5. Review the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
               '6. If verdict="changes_requested", auto_fix dispatches the next round; keep polling with poll_cycle until approved or max_iterations reached.',
+              '7. AUTONOMOUS FULL-PLAN LOOP: Execute the user’s entire multi-task plan or roadmap end-to-end in a continuous Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop without stopping between tasks to ask permission to continue. Yield to the user ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
             ],
+            analise_policy:
+              'Single worker session policy: when auto_analise is enabled (default true), the worker session invokes ONE clean-context research subagent via invoke_subagent(TypeName="research", Model="inherit", Role="Clean Code Reviewer") — while agy-toolkit model-router automatically routes any Carbon/Orchestrator parent /analise to Helium XHigh (or Neon XHigh on critical systems) so Carbon quota is never burned reading diffs — fixes all confirmed findings inside that same session (single anti-loop pass), and re-runs tests synchronously (1 CreateConversation per round).',
+            autonomous_loop_policy:
+              'Continuous Plan -> Execute -> Verify loop: Carbon must execute the user’s entire multi-task plan or roadmap end-to-end in the same turn (start_cycle -> poll_cycle -> Verify -> submit_review -> next task) without stopping after each approved task to ask permission to continue. Yield ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
             model_selection_policy: {
+              auto:
+                'Model Router (default) — classifica automaticamente o título + plano do ciclo pelas regras empíricas do agy-toolkit/model-router (APEX-9 + CJK-BENCH-12).',
               'helium-medium':
-                'Helium Mid — leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera Neon Low e Helium Low.',
-              'helium-high':
-                'Helium High — features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que Neon Mid).',
-              'neon-high':
-                'Neon High — sistemas críticos (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, segurança/OAuth, bugs difíceis de causa raiz e revisões /analise).',
+                'Helium Mid — leituras, buscas, docs, CSS/UI simples, QA visual de screenshots, QA determinístico agy-vision e ajustes triviais (1–2 arquivos).',
+              'hydrogen-high':
+                'Hydrogen High — executor principal de engenharia: features multi-arquivo, algoritmos/parsers, correções de bugs, testes, código VWF/ETE e CLI/MCP.',
+              'helium-xhigh':
+                'Helium XHigh — varredura de bugs em repo grande, arquitetura/redesign, inserir-iso, /watcher, /desempenho, causa raiz/edge cases e 1º retry.',
+              'neon-xhigh':
+                'Neon XHigh — APENAS teto cirúrgico de alta precisão (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, WAL/MVCC, corrupção de memória/UB, segurança/OAuth/cripto, /auditoria e escalonamento após falha em Helium XHigh).',
             },
             recommended_executors: {
+              auto: PARETO_EXECUTOR_ALIASES.auto,
               'helium-medium': PARETO_EXECUTOR_ALIASES['helium-medium'],
-              'helium-high': PARETO_EXECUTOR_ALIASES['helium-high'],
-              'neon-high': PARETO_EXECUTOR_ALIASES['neon-high'],
+              'hydrogen-high': PARETO_EXECUTOR_ALIASES['hydrogen-high'],
+              'helium-xhigh': PARETO_EXECUTOR_ALIASES['helium-xhigh'],
+              'neon-xhigh': PARETO_EXECUTOR_ALIASES['neon-xhigh'],
             },
             translation_executors: {
               policy:
-                'Opus and Sonnet are reserved EXCLUSIVELY for literary translation / localization / glossary / Bible / gametrans cycles (rejected on non-translation tasks). Non-translation tasks MUST strictly use helium-medium, helium-high, or neon-high.',
-              'opus-high': `${TRANSLATION_EXECUTOR_ALIASES['opus-high']} — Bible, Glossary, and key literary scenes.`,
-              'sonnet-high': `${TRANSLATION_EXECUTOR_ALIASES['sonnet-high']} — Batch scene translation (Passo 1 -> 2 -> 3).`,
+                'Benchmarked 3-tier Gemini literary translation ladder by default: helium-high (~88% general scenes & VWF shorten at half cost), neon-high (key scenes, poetry, homophonic puns, cross-scene voice review, Step 4 votes), and carbon-high (Localization Bible & Glossary). Opus and Sonnet remain explicit opt-ins exclusively for translation cycles (rejected on non-translation tasks).',
+              'helium-high': `${TRANSLATION_EXECUTOR_ALIASES['helium-high']} — General literary translation (~88%: Steps 1-2, NPCs, sidequests, UI, vwf_shorten_overflows).`,
+              'neon-high': `${TRANSLATION_EXECUTOR_ALIASES['neon-high']} — Key scenes, poetry, homophonic puns/wordplay, global cross-scene voice review, and Step 4 votes.`,
+              'carbon-high': `${TRANSLATION_EXECUTOR_ALIASES['carbon-high']} — Localization Bible and Living Glossary (1x high-impact bootstrap).`,
+              'opus-high': `${TRANSLATION_EXECUTOR_ALIASES['opus-high']} — Explicit Claude opt-in for Bible, Glossary, and key literary scenes.`,
+              'sonnet-high': `${TRANSLATION_EXECUTOR_ALIASES['sonnet-high']} — Explicit Claude opt-in for batch scene translation.`,
               quota_fallback_chain:
-                'claude-opus-5-5-* -> claude-sonnet-5-5-high -> gemini-4-neon-high -> gemini-helium-high (/analise stays strictly on gemini-4-neon-high).',
+                'claude-opus-5-5-* -> claude-sonnet-5-5-high -> gemini-4-neon-high -> gemini-helium-high (in-session /analise inherits active worker session model/effort via Model="inherit").',
               aliases: TRANSLATION_EXECUTOR_ALIASES,
             },
             default_executor: liveDefaults.defaultExecutor,
@@ -389,13 +404,20 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           if (!title) return errText('title is required.');
           const plan = String(args.plan || '').trim();
           if (!plan) return errText('plan is required.');
-          const executorModel = resolveCycleExecutorModel({
-            executor: args.executor,
-            effort: args.effort || '',
-            defaultExecutor: liveDefaults.defaultExecutor,
-            title,
-            plan,
-          });
+          const effectiveExecArg = args.executor || liveDefaults.defaultExecutor || 'auto';
+          const autoRouted =
+            !args.effort && ['auto', 'model-router', 'router'].includes(String(effectiveExecArg).trim().toLowerCase())
+              ? classifyCycleWithModelRouter({ title, plan })
+              : null;
+          const executorModel = autoRouted
+            ? autoRouted.modelId
+            : resolveCycleExecutorModel({
+                executor: args.executor,
+                effort: args.effort || '',
+                defaultExecutor: liveDefaults.defaultExecutor,
+                title,
+                plan,
+              });
           const maxIterations = Math.max(
             1,
             Math.min(5, Number(args.max_iterations ?? liveDefaults.maxIterations) || liveDefaults.maxIterations),
@@ -408,7 +430,9 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             }
           }
 
-          const modelReason = String(args.model_reason || '').trim();
+          const modelReason =
+            String(args.model_reason || '').trim() ||
+            (autoRouted?.reasons?.length ? `model-router: ${autoRouted.reasons.join('; ')}` : '');
           const combinedNotes = [
             modelReason ? `Model choice (${executorModel}): ${modelReason}` : '',
             String(args.carbon_notes || '').trim(),
@@ -514,7 +538,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             next_action: fixLaunch?.started
               ? 'Fix round dispatched to Neon/Helium. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.'
               : finalCycle.status === 'approved'
-                ? 'Cycle approved and complete.'
+                ? 'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> submit_review loop in this turn without asking permission; yield only once the entire plan is finished.'
                 : `Cycle is now "${finalCycle.status}".`,
           });
         }

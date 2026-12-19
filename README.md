@@ -2,7 +2,7 @@
 
 Ponte MCP oficial (Streamable HTTP + OAuth 2.1 PKCE) para automatizar o loop:
 
-**Carbon (Gemini Web) planeja → Neon/Helium (Antigravity `agy`) executa → Carbon revisa → Neon/Helium corrige**
+**Carbon (Gemini Web) planeja → Model Router / Hydrogen / Helium / Neon (Antigravity `agy`) executa → Carbon revisa → Executor corrige**
 
 Sem engenharia reversa de cookies, sem dependências externas (Node.js 22+ puro) e integrado diretamente à aba **Carbon Loop** do **AGY Toolkit**.
 
@@ -14,22 +14,32 @@ node .\src\cli.mjs serve
 
 # Ou adicionando raízes extras para varredura dinâmica / especificando repos explicitamente:
 node .\src\cli.mjs serve --repo-roots "C:\src,D:\Repos"
-node .\src\cli.mjs serve --repos "C:\src\MeuProjeto,C:\src\Outro" --executor neon-high --max-iterations 3
+node .\src\cli.mjs serve --repos "C:\src\MeuProjeto,C:\src\Outro" --executor auto --max-iterations 3
 ```
 
 Na descoberta dinâmica, novos projetos abertos no Antigravity e novos repositórios `.git` criados dentro das raízes compartilhadas (`repoRoots` em `config.json`, `AGY_ORCHESTRATOR_REPO_ROOTS` ou `--repo-roots`) passam a aparecer automaticamente em `list_repos`/`orchestrator_guide`/`/healthz` sem reiniciar o servidor. Para travar uma lista estática de `allowedRepos` no `config.json`, defina `"dynamicDiscovery": false` (ou passe `--repos` / `AGY_ORCHESTRATOR_REPOS`).
 
-## Fronteira de Pareto (3 combinações de modelos)
+## Fronteira de Pareto + Integração `model-router` (Engenharia & Tradução)
 
-O Carbon escolhe estritamente entre as **3 combinações de Pareto** (aliases antigos são normalizados automaticamente):
+Por padrão (`--executor auto`), cada ciclo classifica dinamicamente `title + plan` usando diretamente o classificador do `agy-toolkit/modules/model-router` (calibrado nos benchmarks **APEX-9** e **CJK-BENCH-12**), ou aceita seleção explícita:
 
-- **`helium-medium` (`Helium Mid`)**: leituras, buscas, docs, CSS/UI simples e ajustes pequenos (1–2 arquivos). Supera `Neon Low` e `Helium Low`.
-- **`helium-high` (`Helium High`)**: features multi-arquivo, parsers/algoritmos, testes, scripts/CLI e refactors médios (mais rápido, barato e preciso que `Neon Mid`).
-- **`neon-high` (`Neon High`)**: sistemas críticos (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, segurança/OAuth, bugs difíceis de causa raiz e revisões `/analise`).
+- **Engenharia (4 combinações de Pareto):**
+  - **`helium-medium` (`Helium Mid`)**: leituras, buscas, docs, CSS/UI simples, QA visual de screenshots, QA determinístico `agy-vision` e ajustes pequenos (1–2 arquivos).
+  - **`hydrogen-high` (`Hydrogen High`)**: executor principal de engenharia — features multi-arquivo, algoritmos/parsers, correções de bugs, testes, código VWF/ETE e ferramentas CLI/MCP.
+  - **`helium-xhigh` (`Helium XHigh`)**: varredura de bugs em repo grande, arquitetura/redesign, `inserir-iso`, `/watcher`, `/desempenho`, causa raiz/edge cases e 1º retry.
+  - **`neon-xhigh` (`Neon XHigh`)**: teto cirúrgico de alta precisão — PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, WAL/MVCC, corrupção de memória/UB, segurança/OAuth/cripto, `/auditoria` e escalonamento após falha em `Helium XHigh`.
+- **Tradução Literária (`gametrans` / localização — 3 níveis Gemini de Pareto + opt-in Claude):**
+  - **`helium-high` (`Helium High`)**: ~88% do volume geral (Passos 1–2 gerais, NPCs, sidequests, UI, `vwf_shorten_overflows`).
+  - **`neon-high` (`Neon High`)**: cenas-chave, poemas, trocadilhos homófonos, revisão global cross-scene de vozes e votos do Passo 4.
+  - **`carbon-high` (`Carbon High`)**: Bíblia de Localização e Glossário Vivo da série/jogo (`opus-high` / `sonnet-high` disponíveis apenas como opt-in em ciclos de tradução, com fallback automático de cota `opus -> sonnet -> neon-high -> helium-high`).
 
-## Gate automático `/analise` pós-sessão
+## Gate `/analise` em sessão única (subagente de mesmo modelo e esforço)
 
-Por padrão (`autoAnalise: true`), após cada rodada concluída com alterações na worktree — e **antes** da avaliação do Carbon — o orquestrador executa automaticamente uma sessão limpa e somente-leitura da skill `/analise` em **`neon-high`**. Se houver achados, dispara **1 única passagem anti-loop** (`/analise-fix`) para corrigi-los e atualiza o diff entregue ao Carbon. Use `--no-analise`, `AGY_ORCHESTRATOR_AUTO_ANALISE=0` ou `run_analise: false` no `start_cycle` para desativar.
+Por padrão (`autoAnalise: true`), cada rodada abre **apenas 1 sessão mestre** (`CreateConversation` por rodada = 1). Antes de encerrar, a própria sessão mestre materializa o diff e chama `invoke_subagent` **1 única vez** com `TypeName: "research"`, **`Model: "inherit"`** (exato mesmo modelo e esforço da sessão mestre) e `Role: "Clean Code Reviewer"`, corrigindo todos os achados confirmados **dentro da própria sessão mestre** (passagem única anti-loop) e re-rodando build/testes de forma síncrona — sem abrir sessões extras `[Carbon /analise]` ou `[Carbon /analise-fix]`. Use `--no-analise`, `AGY_ORCHESTRATOR_AUTO_ANALISE=0` ou `run_analise: false` no `start_cycle` para desativar.
+
+## Loop autônomo contínuo do Carbon
+
+Para planos ou roadmaps com múltiplas tarefas/fases, o Carbon executa o ciclo **`Planeja → start_cycle → poll_cycle → Verifica → submit_review`** continuamente no mesmo turno até concluir **100% do plano**, sem parar a cada tarefa aprovada para pedir permissão para continuar (só cede o turno quando tudo terminar, se a fila de build ficar bloqueada por outro repositório por ≥3 polls seguidos, ou diante de bloqueio externo real).
 
 Na inicialização, o servidor exibe o endpoint MCP e o **Pairing Code** (`XXXX-XXXX`), que também aparece no monitor do **AGY Toolkit**.
 
