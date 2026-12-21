@@ -21,13 +21,14 @@ Na descoberta dinâmica, novos projetos abertos no Antigravity e novos repositó
 
 ## Fronteira de Pareto + Integração `model-router` (Engenharia & Tradução)
 
-Por padrão (`--executor auto`), cada ciclo classifica dinamicamente `title + plan` usando diretamente o classificador do `agy-toolkit/modules/model-router` (calibrado nos benchmarks **APEX-9** e **CJK-BENCH-12**), ou aceita seleção explícita:
+Por padrão (`--executor auto`), cada ciclo classifica dinamicamente `title + plan` usando diretamente o classificador do `agy-toolkit/modules/model-router` (calibrado no **AGY-EVAL-2026** + **CJK-BENCH-12**), ou aceita seleção explícita:
 
-- **Engenharia (4 combinações de Pareto):**
-  - **`helium-medium` (`Helium Mid`)**: leituras, buscas, docs, CSS/UI simples, QA visual de screenshots, QA determinístico `agy-vision` e ajustes pequenos (1–2 arquivos).
-  - **`hydrogen-high` (`Hydrogen High`)**: executor principal de engenharia — features multi-arquivo, algoritmos/parsers, correções de bugs, testes, código VWF/ETE e ferramentas CLI/MCP.
-  - **`helium-xhigh` (`Helium XHigh`)**: varredura de bugs em repo grande, arquitetura/redesign, `inserir-iso`, `/watcher`, `/desempenho`, causa raiz/edge cases e 1º retry.
-  - **`neon-xhigh` (`Neon XHigh`)**: teto cirúrgico de alta precisão — PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, WAL/MVCC, corrupção de memória/UB, segurança/OAuth/cripto, `/auditoria` e escalonamento após falha em `Helium XHigh`.
+- **Engenharia (5 combinações de Pareto):**
+  - **`helium-medium` (`Helium Mid`)**: leituras, buscas, docs, resumos de log, CSS/UI simples, QA visual de screenshots, QA determinístico `agy-vision` e ajustes pequenos (1–2 arquivos).
+  - **`hydrogen-high` (`Hydrogen High`)**: executor principal de engenharia — features multi-arquivo, algoritmos/parsers/codecs, correções de bugs, testes, código VWF/ETE, ferramentas CLI/MCP e helpers comuns (checksums, compactação, escrita atômica).
+  - **`helium-xhigh` (`Helium XHigh`)**: alta vazão paralela para arquitetura/redesign, `inserir-iso` / tabela de ponteiros, `/watcher` e varreduras mecânicas amplas.
+  - **`neon-high` (`Neon High`)**: nível Pareto de primeira classe para engenharia — `/desempenho`, otimização de hot-path/algorítmica, MVCC/WAL/crash-recovery transacional, depuração de causa raiz sutil, 1º retry após `Hydrogen High` e `/analise` fallback.
+  - **`neon-xhigh` (`Neon XHigh`)**: teto cirúrgico `XHigh` reservado estritamente para recomp PS1/PS2 (`psxrecomp`/`ps2recomp`/MIPS/SPU2), GPU/shaders (`Vulkan`/SPIR-V/GLSL/HLSL/WGSL), concorrência/segurança de memória (`deadlocks`, `race conditions`, `lock-free`, `use-after-free`, `UB`, `segfaults`), segurança/OAuth/JWT/cripto, `/auditoria` e 2º retry após falha em `Helium XHigh` ou `Neon High`.
 - **Tradução Literária (`gametrans` / localização — 3 níveis Gemini de Pareto + opt-in Claude):**
   - **`helium-high` (`Helium High`)**: ~88% do volume geral (Passos 1–2 gerais, NPCs, sidequests, UI, `vwf_shorten_overflows`).
   - **`neon-high` (`Neon High`)**: cenas-chave, poemas, trocadilhos homófonos, revisão global cross-scene de vozes e votos do Passo 4.
@@ -36,6 +37,12 @@ Por padrão (`--executor auto`), cada ciclo classifica dinamicamente `title + pl
 ## Gate `/analise` em sessão única (subagente de mesmo modelo e esforço)
 
 Por padrão (`autoAnalise: true`), cada rodada abre **apenas 1 sessão mestre** (`CreateConversation` por rodada = 1). Antes de encerrar, a própria sessão mestre materializa o diff e chama `invoke_subagent` **1 única vez** com `TypeName: "research"`, **`Model: "inherit"`** (exato mesmo modelo e esforço da sessão mestre) e `Role: "Clean Code Reviewer"`, corrigindo todos os achados confirmados **dentro da própria sessão mestre** (passagem única anti-loop) e re-rodando build/testes de forma síncrona — sem abrir sessões extras `[Carbon /analise]` ou `[Carbon /analise-fix]`. Use `--no-analise`, `AGY_ORCHESTRATOR_AUTO_ANALISE=0` ou `run_analise: false` no `start_cycle` para desativar.
+
+## Prompt Shaper, perfis de QA e Evidence Gate
+
+- **4 perfis de prompt (todos os prompts enviados ao Antigravity em inglês):** `strict_guided` (Helium), `structured_workhorse` (Hydrogen), `goal_guardrailed` (Neon, com Blast-Radius Lock) e `literary_l10n` (tradução Claude / Carbon).
+- **Opções no `start_cycle`:** `verification_profile` (`auto | recomp_gfx | game_l10n | desktop_ui | headless_core`), `visual_targets` (cenas/estados obrigatórios), `immutable_files` (caminhos travados contra edição em todos os perfis) e `enforce_evidence_gate` (padrão live `true`; `AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE=0` desativa globalmente). Quando ligado e faltar evidência (build/testes após última edição, `agy-vision` em `recomp_gfx`/`game_l10n`, ou inspeção visual PNG em perfis visuais/UI), o orquestrador despacha automaticamente até 1 rodada de correção antes de liberar `awaiting_review`.
+- **Comunicação em 2 camadas:** o canal **Orquestrador ↔ Worker** usa 100% inglês técnico de alta precisão (cobrindo arquivos, causas-raiz, `Verification:`, `/analise:` e pendências), enquanto a resposta final **Carbon → Usuária** (no idioma da usuária) é humanizada, bem detalhada e sem jargão técnico pesado — cobrindo explicitamente o que foi feito, o que foi consertado, o que não foi feito/consertado, o que precisa de outra sessão e todos os arquivos mexidos (relatório técnico denso apenas sob demanda explícita).
 
 ## Loop autônomo contínuo do Carbon
 

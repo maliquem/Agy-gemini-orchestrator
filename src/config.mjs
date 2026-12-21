@@ -9,6 +9,7 @@ export const PARETO_EXECUTOR_ALIASES = Object.freeze({
   'helium-medium': 'gemini-helium-medium',
   'hydrogen-high': 'gemini-4-hydrogen-high',
   'helium-xhigh': 'gemini-helium-xhigh',
+  'neon-high': 'gemini-4-neon-high',
   'neon-xhigh': 'gemini-4-neon-xhigh',
 });
 
@@ -32,7 +33,7 @@ export const MODEL_ALIASES = Object.freeze({
   auto: 'auto',
   'model-router': 'auto',
   router: 'auto',
-  // 4 Engineering Pareto-optimal tiers (Helium Mid, Hydrogen High, Helium XHigh, Neon XHigh)
+  // 5 Engineering Pareto-optimal tiers (Helium Medium, Hydrogen High, Helium XHigh, Neon High, Neon XHigh)
   'helium-mid': 'gemini-helium-medium',
   'helium-med': 'gemini-helium-medium',
   'helium-medium': 'gemini-helium-medium',
@@ -69,12 +70,25 @@ export const MODEL_ALIASES = Object.freeze({
 export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 export const ALLOWED_EXECUTOR_MODELS = new Set(Object.values(MODEL_ALIASES).filter((m) => m !== 'auto'));
 export const ALLOWED_TRANSLATION_MODELS = new Set(Object.values(TRANSLATION_EXECUTOR_ALIASES));
+export const VALID_VERIFICATION_PROFILES = Object.freeze([
+  'auto',
+  'recomp_gfx',
+  'game_l10n',
+  'desktop_ui',
+  'headless_core',
+]);
+export const PROMPT_PROFILE_MODES = Object.freeze({
+  HELIUM: 'strict_guided',
+  HYDROGEN: 'structured_workhorse',
+  NEON: 'goal_guardrailed',
+  L10N: 'literary_l10n',
+});
 
 const TRANSLATION_EXCLUSIVITY_ERR =
-  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use auto, helium-medium, hydrogen-high, helium-xhigh, or neon-xhigh for non-translation tasks.';
+  'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use auto, helium-medium, hydrogen-high, helium-xhigh, neon-high, or neon-xhigh for non-translation tasks.';
 
 const TRANSLATION_CYCLE_RE =
-  /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:scenes?|dialog(?:ue)?s?|lines?|script|strings)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
+  /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:(?:the|all|these|those|key)\s+)?(?:scenes?|dialog(?:ue)?s?|lines?|script|strings)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
 
 export function isClaudeTranslationModel(modelId) {
   return /^claude-(?:opus|sonnet)-/i.test(String(modelId || '').trim());
@@ -86,6 +100,95 @@ export function isTranslationCycle({ title = '', plan = '' } = {}) {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
   return TRANSLATION_CYCLE_RE.test(normalized);
+}
+
+export function resolvePromptProfile(modelId, { title = '', plan = '' } = {}) {
+  const norm = String(modelId || '').trim().toLowerCase();
+  if (/^claude-(?:opus|sonnet)-/i.test(norm)) {
+    return { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N };
+  }
+  if (/^gemini-(?:4-)?hydrogen/i.test(norm)) {
+    return { family: 'hydrogen_family', mode: PROMPT_PROFILE_MODES.HYDROGEN };
+  }
+  if (/^gemini-(?:4-|pro-orchestrator-)?neon/i.test(norm)) {
+    return { family: 'neon_family', mode: PROMPT_PROFILE_MODES.NEON };
+  }
+  if (/^gemini-(?:4-)?carbon/i.test(norm)) {
+    return isTranslationCycle({ title, plan })
+      ? { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N }
+      : { family: 'neon_family', mode: PROMPT_PROFILE_MODES.NEON };
+  }
+  return { family: 'helium_family', mode: PROMPT_PROFILE_MODES.HELIUM };
+}
+
+export function detectVerificationProfile({ repo = '', repoName = '', title = '', plan = '', acceptanceCriteria = [] } = {}) {
+  const rName = String(repoName || (repo ? path.basename(String(repo)) : '')).trim().toLowerCase();
+  const text = [title, plan, ...(Array.isArray(acceptanceCriteria) ? acceptanceCriteria : [])]
+    .join('\n')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  if (/^(?:agy-gemini-orchestrator|performancehelper|agy-vision)$/.test(rName)) {
+    if (/(?:\.(?:html|css)\b|\b(?:monitor\.html|app\.html)\b)/.test(text)) {
+      return 'desktop_ui';
+    }
+    return 'headless_core';
+  }
+  if (
+    /gametranslation|gametrans|gujian-translation/.test(rName) ||
+    (!/^agy-/.test(rName) &&
+      /(?:\b(?:av_check_l10n|av_plan_l10n|insert_qa_vision|l10n_[a-z0-9_]+|untranslated|nao\s+traduzid\w*|sem\s+traduzir|box[_\s-]*overflow|texto\s+(?:saindo|cortado|vazando)|vwf|mojibake|biblia\s+de\s+localizacao|localization\s+bible|scene_submit_step|disc_pack|subtitle[_\s-]*undub)\b|\.(?:sf2|tsf)\b)/.test(
+        text,
+      ))
+  ) {
+    return 'game_l10n';
+  }
+  if (
+    /psxrecomp|ps2recomp|busin|wildarms|tiandi\s*jie|recomp/.test(rName) ||
+    (!/^agy-/.test(rName) &&
+      /(?:--qa-dump\b|\b(?:rqabuf|game_smoke|av_check_dump|av_run_scene|av_run_batch|vis_[a-z0-9_]+|crt-lottes|walkmesh|vulkan|spu2|gs\s+render|fmv|sprite\s+clip|clones?\s+do\s+cursor|tela\s+titulo\s+preta)\b)/.test(
+        text,
+      ))
+  ) {
+    return 'recomp_gfx';
+  }
+  if (/^prisma(?:-player)?$/.test(rName)) {
+    if (
+      /(?:\b(?:hud|osd|ui|janela|window|direct2d|directwrite|gpui|miniatura|timeline|screenshot|ambilight|crop|stats\s+for\s+nerds|release|overlay|layout|agent-desktop)\b|\.(?:html|css|tsx|jsx)\b)/.test(
+        text,
+      )
+    ) {
+      return 'desktop_ui';
+    }
+    return 'headless_core';
+  }
+  if (
+    /(?:\b(?:ui|hud|osd|overlay|css|html|jsx|tsx|gpui|direct2d|directwrite|layout|screenshot|monitor\.html|app\.html|agent-desktop)\b)/.test(
+      text,
+    )
+  ) {
+    return 'desktop_ui';
+  }
+  return 'headless_core';
+}
+
+export function resolveVerificationProfile({
+  verificationProfile = 'auto',
+  repo = '',
+  repoName = '',
+  title = '',
+  plan = '',
+  acceptanceCriteria = [],
+} = {}) {
+  const requested = String(verificationProfile || 'auto').trim().toLowerCase();
+  if (!VALID_VERIFICATION_PROFILES.includes(requested)) {
+    throw new Error(
+      `Unsupported verification_profile "${verificationProfile}". Use one of: ${VALID_VERIFICATION_PROFILES.join(', ')}`,
+    );
+  }
+  if (requested !== 'auto') return requested;
+  return detectVerificationProfile({ repo, repoName, title, plan, acceptanceCriteria });
 }
 
 export function stripBom(text) {
@@ -166,7 +269,7 @@ for (const candidate of [
   }
 }
 
-function fallbackClassifyCycle(promptText) {
+export function fallbackClassifyCycle(promptText) {
   const norm = String(promptText || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -175,32 +278,90 @@ function fallbackClassifyCycle(promptText) {
     /\b(?:[\w-]+\.(?:cpp|cc|c|h|hpp|rs|py|mjs|js|ts|ps1|glsl|hlsl|wgsl)|cargo|rustc|cmake|ninja|pytest|node\s+--test|npm\s+test|unit\s+tests?)\b/.test(
       norm,
     );
-  if (
-    !codeSignal &&
+  const visualQa =
     /\b(?:av_check_dump|av_check_l10n|av_plan_l10n|av_ocr_status|av_run_scene|av_run_batch|av_suite_status|av_diff_golden|av_promote_golden|av_build_gallery|insert_qa_vision|fotografar|take\s+screenshots?|qa\s+visual)\b/.test(
       norm,
-    )
-  ) {
+    );
+  if (!codeSignal && visualQa) {
     return { modelId: 'gemini-helium-medium', isTranslation: false, reasons: ['agy-vision / visual QA (Helium Medium)'] };
   }
-  if (!codeSignal && (TRANSLATION_CYCLE_RE.test(norm) || /\b(?:vwf_shorten_overflows|biblia\.md)\b/.test(norm))) {
-    if (/\b(?:biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|biblia\.md|bible_sync|glossary_upsert|glossary_promote_to_series)\b/.test(norm)) {
+
+  const criticalSurgical =
+    /\b(?:psxrecomp|ps2recomp|recomp|spu2|vulkan|spir-?v|glsl|hlsl|wgsl|shader|deadlocks?|race\s+conditions?|data\s+races?|lock-?free|memory\s+corruption|use-?after-?free|undefined\s+behavior|segfaults?|oauth|jwt\b|crypto|criptografia|auditoria|ponytail-audit)\b/.test(
+      norm,
+    ) ||
+    /\b(?:(?:helium[\s_-]*x[\s_-]*high|neon[\s_-]*high)[\s\S]{0,40}(?:falh\w*|fail(?:ed|ure|ing|s)?)|(?:falh\w*|fail(?:ed|ure|ing|s)?)[\s\S]{0,40}\b(?:helium[\s_-]*x[\s_-]*high|neon[\s_-]*high))\b/.test(
+      norm,
+    );
+  const perfOrStoragePrecision =
+    /\b(?:desempenho|performance\s+(?:optimization|study|profiling)|hot-?path|frametime|frame\s+pacing|profiling|bottleneck|branch-and-bound|mvcc|wal\b|write-?ahead|snapshot\s+isolation|crash\s+recovery)\b/.test(
+      norm,
+    );
+  const debugRootCause = /\b(?:root\s+cause|causa\s+raiz|subtle\s+bugs?|heisenbugs?)\b/.test(norm);
+  const rootCauseOrRetry = debugRootCause || /\b(?:retry|segunda\s+tentativa)\b/.test(norm);
+  const archIsoWatcher =
+    /\b(?:arquitetura|architecture|redesign|inserir-iso|pointer\s+table|watcher)\b/.test(norm);
+
+  const translationExcluded = criticalSurgical || perfOrStoragePrecision || debugRootCause || archIsoWatcher;
+  if (
+    !codeSignal &&
+    !translationExcluded &&
+    (TRANSLATION_CYCLE_RE.test(norm) ||
+      /\b(?:vwf_shorten_overflows|biblia\.md|cenas?-chave|key\s+scenes?|kakekotoba|shuangguan|duilian|desempate\s+cego)\b/.test(
+        norm,
+      ))
+  ) {
+    const hasExplicitGlossaryAuthoring =
+      /\b(?:biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|biblia\.md|biblia\s+da\s+serie|series\s+bible|bible_sync|glossary_upsert|glossary_promote_to_series|glossario_serie)\b/.test(
+        norm,
+      );
+    const hasGlossaryTerm = /\b(?:glossario|glossary)\b/.test(norm);
+    const isGlossaryReferenceOnly =
+      !hasExplicitGlossaryAuthoring &&
+      hasGlossaryTerm &&
+      /\b(?:(?:following|using|per|with|respecting|against|according\s+to|check(?:ing)?|consult(?:ing)?|match(?:ing)?|adher(?:e|ing)\s+to)\s+(?:the\s+|our\s+|this\s+|existing\s+|locked\s+|series\s+|project\s+){0,3}glossary|(?:seguindo|usando|utilizando|conforme|respeitando|consultando|mantendo|com\s+base\s+no|de\s+acordo\s+com)\s+(?:o\s+|a\s+|nosso\s+|este\s+|existente\s+|atual\s+|travado\s+){0,3}glossario)\b/.test(
+        norm,
+      ) &&
+      !/\b(?:create|build|author|write|draft|update|edit|expand|add|sync|promote|establish|lock|bootstrap|gerar|gere|criar|crie|construir|construa|montar|monte|atualizar|atualize|editar|edite|expandir|expanda|adicionar|adicione|sincronizar|sincronize|promover|promova|travar|trave|definir|defina)\s+(?:the\s+|a\s+|o\s+|an\s+|new\s+|living\s+|localization\s+|series\s+|novo\s+|vivo\s+){0,3}(?:glossary|glossario|bible|biblia)\b/.test(
+        norm,
+      );
+    const isKeySceneOrStep4 =
+      /\b(?:cenas?-chave|key\s+scenes?|poemas?|poetry|trocadilhos?|wordplay|kakekotoba|shuangguan|duilian|cross-?scene|passo\s*4|step\s*4|desempate\s+cego)\b/.test(
+        norm,
+      );
+    const isStep123 = /\b(?:passo|step)\s*[123]\b/.test(norm);
+
+    if (
+      /\b(?:glossary_upsert|glossary_promote_to_series|bible_sync)\b/.test(norm) ||
+      (!isStep123 && !isKeySceneOrStep4 && (hasExplicitGlossaryAuthoring || (hasGlossaryTerm && !isGlossaryReferenceOnly)))
+    ) {
       return { modelId: 'gemini-4-carbon-high', isTranslation: true, reasons: ['Localization Bible / Glossary (Carbon High)'] };
     }
-    if (/\b(?:cenas?-chave|key\s+scenes?|poemas?|poetry|trocadilhos?|wordplay|kakekotoba|shuangguan|duilian|cross-?scene|passo\s*4|step\s*4|desempate\s+cego)\b/.test(norm)) {
+    if (isKeySceneOrStep4) {
       return { modelId: 'gemini-4-neon-high', isTranslation: true, reasons: ['Key scenes / poetry / wordplay / Step 4 (Neon High)'] };
     }
     return { modelId: 'gemini-helium-high', isTranslation: true, reasons: ['General literary translation (Helium High)'] };
   }
-  if (
-    /\b(?:psxrecomp|ps2recomp|recomp|spu2|vulkan|spir-?v|glsl|hlsl|wgsl|shader|deadlocks?|race\s+conditions?|data\s+races?|mvcc|wal\b|memory\s+corruption|use-?after-?free|undefined\s+behavior|segfaults?|oauth|jwt\b|crypto|criptografia|auditoria|ponytail-audit)\b/.test(
-      norm,
-    )
-  ) {
-    return { modelId: 'gemini-4-neon-xhigh', isTranslation: false, reasons: ['Critical systems / security / audit (Neon XHigh)'] };
+  if (criticalSurgical) {
+    return {
+      modelId: 'gemini-4-neon-xhigh',
+      isTranslation: false,
+      reasons: ['Critical systems / security / audit / 2nd retry (Neon XHigh)'],
+    };
   }
-  if (/\b(?:arquitetura|architecture|redesign|inserir-iso|watcher|desempenho|frametime|profiling|root\s+cause|causa\s+raiz|edge\s+cases?|retry|segunda\s+tentativa)\b/.test(norm)) {
-    return { modelId: 'gemini-helium-xhigh', isTranslation: false, reasons: ['Architecture / inserir-iso / root-cause / perf (Helium XHigh)'] };
+  if (perfOrStoragePrecision || rootCauseOrRetry) {
+    return {
+      modelId: 'gemini-4-neon-high',
+      isTranslation: false,
+      reasons: ['Performance / MVCC-WAL / root-cause / 1st retry (Neon High)'],
+    };
+  }
+  if (archIsoWatcher) {
+    return {
+      modelId: 'gemini-helium-xhigh',
+      isTranslation: false,
+      reasons: ['Architecture / inserir-iso / watcher (Helium XHigh)'],
+    };
   }
   if (
     !codeSignal &&
@@ -696,6 +857,14 @@ export function loadConfig(overrides = {}) {
     parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_ANALISE) ??
     parseBoolOption(fileCfg.autoAnalise) ??
     true;
+  const explicitAutoEvidenceGate =
+    parseBoolOption(overrides.autoEvidenceGate) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE) !== undefined;
+  const autoEvidenceGate =
+    parseBoolOption(overrides.autoEvidenceGate) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE) ??
+    parseBoolOption(fileCfg.autoEvidenceGate) ??
+    (overrides.ignoreConfigFile === true ? false : true);
   const syncModelRouter =
     parseBoolOption(overrides.syncModelRouter) ??
     parseBoolOption(process.env.AGY_ORCHESTRATOR_SYNC_MODEL_ROUTER) ??
@@ -774,6 +943,8 @@ export function loadConfig(overrides = {}) {
     noAuth,
     trustProxy,
     autoAnalise,
+    autoEvidenceGate,
+    explicitAutoEvidenceGate,
     syncModelRouter,
     modelRouterConfigPath,
     ignoreConfigFile: overrides.ignoreConfigFile === true,
@@ -832,6 +1003,12 @@ export function resolveLiveCycleDefaults(config = {}) {
   let defaultExecutor = config.defaultExecutor || 'auto';
   let autoAnalise = config.autoAnalise !== undefined ? Boolean(config.autoAnalise) : true;
   let maxIterations = Number.isInteger(config.maxIterations) ? config.maxIterations : 3;
+  let autoEvidenceGate =
+    config.autoEvidenceGate !== undefined
+      ? Boolean(config.autoEvidenceGate)
+      : config.ignoreConfigFile === true
+        ? false
+        : true;
 
   const fileCfg = readConfigFile(config.ignoreConfigFile === true);
 
@@ -850,6 +1027,13 @@ export function resolveLiveCycleDefaults(config = {}) {
     }
   }
 
+  if (!config.explicitAutoEvidenceGate) {
+    const parsedGate = parseBoolOption(fileCfg.autoEvidenceGate);
+    if (parsedGate !== undefined) {
+      autoEvidenceGate = parsedGate;
+    }
+  }
+
   if (!config.explicitMaxIterations && fileCfg.maxIterations !== undefined) {
     const n = Number(fileCfg.maxIterations);
     if (Number.isInteger(n) && n >= 1 && n <= 5) {
@@ -857,5 +1041,5 @@ export function resolveLiveCycleDefaults(config = {}) {
     }
   }
 
-  return { defaultExecutor, autoAnalise, maxIterations };
+  return { defaultExecutor, autoAnalise, maxIterations, autoEvidenceGate };
 }

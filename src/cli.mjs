@@ -55,13 +55,14 @@ Options:
   --repos <a,b>          Comma-separated allowed repository paths
   --repo-roots <a,b>     Comma-separated workspace root directories to scan for Git repos
   --exclude-repos <a,b>  Comma-separated repository paths or names to exclude
-  --executor <alias>     Default executor (auto|helium-medium|hydrogen-high|helium-xhigh|neon-xhigh|helium-high|neon-high)
+  --executor <alias>     Default executor (auto|helium-medium|hydrogen-high|helium-xhigh|neon-high|neon-xhigh|helium-high)
                          - auto (Model Router, default): classifies cycle title+plan via agy-toolkit/model-router
                          - helium-medium (Helium Mid): reads, docs, simple UI, agy-vision QA, 1-2 file fixes
-                         - hydrogen-high (Hydrogen High): main coding workhorse (multi-file features, parsers, tests, CLI/MCP)
-                         - helium-xhigh (Helium XHigh): architecture/redesign, inserir-iso, watcher, perf, root-cause, 1st retry
-                         - neon-xhigh (Neon XHigh): surgical ceiling (recomp/Vulkan/GS/SPU2/concurrency/UB/security/auditoria)
-                         - helium-high / neon-high: literary translation (~88% general scenes vs key scenes/poetry/puns)
+                         - hydrogen-high (Hydrogen High): main coding workhorse (multi-file features, parsers/codecs, tests, CLI/MCP, checksums)
+                         - helium-xhigh (Helium XHigh): architecture/redesign, inserir-iso, /watcher, wide mechanical sweeps
+                         - neon-high (Neon High): /desempenho, hot-path/MVCC/WAL, root-cause, 1st retry (+ key literary scenes/Step 4)
+                         - neon-xhigh (Neon XHigh): surgical XHigh ceiling (recomp/Vulkan/SPU2/deadlocks/UB/security/auditoria/2nd retry)
+                         - helium-high: literary translation (~88% general scenes)
   --max-iterations <1-5> Max execute/fix rounds per cycle (default: 3)
   --backend <mode>       Execution backend: auto|conversation|cli (default: auto)
   --no-analise           Disable mandatory in-session /analise subagent (same model/effort) (default: enabled)
