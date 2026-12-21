@@ -59,6 +59,7 @@ import {
   buildAnalisePrompt,
   buildFixPrompt,
   buildImplementPrompt,
+  buildMaxQualityDirectiveBlock,
   buildModelDirectiveBlock,
   buildVerificationLoopBlock,
   collectConversationTelemetry,
@@ -5622,6 +5623,11 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
   assert.match(heliumPrompt, /Visual QA Inspector/);
   assert.match(heliumPrompt, /`Verification:`/);
   assert.match(heliumPrompt, /APPROVED — 0 findings/);
+  assert.match(heliumPrompt, /Craft, SOTA & Optimization Bar/);
+  assert.match(heliumPrompt, /Would the user have to ask to redo this\?/);
+  assert.match(heliumPrompt, /Max-Quality & Optimization Contract/);
+  assert.match(heliumPrompt, /linear frame blending with ghosting/);
+  assert.match(heliumPrompt, /worst-case/);
   assert.match(heliumPrompt, /Machine-to-machine reporting rule \(Orchestrator <-> Worker\)/);
   assert.match(heliumPrompt, /precise technical English/);
   assert.match(heliumPrompt, /anything not fixed\/out-of-scope and items needing a separate follow-up session/);
@@ -5635,12 +5641,19 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
   assert.match(hydrogenPrompt, /Convention discipline/);
   assert.match(hydrogenPrompt, /cross-module integration tests/);
   assert.match(hydrogenPrompt, /APPROVED — 0 findings/);
+  assert.match(hydrogenPrompt, /Max-Quality & Optimization Contract/);
 
   const neonPrompt = buildImplementPrompt(baseCycle, { autoAnalise: false });
   assert.match(neonPrompt, /goal_guardrailed/);
   assert.match(neonPrompt, /BLAST-RADIUS LOCK/);
   assert.match(neonPrompt, /Immutable \/ Untouchable Paths \(DO NOT MODIFY\): src\/abi\.h, crates\/core\/src\/schema\.rs/);
   assert.match(neonPrompt, /Evidence-backed optimization/);
+  assert.match(neonPrompt, /Max-Quality & Optimization Contract/);
+
+  const maxQualityBlock = buildMaxQualityDirectiveBlock();
+  assert.match(maxQualityBlock, /^[\r\n]+Max-Quality & Optimization Contract \(Anti-MVP — implicit default\):/);
+  assert.match(maxQualityBlock, /SOTA/);
+  assert.match(maxQualityBlock, /slow polling over events/);
 
   const l10nPrompt = buildImplementPrompt(
     { ...baseCycle, executorModel: 'claude-opus-5-5-high', verificationProfile: 'game_l10n' },
@@ -5661,6 +5674,8 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
   assert.match(neonFix, /precise technical English/);
   assert.match(neonFix, /anything not fixed\/out-of-scope and items needing a separate follow-up session/);
   assert.match(neonFix, /all modified\/created files/);
+  assert.match(neonFix, /Craft, SOTA & Optimization Bar/);
+  assert.match(neonFix, /Max-Quality & Optimization Contract/);
 
   const analisePrompt = buildAnalisePrompt({
     cycle: baseCycle,
@@ -5670,6 +5685,14 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
     guides: ['cpp.md'],
     uiTouched: false,
   });
+  assert.match(analisePrompt, /Craft, SOTA & Optimization Bar/);
+  assert.match(analisePrompt, /Would the user have to ask to redo this\?/);
+  assert.match(analisePrompt, /do NOT excuse low-craft shortcuts without proven hardware\/API limits/);
+  assert.match(analisePrompt, /APPROVED — 0 findings/);
+  assert.match(analisePrompt, /Strictly read-only mode/);
+  assert.match(analisePrompt, /"Spec Compliance"/);
+  assert.match(analisePrompt, /"Code Quality"/);
+  assert.match(analisePrompt, /"Not Evaluated"/);
   const analiseFixPrompt = buildAnaliseFixPrompt({
     cycle: baseCycle,
     analiseReport: '1. Must src/render.cpp:10 clamp negative UV',
@@ -6905,7 +6928,21 @@ test('29. Incremental Repo Brain: indexing, cache hit, manifest invalidation, no
   assert.match(symptomPrompt, /hybrid-recomp-v2/);
   assert.match(symptomPrompt, /crates\/core\/src\/lib\.rs/);
   assert.match(symptomPrompt, /cargo test --workspace -j 2/);
-  assert.match(symptomPrompt, /Known Repo Pitfalls & Invariants/);
+  assert.match(symptomPrompt, /Known Repo Quality Bars, Pitfalls & Invariants/);
+
+  // quality_bar notes rank with invariants (above pitfall/note) and survive eviction
+  const qBarRes = addRepoBrainNote(repoDir, {
+    text: 'Frame interpolation must use motion-compensated optical flow, never naive linear blending with ghosting',
+    kind: 'quality_bar',
+    source: 'manual',
+    dataDir,
+  });
+  assert.equal(qBarRes.added, true);
+  assert.equal(qBarRes.note.kind, 'quality_bar');
+  const qBarPrompt = buildRepoBrainPromptBlock({ repo: repoDir, dataDir, maxChars: 1800 });
+  const qBarIdx = qBarPrompt.indexOf('[quality_bar]');
+  const pitfallIdx = qBarPrompt.indexOf('[pitfall]');
+  assert.ok(qBarIdx >= 0 && pitfallIdx > qBarIdx, 'quality_bar notes must sort ahead of pitfall notes');
 
   // Non-resume buildFixPrompt injects Repo Brain while resume skips it
   const mockCycle = {
@@ -6993,8 +7030,59 @@ test('29. Incremental Repo Brain: indexing, cache hit, manifest invalidation, no
     assert.equal(analiseHarvest.recorded, 1);
 
     const withLessons = getRepoBrain(repoDir, { dataDir });
-    assert.ok(withLessons.notes.some((n) => /Clamp VWF glyph width/.test(n.text)));
-    assert.ok(withLessons.notes.some((n) => /off-by-one slice bounds/.test(n.text)));
+    assert.ok(withLessons.notes.some((n) => /Clamp VWF glyph width/.test(n.text) && n.kind === 'pitfall'));
+    assert.ok(withLessons.notes.some((n) => /off-by-one slice bounds/.test(n.text) && n.kind === 'pitfall'));
+
+    // Anti-shortcut / quality-bar lessons from review & /analise harvest as kind: 'quality_bar'
+    const qBarHarvest = recordCycleLessonsInRepoBrain({
+      repo: repoDir,
+      cycleId: cyc.id,
+      review: {
+        verdict: 'changes_requested',
+        feedback: '- Replace linear blending in src/video.cpp with block-matched pixel warp',
+      },
+      analise: {
+        fixApplied: true,
+        fixSummary: 'Fixed ponytail: polling timer on audio callback in crates/core/src/lib.rs.',
+      },
+      dataDir,
+    });
+    assert.equal(qBarHarvest.recorded, 2);
+    assert.equal(qBarHarvest.notes[0].kind, 'quality_bar');
+    assert.equal(qBarHarvest.notes[1].kind, 'quality_bar');
+
+    const qBarHarvest2 = recordCycleLessonsInRepoBrain({
+      repo: repoDir,
+      cycleId: cyc.id,
+      review: {
+        verdict: 'changes_requested',
+        feedback: '- Avoid linear frame blending on UI fade transitions in src/ui.cpp',
+      },
+      analise: {
+        fixApplied: true,
+        fixSummary: 'Fixed shortcut: sleep loop in src/sync.mjs.',
+      },
+      dataDir,
+    });
+    assert.equal(qBarHarvest2.recorded, 2);
+    assert.equal(qBarHarvest2.notes[0].kind, 'quality_bar');
+    assert.equal(qBarHarvest2.notes[1].kind, 'quality_bar');
+
+    const guideOut = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.match(guideOut.analise_policy, /Craft, SOTA & Optimization Bar/);
+    assert.match(guideOut.prompt_shaping_policy, /Max-Quality & Optimization Contract/);
+    assert.match(guideOut.repo_brain_policy, /quality_bar/);
+
+    const mcpQBar = (
+      await mcp.callTool('repo_brain', {
+        repo: 'hybrid-game-recomp',
+        action: 'add_note',
+        kind: 'quality_bar',
+        note: 'Verify zero allocations on shader uniform hot-path before shipping',
+      })
+    ).structuredContent;
+    assert.equal(mcpQBar.added, true);
+    assert.equal(mcpQBar.note.kind, 'quality_bar');
 
     // Secret straddling char 220 must still be redacted before length clipping
     const straddleRes = recordCycleLessonsInRepoBrain({
@@ -7012,11 +7100,11 @@ test('29. Incremental Repo Brain: indexing, cache hit, manifest invalidation, no
 
     // Clipped prompt block must not leave a dangling pitfall header with zero notes beneath it
     const baseHeaderOnlyLen = buildRepoBrainPromptBlock({ repo: repoDir, dataDir, maxChars: 1800 })
-      .split('\n- Known Repo Pitfalls & Invariants:')[0].length;
+      .split('\n- Known Repo Quality Bars, Pitfalls & Invariants:')[0].length;
     const tightCap = baseHeaderOnlyLen + 40;
     const noDangle = buildRepoBrainPromptBlock({ repo: repoDir, dataDir, maxChars: tightCap });
     assert.ok(noDangle.length <= tightCap);
-    assert.ok(!noDangle.endsWith('- Known Repo Pitfalls & Invariants:'));
+    assert.ok(!noDangle.endsWith('- Known Repo Quality Bars, Pitfalls & Invariants:'));
 
     const cleared = (await mcp.callTool('repo_brain', { repo: 'hybrid-game-recomp', action: 'clear_notes' }))
       .structuredContent;

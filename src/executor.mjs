@@ -145,7 +145,8 @@ export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides,
       `1. Read ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/AVISOS.md first, then the guides for touched languages (${guidesText} in ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/). If ~/.claude/pacotes/guias-revisao/ exists on this machine, read it as a supplement.\n` +
       `2. Follow the ponytail-review skill (~/.gemini/config/plugins/ponytail/skills/ponytail-review/SKILL.md; fallback if missing: ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/ponytail-review.md) over the saved patch and connected code (read surrounding files, callers, and tests — not only the +/- diff lines).\n` +
       `3. Strictly read-only mode: do NOT modify files or git state, do NOT run builds/tests, do NOT spawn subagents or invoke /analise. Every finding requires file:line (or file::function), severity (Must/Should/Nice), and a concrete failure case — no personal preference or vague concerns.\n` +
-      `4. Output:\n` +
+      `4. Craft, SOTA & Optimization Bar: ask "Would the user have to ask to redo this?" — flag naive MVP shortcuts, avoidable hot-path bottlenecks, unnecessary allocations, silent quality degradation, or unverified worst-case motion/edges as findings. Note that \`shortcut:\` / \`ponytail:\` comments do NOT excuse low-craft shortcuts without proven hardware/API limits.\n` +
+      `5. Output:\n` +
       `   - If 0 findings across both parts: respond only with \`APPROVED — 0 findings\` + 1 line stating what was checked.\n` +
       `   - Otherwise, return the sections "Spec Compliance", "Code Quality" (Must/Should/Nice with file:line), and "Not Evaluated".`
   );
@@ -226,6 +227,18 @@ export function buildModelDirectiveBlock(modelId, cycle = {}) {
     `3. Mandatory edge-case matrix: test bounds/overflow limits, empty or truncated inputs, encoding/CJK/diacritics, state transitions, and error/cleanup paths.\n` +
     `4. Zero stubs/TODOs/placeholders: never leave partial implementations or hardcoded bypasses.` +
     immutableLines
+  );
+}
+
+/**
+ * Compact implicit Max-Quality & Optimization contract injected into implementation and fix prompts.
+ */
+export function buildMaxQualityDirectiveBlock() {
+  return (
+    `\n\nMax-Quality & Optimization Contract (Anti-MVP — implicit default):\n` +
+    `- SOTA vs. naive check: before editing non-trivial features, algorithms, graphics, audio, UI, or hot paths, compare the naive approach against the best feasible SOTA approach within real CPU/GPU/memory/latency budgets.\n` +
+    `- Anti-shortcut blacklist: NEVER ship naive MVP shortcuts (e.g., linear frame blending with ghosting instead of motion-compensated interpolation, slow polling over events, silent quality-degrading fallbacks, or unmeasured hot-path code) when a clearly superior feasible option exists.\n` +
+    `- Measurable targets & worst-case verification: define concrete quality/efficiency targets and verify worst-case scenarios (fast motion/transitions, edge inputs, boundary sizes, allocations, and tail latency).`
   );
 }
 
@@ -1007,7 +1020,7 @@ function buildInSessionAnaliseBlock() {
     `\n\nMandatory In-Session /analise Subagent Gate (Single-Session Policy — Same Model & Effort):\n` +
     `After implementing and running initial build/tests, whenever files were modified or created in the repository, before finishing this master session:\n` +
     `1. Materialize the clean diff (\`git diff HEAD\` plus relevant untracked new files, excluding lockfiles/\`target\`/\`build\`/\`dist\`/\`node_modules\`) to \`<Artifact Directory Path>/scratch/analise-diff.patch\`.\n` +
-    `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
+    `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + Craft, SOTA & Optimization Bar check: ask "Would the user have to ask to redo this?" and flag naive MVP shortcuts, avoidable hot-path bottlenecks, unnecessary allocations, silent quality degradation, or unverified worst-case motion/edges without excusing \`shortcut:\`/\`ponytail:\` comments lacking proven hardware/API limits + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
     `3. Receive the subagent findings back inside THIS master session: if it returns \`APPROVED — 0 findings\`, proceed to the final summary; otherwise inspect and fix ALL confirmed findings directly in this master session (single anti-loop pass — do NOT re-run \`/analise\` on the fix) and re-run builds/tests synchronously after the last edit.\n` +
     `4. Include in the final summary a \`/analise:\` line/section with \`APPROVED — 0 findings\` or 1 line per finding (\`fixed\`, \`false_positive (<reason>)\`, \`not_fixed (<reason>)\`).`
   );
@@ -1087,6 +1100,7 @@ export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '', 
     : '';
   const tail =
     buildModelDirectiveBlock(effectiveModel, cycle) +
+    buildMaxQualityDirectiveBlock() +
     buildVerificationLoopBlock(cycle) +
     (autoAnalise ? buildInSessionAnaliseBlock() : '');
   const prefix =
@@ -1146,6 +1160,7 @@ export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, mo
   const latestRound = cycle.rounds[cycle.rounds.length - 1];
   const tail =
     buildModelDirectiveBlock(effectiveModel, cycle) +
+    buildMaxQualityDirectiveBlock() +
     buildVerificationLoopBlock(cycle) +
     (autoAnalise ? buildInSessionAnaliseBlock() : '');
   const header = isResume

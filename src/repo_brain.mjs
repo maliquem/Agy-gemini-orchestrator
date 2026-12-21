@@ -7,7 +7,10 @@ import { SECRET_FILE_RE, SKIP_DIRS, redactSecrets } from './workspace.mjs';
 
 export const MAX_BRAIN_NOTES = 12;
 export const MAX_NOTE_CHARS = 220;
-export const VALID_NOTE_KINDS = new Set(['pitfall', 'invariant', 'command', 'note']);
+export const VALID_NOTE_KINDS = new Set(['pitfall', 'invariant', 'quality_bar', 'command', 'note']);
+
+const QUALITY_BAR_LESSON_RE =
+  /(?:\b(?:quality[_\s-]*bar|gold[_\s-]*standard|anti[_\s-]*mvp|naive\s+(?:shortcut|fallback|blend)|linear\s+(?:frame\s+)?blend(?:ing)?|ghosting|smearing|optical[_\s-]*flow|motion[_\s-]*comp(?:ensation|ensated)?|hot[_\s-]*path|sota|low[_\s-]*craft|frame\s+interpolation)\b|\b(?:shortcut|ponytail):)/i;
 
 const TRANSIENT_NOISE_RE =
   /\b(?:429|quota[\s_-]+exceeded|rate[\s_-]+limit|etimedout|timed?\s*out\s+(?:waiting|after)|build[\s_-]+queue[\s_-]+blocked|econnrefused)\b/i;
@@ -54,6 +57,7 @@ const CANONICAL_ENTRYPOINTS = [
 
 const NOTE_KIND_RANK = Object.freeze({
   invariant: 2,
+  quality_bar: 2,
   pitfall: 1,
   command: 0,
   note: 0,
@@ -824,8 +828,12 @@ function extractAnaliseFixes(fixSummary) {
   return out;
 }
 
+function classifyHarvestedLessonKind(text) {
+  return QUALITY_BAR_LESSON_RE.test(String(text || '')) ? 'quality_bar' : 'pitfall';
+}
+
 /**
- * Automatically harvests concise, non-transient pitfall lessons from
+ * Automatically harvests concise, non-transient pitfall and quality_bar lessons from
  * `changes_requested` reviews and `/analise` `fixApplied` summaries.
  */
 export function recordCycleLessonsInRepoBrain({ repo, cycleId = '', analise = null, review = null, dataDir = null } = {}) {
@@ -837,7 +845,7 @@ export function recordCycleLessonsInRepoBrain({ repo, cycleId = '', analise = nu
     if (lesson) {
       const res = addRepoBrainNote(repo, {
         text: lesson,
-        kind: 'pitfall',
+        kind: classifyHarvestedLessonKind(lesson),
         source: cycleId || 'review',
         dataDir,
       });
@@ -851,7 +859,7 @@ export function recordCycleLessonsInRepoBrain({ repo, cycleId = '', analise = nu
     for (const fixText of fixes) {
       const res = addRepoBrainNote(repo, {
         text: fixText,
-        kind: 'pitfall',
+        kind: classifyHarvestedLessonKind(fixText),
         source: src,
         dataDir,
       });
@@ -890,7 +898,7 @@ export function buildRepoBrainPromptBlock({ repo, dataDir = null, maxChars = 180
     lines.push(`- Build/Test: ${cmds.join(' ; ')}`);
   }
 
-  const pitfallHeader = '- Known Repo Pitfalls & Invariants:';
+  const pitfallHeader = '- Known Repo Quality Bars, Pitfalls & Invariants:';
   const sortedNotes = sortNotesForDisplay(brain.notes || []);
   if (sortedNotes.length) {
     lines.push(pitfallHeader);
