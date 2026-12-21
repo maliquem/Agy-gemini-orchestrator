@@ -13,6 +13,13 @@ import {
 import { isBuildQueueBlockedByOtherRepo, readBuildQueueSnapshot } from './executor.mjs';
 import { TERMINAL_STATUSES } from './store.mjs';
 import {
+  addRepoBrainNote,
+  clearRepoBrainNotes,
+  getRepoBrain,
+  recordCycleLessonsInRepoBrain,
+  removeRepoBrainNote,
+} from './repo_brain.mjs';
+import {
   getGitSnapshot,
   listAllowedReposInfo,
   listRepoFiles,
@@ -250,6 +257,30 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: 'repo_brain',
+    description:
+      'Reads, refreshes, or manages persistent per-repository structural & pitfall memory (Repo Brain: stack, toolchain, entrypoints, build/test commands, and learned pitfalls/invariants).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'Repo name or full path from list_repos.' },
+        action: {
+          type: 'string',
+          enum: ['get', 'refresh', 'add_note', 'remove_note', 'clear_notes'],
+          description: 'Action to perform (default "get").',
+        },
+        note: { type: 'string', description: 'Concise pitfall, invariant, or command note (for add_note).' },
+        kind: {
+          type: 'string',
+          enum: ['pitfall', 'invariant', 'command', 'note'],
+          description: 'Note category (default "pitfall").',
+        },
+        note_id: { type: 'string', description: 'Note ID to remove (for remove_note).' },
+      },
+      required: ['repo'],
+    },
+  },
 ];
 
 function okJson(obj) {
@@ -419,7 +450,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           }));
           return okJson({
             workflow: [
-              '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
+              '1. Inspect the codebase using repo_brain (cached stack/entrypoints/build-test commands/learned pitfalls), list_files, read_file, search_code, and git_diff.',
               '2. Leave executor="auto" (recommended — delegates directly to agy-toolkit model-router) or pick from the 5 engineering Pareto tiers: helium-medium (Helium Mid + agy-vision QA), hydrogen-high (Hydrogen High main coding workhorse), helium-xhigh (Helium XHigh architecture/inserir-iso/watcher), neon-high (Neon High /desempenho/MVCC-WAL/root-cause/1st retry), or neon-xhigh (Neon XHigh surgical ceiling + 2nd retry). Literary translation / gametrans cycles use helium-high (~88% general scenes), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in opus-high / sonnet-high.',
               '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
               '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, the single worker session runs a clean-context /analise subagent via Model="inherit" — protected against Carbon inheritance by model-router — and fixes findings in-session without spawning extra sessions).',
@@ -440,6 +471,8 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
               'Generalist closed-loop QA profiles (auto-detected or explicitly set via verification_profile): recomp_gfx (up to 4 internal visual passes: build/test -> --qa-dump/game_smoke -> agy-vision VIS_*/AUD_* -> Helium Medium Visual QA Inspector), game_l10n (up to 4 internal passes: build/pack -> capture -> agy-vision/insert_qa_vision 7 L10N_* rules -> Visual QA Inspector for box overflow/untranslated .SF2/.TSF/alpha), desktop_ui (real UI state captures -> img_inspect/contact sheet -> Visual QA Inspector), headless_core (edge-case regression tests + synchronous build/test strictly after last edit).',
             evidence_gate_policy:
               'Post-session Evidence Gate (auto_evidence_gate_default / enforce_evidence_gate): checks immutable_files violations, build/test execution after the last non-scratch repository edit, agy-vision audit (recomp_gfx & game_l10n), and multimodal visual inspection (recomp_gfx, game_l10n & desktop_ui). When enforced and incomplete (with retries and max_iterations remaining), automatically dispatches one fix round before yielding awaiting_review.',
+            repo_brain_policy:
+              'Incremental Repo Brain (repo_brain tool): caches per-repo stack, toolchain, modules/crates, entrypoints, canonical build/test commands, and learned pitfalls/invariants (automatically harvested from changes_requested reviews and /analise fixes), injected at Turn 0 into start_cycle prompts.',
             autonomous_loop_policy:
               'Continuous Plan -> Execute -> Verify loop: Carbon must execute the user’s entire multi-task plan or roadmap end-to-end in the same turn (start_cycle -> poll_cycle -> Verify -> submit_review -> next task) without stopping after each approved task to ask permission to continue. Yield ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
             model_selection_policy: {
@@ -677,6 +710,22 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             summary: args.summary,
             feedback: args.feedback,
           });
+          if (args.verdict === 'changes_requested') {
+            try {
+              recordCycleLessonsInRepoBrain({
+                repo: updated.repo,
+                cycleId,
+                review: {
+                  verdict: args.verdict,
+                  summary: args.summary,
+                  feedback: args.feedback,
+                },
+                dataDir: store?.dataDir || null,
+              });
+            } catch {
+              // non-fatal
+            }
+          }
 
           let fixLaunch = null;
           if (args.verdict === 'changes_requested' && args.auto_fix !== false) {
@@ -753,6 +802,39 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             };
           });
           return okJson({ count: cycles.length, cycles });
+        }
+
+        case 'repo_brain': {
+          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
+          const dataDir = store?.dataDir || null;
+          const action = String(args.action || 'get').trim().toLowerCase();
+          if (action === 'get') {
+            return okJson(getRepoBrain(repo, { dataDir }));
+          }
+          if (action === 'refresh') {
+            return okJson(getRepoBrain(repo, { dataDir, forceRefresh: true }));
+          }
+          if (action === 'add_note') {
+            const noteText = String(args.note || '').trim();
+            if (!noteText) return errText('note is required for action="add_note".');
+            return okJson(
+              addRepoBrainNote(repo, {
+                text: noteText,
+                kind: args.kind || 'pitfall',
+                source: 'mcp',
+                dataDir,
+              }),
+            );
+          }
+          if (action === 'remove_note') {
+            const noteId = String(args.note_id || '').trim();
+            if (!noteId) return errText('note_id is required for action="remove_note".');
+            return okJson(removeRepoBrainNote(repo, { noteId, dataDir }));
+          }
+          if (action === 'clear_notes') {
+            return okJson(clearRepoBrainNotes(repo, { dataDir }));
+          }
+          return errText(`Unknown repo_brain action: ${args.action}`);
         }
 
         default:

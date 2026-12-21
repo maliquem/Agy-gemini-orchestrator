@@ -24,6 +24,7 @@ import {
   snapshotDirtyFingerprints,
 } from './workspace.mjs';
 import { appendToolkitActivity, writeJsonAtomic } from './store.mjs';
+import { buildRepoBrainPromptBlock, recordCycleLessonsInRepoBrain } from './repo_brain.mjs';
 
 export const CLAUDE_QUOTA_ERROR_RE =
   /(?:^|[^a-z0-9])(quota(?:[\s_-]+exceeded)?|insufficient[\s_-]+quota|rate[ _-]?limit(?:ed|[\s_-]+exceeded)?|resource[ _-]?exhausted|too[\s_-]+many[\s_-]+requests|429|credits?[\s_-]+(?:exhausted|insufficient)|insufficient[\s_-]+credits?|out[\s_-]+of[\s_-]+(?:quota|credits|capacity)|model(?:[\s_-]+is)?[\s_-]+(?:unavailable|overloaded)|overloaded[\s_-]+error)(?=$|[^a-z0-9])/i;
@@ -1079,7 +1080,7 @@ function buildWorkerReportingInstruction(focus) {
   return `- Machine-to-machine reporting rule (Orchestrator <-> Worker): this session reports directly to Carbon/Orchestrator (NOT directly to the end user), so override interactive user-chat mode and reply strictly in precise technical English listing: (a) all modified/created files, (b) ${focus}, (c) anything not fixed/out-of-scope and items needing a separate follow-up session, plus \`Verification:\` and \`/analise:\` sections so Carbon can audit rigorously and translate into a humanized report for the user.`;
 }
 
-export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '' } = {}) {
+export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '', dataDir = null } = {}) {
   const effectiveModel = modelId || cycle.executorModel || 'auto';
   const criteria = cycle.acceptanceCriteria.length
     ? `\n\nAcceptance Criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
@@ -1101,9 +1102,27 @@ export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '' }
     `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
     `- Do NOT push to remote.\n` +
     buildWorkerReportingInstruction('what was implemented, exact root causes fixed, and test results');
+  const repoBrainPack = buildRepoBrainPromptBlock({
+    repo: cycle.repo,
+    dataDir,
+    maxChars: 1800,
+    persist: Boolean(dataDir),
+  });
+  const repoBrainBlock = repoBrainPack
+    ? `\n\nRepo Brain Snapshot (cached architecture, build/test commands & learned pitfalls):\n${repoBrainPack}`
+    : '';
   const availForPack = Math.min(
     5500,
-    Math.max(0, MAX_PROMPT_CHARS - prefix.length - mid.length - tail.length - Math.min(String(cycle.plan || '').length, 4000) - 128),
+    Math.max(
+      0,
+      MAX_PROMPT_CHARS -
+        prefix.length -
+        mid.length -
+        tail.length -
+        repoBrainBlock.length -
+        Math.min(String(cycle.plan || '').length, 4000) -
+        128,
+    ),
   );
   const preflightPack = buildPreFlightContextPack({
     repo: cycle.repo,
@@ -1114,12 +1133,15 @@ export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '' }
   const preflightBlock = preflightPack
     ? `\n\nPre-Flight Repository Context (auto-indexed outlines — jump directly to target line ranges without redundant whole-file reads):\n${preflightPack}`
     : '';
-  const planBudget = Math.max(400, MAX_PROMPT_CHARS - prefix.length - mid.length - tail.length - preflightBlock.length - 64);
+  const planBudget = Math.max(
+    400,
+    MAX_PROMPT_CHARS - prefix.length - mid.length - tail.length - repoBrainBlock.length - preflightBlock.length - 64,
+  );
   const boundedPlan = clipSection(cycle.plan, planBudget, 'plan truncated');
-  return clipPrompt(`${prefix}${boundedPlan}${mid}${tail}${preflightBlock}`);
+  return clipPrompt(`${prefix}${boundedPlan}${mid}${tail}${repoBrainBlock}${preflightBlock}`);
 }
 
-export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, modelId = '' } = {}) {
+export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, modelId = '', dataDir = null } = {}) {
   const effectiveModel = modelId || cycle.executorModel || 'auto';
   const latestRound = cycle.rounds[cycle.rounds.length - 1];
   const tail =
@@ -1147,15 +1169,29 @@ export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, mo
   if (!isResume) {
     const remaining = MAX_PROMPT_CHARS - header.length - reviewBlock.length - instructions.length - tail.length - 160;
     if (remaining > 120) {
-      const diffBudget = latestRound?.diffStat ? Math.min(3_000, Math.floor(remaining * 0.25)) : 0;
+      const brainBudget = remaining > 500 ? Math.min(1800, Math.floor(remaining * 0.35)) : 0;
+      const repoBrainPack =
+        brainBudget >= 160
+          ? buildRepoBrainPromptBlock({
+              repo: cycle.repo,
+              dataDir,
+              maxChars: brainBudget,
+              persist: Boolean(dataDir),
+            })
+          : '';
+      const repoBrainBlock = repoBrainPack
+        ? `\n\nRepo Brain Snapshot (cached architecture, build/test commands & learned pitfalls):\n${repoBrainPack}`
+        : '';
+      const afterBrain = Math.max(0, remaining - repoBrainBlock.length);
+      const diffBudget = latestRound?.diffStat ? Math.min(3_000, Math.floor(afterBrain * 0.25)) : 0;
       const diffBlock =
         diffBudget > 80
           ? `\n\nPrevious Round Diff Stat:\n${clipSection(latestRound.diffStat, diffBudget, 'diffStat truncated')}`
           : '';
-      const planBudget = Math.max(0, remaining - diffBlock.length - 32);
+      const planBudget = Math.max(0, afterBrain - diffBlock.length - 32);
       const planBlock =
         planBudget > 80 ? `\n\nOriginal Plan:\n${clipSection(cycle.plan, planBudget, 'plan truncated')}` : '';
-      contextBlock = `${planBlock}${diffBlock}`;
+      contextBlock = `${planBlock}${diffBlock}${repoBrainBlock}`;
     }
   }
   return clipPrompt(`${header}${reviewBlock}${contextBlock}${instructions}${tail}`);
@@ -1792,7 +1828,8 @@ export class LoopExecutor extends EventEmitter {
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
     this._ensureCycleModelAndProfiles(cycle);
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
-    const promptBuilder = (modelId) => buildImplementPrompt(cycle, { autoAnalise, modelId });
+    const dataDir = this.store?.dataDir || null;
+    const promptBuilder = (modelId) => buildImplementPrompt(cycle, { autoAnalise, modelId, dataDir });
     const prompt = promptBuilder(cycle.executorModel);
     return this._launchRound(cycle, {
       kind: 'implement',
@@ -1818,9 +1855,10 @@ export class LoopExecutor extends EventEmitter {
     const useConversationApi = this.hasConversationService();
     const resume = !useConversationApi && Boolean(cycle.conversationId);
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
-    const promptBuilder = (modelId) => buildFixPrompt(cycle, review, resume, { autoAnalise, modelId });
+    const dataDir = this.store?.dataDir || null;
+    const promptBuilder = (modelId) => buildFixPrompt(cycle, review, resume, { autoAnalise, modelId, dataDir });
     const fallbackPromptBuilder = resume
-      ? (modelId) => buildFixPrompt(cycle, review, false, { autoAnalise, modelId })
+      ? (modelId) => buildFixPrompt(cycle, review, false, { autoAnalise, modelId, dataDir })
       : promptBuilder;
     const prompt = promptBuilder(cycle.executorModel);
     const fallbackPrompt = fallbackPromptBuilder(cycle.executorModel);
@@ -2356,6 +2394,18 @@ export class LoopExecutor extends EventEmitter {
           analise,
           verification,
         });
+        if (analise?.fixApplied && analise?.fixSummary) {
+          try {
+            recordCycleLessonsInRepoBrain({
+              repo: cycle.repo,
+              cycleId: cycle.id,
+              analise,
+              dataDir: this.store?.dataDir || null,
+            });
+          } catch {
+            // non-fatal
+          }
+        }
         if (pausedNow && finalStatus === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
@@ -3035,6 +3085,18 @@ export class LoopExecutor extends EventEmitter {
           analise,
           verification,
         });
+        if (analise?.fixApplied && analise?.fixSummary) {
+          try {
+            recordCycleLessonsInRepoBrain({
+              repo: cycle.repo,
+              cycleId: cycle.id,
+              analise,
+              dataDir: this.store?.dataDir || null,
+            });
+          } catch {
+            // non-fatal
+          }
+        }
 
         if (pausedNow && status === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');

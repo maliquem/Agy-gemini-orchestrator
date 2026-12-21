@@ -96,6 +96,18 @@ import {
   resolveSafeFile,
   searchRepoCode,
 } from '../src/workspace.mjs';
+import {
+  MAX_BRAIN_NOTES,
+  MAX_NOTE_CHARS,
+  addRepoBrainNote,
+  buildRepoBrainPromptBlock,
+  clearRepoBrainNotes,
+  computeRepoStructureFingerprint,
+  getRepoBrain,
+  getRepoBrainPath,
+  recordCycleLessonsInRepoBrain,
+  removeRepoBrainNote,
+} from '../src/repo_brain.mjs';
 import { parseArgs } from '../src/cli.mjs';
 
 function makeTempDir(prefix) {
@@ -6706,6 +6718,315 @@ test('28. Phase 4: baseline diffing, non-git edits, test-only QA preservation, p
     assert.equal(overBudget.batchTruncated, true);
     assert.ok(overBudget.totalBytes <= 96 * 1024);
     assert.equal(overBudget.slices[overBudget.slices.length - 1].omitted, 'batch_budget_exceeded');
+  } finally {
+    await exec.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('29. Incremental Repo Brain: indexing, cache hit, manifest invalidation, note guardrails, Turn-0 prompt, MCP tool & lesson harvesting', async () => {
+  const tmp = makeTempDir('orch-repo-brain-');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  const repoDir = path.join(tmp, 'hybrid-game-recomp');
+  const outsideRepo = path.join(tmp, 'outside-repo');
+  fs.mkdirSync(path.join(repoDir, '.cargo'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'crates', 'core', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'test'), { recursive: true });
+  fs.mkdirSync(outsideRepo, { recursive: true });
+
+  // Multi-stack repo: Rust workspace + .cargo/config.toml + Node ESM + src/
+  fs.writeFileSync(
+    path.join(repoDir, 'Cargo.toml'),
+    '[workspace]\nmembers = ["crates/*"]\n\n[package]\nname = "hybrid-recomp"\nversion = "0.1.0"\n',
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(repoDir, '.cargo', 'config.toml'),
+    '[build]\ntarget = "x86_64-pc-windows-gnullvm"\n\n[target.x86_64-pc-windows-gnullvm]\nlinker = "clang"\n',
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'crates', 'core', 'Cargo.toml'),
+    '[package]\nname = "recomp-core"\nversion = "0.1.0"\n',
+    'utf8',
+  );
+  fs.writeFileSync(path.join(repoDir, 'crates', 'core', 'src', 'lib.rs'), 'pub fn init() {}\n', 'utf8');
+  fs.writeFileSync(
+    path.join(repoDir, 'package.json'),
+    JSON.stringify({
+      name: 'hybrid-tools',
+      type: 'module',
+      scripts: { test: 'node --test', build: 'node scripts/build.mjs' },
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(repoDir, 'src', 'cli.mjs'), 'export function main() {}\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'test', 'smoke.test.mjs'), 'import test from "node:test";\n', 'utf8');
+
+  // Initialize git repo + test packed-refs fallback
+  initGitRepo(repoDir);
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const fp1 = computeRepoStructureFingerprint(repoDir);
+  assert.equal(fp1.isGit, true);
+  assert.equal(fp1.headSha, sha);
+  assert.equal(fp1.branch, branch);
+
+  // Move loose ref into packed-refs to verify packed-refs resolution without spawning git
+  const looseRef = path.join(repoDir, '.git', 'refs', 'heads', branch);
+  if (fs.existsSync(looseRef)) {
+    fs.writeFileSync(path.join(repoDir, '.git', 'packed-refs'), `# pack-refs\n${sha} refs/heads/${branch}\n`, 'utf8');
+    fs.rmSync(looseRef, { force: true });
+    const fpPacked = computeRepoStructureFingerprint(repoDir);
+    assert.equal(fpPacked.headSha, sha);
+    assert.equal(fpPacked.structureFingerprint, fp1.structureFingerprint);
+  }
+
+  // 1. Indexing + cache hit + manifest change invalidation preserving notes
+  const brain1 = getRepoBrain(repoDir, { dataDir });
+  assert.equal(brain1.cacheHit, false);
+  assert.ok(brain1.stack.includes('rust'));
+  assert.ok(brain1.stack.includes('node-esm'));
+  assert.ok(brain1.toolchain.some((t) => t.includes('x86_64-pc-windows-gnullvm')));
+  assert.ok(brain1.modules.includes('hybrid-recomp'));
+  assert.ok(brain1.modules.includes('crates/core'));
+  assert.ok(brain1.entrypoints.includes('src/cli.mjs'));
+  assert.ok(brain1.entrypoints.includes('crates/core/src/lib.rs'));
+  assert.ok(brain1.testCommands.includes('cargo test --workspace -j 2'));
+  assert.ok(brain1.testCommands.includes('node --test'));
+  assert.ok(brain1.buildCommands.includes('cargo build --release -j 2'));
+  assert.ok(brain1.buildCommands.includes('npm run build'));
+
+  const { brainPath } = getRepoBrainPath(repoDir, { dataDir });
+  assert.ok(fs.existsSync(brainPath));
+
+  const t0 = performance.now();
+  const brainHit = getRepoBrain(repoDir, { dataDir });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(brainHit.cacheHit, true);
+  assert.ok(elapsedMs < 100, `Expected fast cache hit, got ${elapsedMs}ms`);
+
+  // 2. Notes guardrails: secret redaction, deduplication + hits bump, transient noise filtering, length & 12-note cap
+  const secretRes = addRepoBrainNote(repoDir, {
+    text: 'Never log Bearer tok_abc123456789 or api_key=sk_live_secret999 in renderer diagnostics',
+    kind: 'invariant',
+    source: 'manual',
+    dataDir,
+  });
+  assert.equal(secretRes.added, true);
+  assert.doesNotMatch(secretRes.note.text, /tok_abc123456789|sk_live_secret999/);
+  assert.match(secretRes.note.text, /\[REDACTED\]/);
+
+  const dup1 = addRepoBrainNote(repoDir, {
+    text: 'Use atomic rename fallback on Windows when state.json is locked!',
+    kind: 'pitfall',
+    source: 'c1',
+    dataDir,
+  });
+  assert.equal(dup1.added, true);
+  assert.equal(dup1.note.hits, 1);
+
+  const dup2 = addRepoBrainNote(repoDir, {
+    text: 'use atomic rename fallback on windows when state json is locked',
+    kind: 'pitfall',
+    source: 'c2',
+    dataDir,
+  });
+  assert.equal(dup2.added, true);
+  assert.equal(dup2.deduplicated, true);
+  assert.equal(dup2.note.hits, 2);
+
+  for (const noise of [
+    'HTTP 429 quota exceeded while calling remote model',
+    'quota_exceeded or rate_limit from upstream API',
+    'ETIMEDOUT while connecting to build worker',
+    'Request timed out waiting for build queue blocked on other repo',
+    'connect ECONNREFUSED 127.0.0.1:4370',
+    'short',
+  ]) {
+    const skipped = addRepoBrainNote(repoDir, { text: noise, kind: 'pitfall', dataDir });
+    assert.equal(skipped.added, false, `Expected transient/short note to be ignored: ${noise}`);
+  }
+
+  const longNote = addRepoBrainNote(repoDir, {
+    text: 'Long pitfall check: ' + 'X'.repeat(300),
+    kind: 'note',
+    dataDir,
+  });
+  assert.equal(longNote.added, true);
+  assert.ok(longNote.note.text.length <= MAX_NOTE_CHARS);
+
+  // Add 12 more notes to force eviction past MAX_BRAIN_NOTES (12)
+  for (let i = 0; i < 12; i++) {
+    addRepoBrainNote(repoDir, {
+      text: `Sequential pitfall entry number ${i} affecting shader pipeline`,
+      kind: 'pitfall',
+      dataDir,
+    });
+  }
+  const afterCap = getRepoBrain(repoDir, { dataDir });
+  assert.equal(afterCap.notes.length, MAX_BRAIN_NOTES);
+  // Invariant & high-hit pitfall must survive eviction
+  assert.ok(afterCap.notes.some((n) => n.kind === 'invariant'));
+  assert.ok(afterCap.notes.some((n) => n.hits === 2));
+
+  // Modify Cargo.toml manifest -> structure re-indexes while preserving notes
+  const prevMtime = fs.statSync(path.join(repoDir, 'Cargo.toml')).mtimeMs;
+  fs.writeFileSync(
+    path.join(repoDir, 'Cargo.toml'),
+    '[workspace]\nmembers = ["crates/*"]\n\n[package]\nname = "hybrid-recomp-v2"\nversion = "0.2.0"\n',
+    'utf8',
+  );
+  const bumpSec = Math.floor(prevMtime / 1000) + 5;
+  fs.utimesSync(path.join(repoDir, 'Cargo.toml'), bumpSec, bumpSec);
+
+  const refreshed = getRepoBrain(repoDir, { dataDir });
+  assert.equal(refreshed.cacheHit, false);
+  assert.ok(refreshed.modules.includes('hybrid-recomp-v2'));
+  assert.equal(refreshed.notes.length, MAX_BRAIN_NOTES);
+
+  // 3. buildImplementPrompt & non-resume buildFixPrompt injection on symptom-only plan
+  const symptomPrompt = buildImplementPrompt(
+    {
+      repoName: 'hybrid-game-recomp',
+      repo: repoDir,
+      title: 'Fix startup crash',
+      plan: 'The app crashes on startup with black screen.',
+      acceptanceCriteria: ['App boots cleanly'],
+      executorModel: 'gemini-4-hydrogen-high',
+      contextFiles: [],
+      rounds: [],
+    },
+    { autoAnalise: true, dataDir },
+  );
+  assert.match(symptomPrompt, /Repo Brain Snapshot/);
+  assert.match(symptomPrompt, /hybrid-recomp-v2/);
+  assert.match(symptomPrompt, /crates\/core\/src\/lib\.rs/);
+  assert.match(symptomPrompt, /cargo test --workspace -j 2/);
+  assert.match(symptomPrompt, /Known Repo Pitfalls & Invariants/);
+
+  // Non-resume buildFixPrompt injects Repo Brain while resume skips it
+  const mockCycle = {
+    repoName: 'hybrid-game-recomp',
+    repo: repoDir,
+    title: 'Fix startup crash',
+    plan: 'The app crashes on startup with black screen.',
+    iteration: 1,
+    executorModel: 'gemini-4-hydrogen-high',
+    rounds: [{ iteration: 1, diffStat: ' src/cli.mjs | 2 +-', verification: null }],
+  };
+  const mockReview = { verdict: 'changes_requested', summary: 'Fix null pointer', feedback: '- Guard null pointer in init()' };
+  const nonResumeFix = buildFixPrompt(mockCycle, mockReview, false, { autoAnalise: true, dataDir });
+  const resumeFix = buildFixPrompt(mockCycle, mockReview, true, { autoAnalise: true, dataDir });
+  assert.match(nonResumeFix, /Repo Brain Snapshot/);
+  assert.doesNotMatch(resumeFix, /Repo Brain Snapshot/);
+
+  // 4. MCP tool repo_brain + submit_review & /analise fixApplied lesson harvesting
+  const cfg = loadConfig({
+    allowedRepos: [repoDir],
+    noAuth: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+    brainDir,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const exec = new LoopExecutor({ store, config: cfg });
+  const mcp = createMcpDispatcher({ config: cfg, store, executor: exec });
+  try {
+    const mcpGet = (await mcp.callTool('repo_brain', { repo: 'hybrid-game-recomp', action: 'get' })).structuredContent;
+    assert.equal(mcpGet.repoName, 'hybrid-game-recomp');
+
+    const mcpAdd = (
+      await mcp.callTool('repo_brain', {
+        repo: 'hybrid-game-recomp',
+        action: 'add_note',
+        kind: 'command',
+        note: 'Run cargo test -p recomp-core before packing shaders',
+      })
+    ).structuredContent;
+    assert.equal(mcpAdd.added, true);
+    const addedId = mcpAdd.note.id;
+
+    const mcpRefresh = (await mcp.callTool('repo_brain', { repo: 'hybrid-game-recomp', action: 'refresh' }))
+      .structuredContent;
+    assert.equal(mcpRefresh.cacheHit, false);
+
+    // Disallowed repo is blocked
+    const disallowed = await mcp.callTool('repo_brain', { repo: outsideRepo, action: 'get' });
+    assert.equal(disallowed.isError, true);
+
+    const mcpRemove = (
+      await mcp.callTool('repo_brain', { repo: 'hybrid-game-recomp', action: 'remove_note', note_id: addedId })
+    ).structuredContent;
+    assert.equal(mcpRemove.removed, true);
+
+    // Automatic lesson capture on submit_review(changes_requested) + recordCycleLessonsInRepoBrain(/analise fixApplied)
+    const cyc = store.createCycle({
+      title: 'Lesson harvest cycle',
+      repo: repoDir,
+      plan: 'Fix edge case in src/cli.mjs',
+      executorModel: 'gemini-4-hydrogen-high',
+    });
+    const round = store.beginRound(cyc.id, { kind: 'implement', prompt: 'p', model: cyc.executorModel });
+    store.finishRound(cyc.id, round.iteration, { status: 'completed', response: 'Done.' });
+
+    const revRes = await mcp.callTool('submit_review', {
+      cycle_id: cyc.id,
+      verdict: 'changes_requested',
+      summary: 'Missing boundary check',
+      feedback: '- Clamp VWF glyph width before allocating line buffer in src/cli.mjs',
+      auto_fix: false,
+    });
+    assert.equal(revRes.isError, undefined);
+
+    const analiseHarvest = recordCycleLessonsInRepoBrain({
+      repo: repoDir,
+      cycleId: cyc.id,
+      analise: {
+        fixApplied: true,
+        fixSummary: 'Fixed off-by-one slice bounds in crates/core/src/lib.rs when header is empty.\nAll tests passed.',
+      },
+      dataDir,
+    });
+    assert.equal(analiseHarvest.recorded, 1);
+
+    const withLessons = getRepoBrain(repoDir, { dataDir });
+    assert.ok(withLessons.notes.some((n) => /Clamp VWF glyph width/.test(n.text)));
+    assert.ok(withLessons.notes.some((n) => /off-by-one slice bounds/.test(n.text)));
+
+    // Secret straddling char 220 must still be redacted before length clipping
+    const straddleRes = recordCycleLessonsInRepoBrain({
+      repo: repoDir,
+      cycleId: cyc.id,
+      review: {
+        verdict: 'changes_requested',
+        feedback: `- Fix auth leak in ${'a'.repeat(185)} ghp_1234567890abcdefghij1234567890`,
+      },
+      dataDir,
+    });
+    assert.equal(straddleRes.recorded, 1);
+    assert.doesNotMatch(straddleRes.notes[0].text, /ghp_1234567890/);
+    assert.match(straddleRes.notes[0].text, /\[REDACTED\]/);
+
+    // Clipped prompt block must not leave a dangling pitfall header with zero notes beneath it
+    const baseHeaderOnlyLen = buildRepoBrainPromptBlock({ repo: repoDir, dataDir, maxChars: 1800 })
+      .split('\n- Known Repo Pitfalls & Invariants:')[0].length;
+    const tightCap = baseHeaderOnlyLen + 40;
+    const noDangle = buildRepoBrainPromptBlock({ repo: repoDir, dataDir, maxChars: tightCap });
+    assert.ok(noDangle.length <= tightCap);
+    assert.ok(!noDangle.endsWith('- Known Repo Pitfalls & Invariants:'));
+
+    const cleared = (await mcp.callTool('repo_brain', { repo: 'hybrid-game-recomp', action: 'clear_notes' }))
+      .structuredContent;
+    assert.ok(cleared.cleared > 0);
+    assert.equal(getRepoBrain(repoDir, { dataDir }).notes.length, 0);
+
+    // Verify prompt block formatter respects maxChars=1800 and non-existent repo returns ''
+    assert.equal(buildRepoBrainPromptBlock({ repo: path.join(tmp, 'missing'), dataDir }), '');
+    const clippedBlock = buildRepoBrainPromptBlock({ repo: repoDir, dataDir, maxChars: 200 });
+    assert.ok(clippedBlock.length <= 200);
   } finally {
     await exec.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });

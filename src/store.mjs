@@ -52,7 +52,7 @@ export function writeJsonAtomic(filePath, data, opts = {}) {
   writeTextAtomic(filePath, JSON.stringify(data, null, 2) + '\n', opts);
 }
 
-function readJsonSafe(filePath, fallback) {
+export function readJsonSafe(filePath, fallback) {
   try {
     if (!fs.existsSync(filePath)) return fallback;
     return JSON.parse(stripBom(fs.readFileSync(filePath, 'utf8')));

@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
   '.git',
   'node_modules',
   'dist',
@@ -28,7 +28,7 @@ const SKIP_DIRS = new Set([
   '.pytest_cache',
 ]);
 
-const SECRET_FILE_RE = /(?:^|[\\/])(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|credentials\.json|service[-_]?account.*\.json|.*\.pem|.*\.key|.*\.p12|.*\.pfx|cookie\.txt|session_state\.json)$/i;
+export const SECRET_FILE_RE = /(?:^|[\\/])(?:\.env(?:\..+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|credentials\.json|service[-_]?account.*\.json|.*\.pem|.*\.key|.*\.p12|.*\.pfx|cookie\.txt|session_state\.json)$/i;
 const LOCKFILE_RE = /(?:^|[\\/])(?:package-lock\.json|Cargo\.lock|pnpm-lock\.yaml|yarn\.lock)$/i;
 const ANALISE_NOISE_DIR_RE = /(?:^|[\\/])(?:build[^\\/]*|target|_deps|vendor|third_party|dist|node_modules|out|\.next|coverage)[\\/]/i;
 
