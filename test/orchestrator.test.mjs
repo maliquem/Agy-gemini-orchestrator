@@ -19,6 +19,7 @@ delete process.env.AGY_ORCHESTRATOR_REPOS;
 delete process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS;
 delete process.env.FILA_BUILD_DIR;
 process.env.AGY_ORCHESTRATOR_AUTO_ANALISE = '0';
+process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE = '0';
 
 after(() => {
   fs.rmSync(TEST_ISOLATION_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
@@ -26,11 +27,15 @@ after(() => {
 
 import {
   PARETO_EXECUTOR_ALIASES,
+  PROMPT_PROFILE_MODES,
   TRANSLATION_EXECUTOR_ALIASES,
+  VALID_VERIFICATION_PROFILES,
   classifyCycleWithModelRouter,
+  detectVerificationProfile,
   discoverAntigravityProjectMap,
   discoverAntigravityProjects,
   discoverSiblingGitRepos,
+  fallbackClassifyCycle,
   getLsBridgePath,
   isClaudeTranslationModel,
   isTranslationCycle,
@@ -43,6 +48,8 @@ import {
   resolveLiveAllowedRepos,
   resolveLiveCycleDefaults,
   resolveProjectIdForRepo,
+  resolvePromptProfile,
+  resolveVerificationProfile,
 } from '../src/config.mjs';
 import { OrchestratorStore, writeJsonAtomic } from '../src/store.mjs';
 import {
@@ -50,13 +57,21 @@ import {
   LoopExecutor,
   buildAnaliseFixPrompt,
   buildAnalisePrompt,
+  buildFixPrompt,
+  buildImplementPrompt,
+  buildModelDirectiveBlock,
+  buildVerificationLoopBlock,
+  collectConversationTelemetry,
   detectAnaliseGuides,
+  evaluateRoundVerification,
+  extractRepoEditPathsFromEvent,
   isBuildQueueBlockedByOtherRepo,
   isQueueWaitStep,
   markRouterClaudeQuotaExhausted,
   nextQuotaFallbackModel,
   readBuildQueueSnapshot,
   readTranscriptProgress,
+  recoverFullFinalResponse,
 } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import {
@@ -68,11 +83,15 @@ import {
 } from '../src/mcp.mjs';
 import { OAuth2Server } from '../src/oauth.mjs';
 import {
+  MAX_READ_LINES,
+  buildPreFlightContextPack,
+  captureBaselineSnapshot,
   getAnaliseSnapshot,
   getGitSnapshot,
   listAllowedReposInfo,
   listRepoFiles,
   readRepoFile,
+  readRepoSlices,
   resolveAllowedRepo,
   resolveSafeFile,
   searchRepoCode,
@@ -1835,7 +1854,7 @@ test('11. HTTP Mcp-Session-Id 404/DELETE, X-Forwarded trust, OAuth PKCE/LRU/429 
   }
 });
 
-test('12. Pareto 4-model frontier mapping, CLI --no-analise, and orchestrator_guide policy', async () => {
+test('12. Pareto 5-model frontier mapping, fallbackClassifyCycle, CLI --no-analise, and orchestrator_guide policy', async () => {
   const tmp = makeTempDir('orch-pareto-');
   const repo = path.join(tmp, 'repo');
   const dataDir = path.join(tmp, 'data');
@@ -1843,13 +1862,14 @@ test('12. Pareto 4-model frontier mapping, CLI --no-analise, and orchestrator_gu
   initGitRepo(repo);
 
   try {
-    // PARETO_EXECUTOR_ALIASES exposes auto (model-router) + the 4 engineering Pareto combinations
+    // PARETO_EXECUTOR_ALIASES exposes auto (model-router) + the 5 engineering Pareto combinations
     assert.deepEqual(PARETO_EXECUTOR_ALIASES, {
       auto: 'auto',
       'helium-mid': 'gemini-helium-medium',
       'helium-medium': 'gemini-helium-medium',
       'hydrogen-high': 'gemini-4-hydrogen-high',
       'helium-xhigh': 'gemini-helium-xhigh',
+      'neon-high': 'gemini-4-neon-high',
       'neon-xhigh': 'gemini-4-neon-xhigh',
     });
 
@@ -1911,6 +1931,87 @@ test('12. Pareto 4-model frontier mapping, CLI --no-analise, and orchestrator_gu
         plan: 'Execute av_check_dump and av_check_l10n across --qa-dump outputs.',
       }).modelId,
       'gemini-helium-medium',
+    );
+
+    // Direct fallbackClassifyCycle calibration (AGY-EVAL-2026 5-tier engineering Pareto + literary L10N)
+    assert.equal(
+      fallbackClassifyCycle('Run deterministic agy-vision QA\nExecute av_check_dump and av_check_l10n across --qa-dump outputs.').modelId,
+      'gemini-helium-medium',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Summarize repo\nList files and fix typo in README').modelId,
+      'gemini-helium-medium',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Implement VWF binary parser\nImplement binary search index parser and unit tests across 4 files.').modelId,
+      'gemini-4-hydrogen-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Add CRC32 checksum helper and compaction tool across src/store.mjs and src/cli.mjs').modelId,
+      'gemini-4-hydrogen-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('ISO reinsertion & xdelta\nRun inserir-iso pointer table calculation and generate xdelta patch.').modelId,
+      'gemini-helium-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('System architecture redesign\nDesign new plugin architecture and /watcher objective checklist.').modelId,
+      'gemini-helium-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('/desempenho\nProfile hot-path frametime bottleneck and optimize branch-and-bound solver.').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('WAL & MVCC snapshot isolation\nImplement write-ahead log crash recovery and MVCC transactions.').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Debug intermittent heisenbug\nFind root cause of subtle bug; retry after initial failure.').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Fix SPU2 DMA deadlock\nFix race condition in SPU2 DMA and Vulkan barrier synchronization in ps2recomp.').modelId,
+      'gemini-4-neon-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Harden OAuth JWT crypto\nAudit OAuth PKCE and JWT signature verification for security vulnerabilities.').modelId,
+      'gemini-4-neon-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Full repository /auditoria\nRun ponytail-audit across the entire repository.').modelId,
+      'gemini-4-neon-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('2nd retry escalation\nNeon High failed on lock-free ring buffer; escalate after neon-high failed.').modelId,
+      'gemini-4-neon-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Retry after neon-high failure\nPrevious helium-xhigh attempt failed to converge.').modelId,
+      'gemini-4-neon-xhigh',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Escalate architecture migration\nPrevious helium-xhigh failed on binary pointer migration.').modelId,
+      'gemini-4-neon-xhigh',
+    );
+    const debugTrad = fallbackClassifyCycle('Debug root cause of subtle bug in traducao pipeline');
+    assert.equal(debugTrad.modelId, 'gemini-4-neon-high');
+    assert.equal(debugTrad.isTranslation, false);
+    assert.equal(
+      fallbackClassifyCycle('Translate scenes following the existing glossary\nTranslate NPC dialogue in gametrans following the existing glossary.').modelId,
+      'gemini-helium-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Create Localization Bible\nAuthor Localization Bible and Living Glossary for Chapter 1.').modelId,
+      'gemini-4-carbon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Key scenes and poetry\nTranslate key scenes, poems, and kakekotoba wordplay for Step 4.').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.throws(
+      () => resolveExecutorModel('opus-high', '', { allowTranslationModels: false }),
+      /neon-high, or neon-xhigh/,
     );
     assert.equal(
       resolveCycleExecutorModel({
@@ -2028,6 +2129,7 @@ test('12. Pareto 4-model frontier mapping, CLI --no-analise, and orchestrator_gu
       'helium-medium': 'gemini-helium-medium',
       'hydrogen-high': 'gemini-4-hydrogen-high',
       'helium-xhigh': 'gemini-helium-xhigh',
+      'neon-high': 'gemini-4-neon-high',
       'neon-xhigh': 'gemini-4-neon-xhigh',
     });
     assert.equal(guide.auto_analise_default, true);
@@ -2035,18 +2137,29 @@ test('12. Pareto 4-model frontier mapping, CLI --no-analise, and orchestrator_gu
     assert.ok(guide.model_selection_policy['helium-medium']);
     assert.ok(guide.model_selection_policy['hydrogen-high']);
     assert.ok(guide.model_selection_policy['helium-xhigh']);
+    assert.ok(guide.model_selection_policy['neon-high']);
     assert.ok(guide.model_selection_policy['neon-xhigh']);
     assert.ok(guide.analise_policy, 'orchestrator_guide must expose analise_policy');
     assert.match(guide.analise_policy, /Model="inherit"/);
     assert.ok(guide.autonomous_loop_policy, 'orchestrator_guide must expose autonomous_loop_policy');
     assert.match(guide.autonomous_loop_policy, /start_cycle -> poll_cycle -> Verify -> submit_review/);
     assert.ok(guide.workflow.some((step) => /AUTONOMOUS FULL-PLAN LOOP/i.test(step)));
+    assert.ok(guide.user_response_style_policy, 'orchestrator_guide must expose user_response_style_policy');
+    assert.match(guide.user_response_style_policy, /Two-layer communication contract/i);
+    assert.match(guide.user_response_style_policy, /what was done.*what was fixed.*what was NOT done/i);
+    assert.match(guide.user_response_style_policy, /another dedicated session/i);
+    assert.match(guide.user_response_style_policy, /every modified\/created file/i);
+    assert.ok(
+      guide.workflow.some((step) => /^8\.\s+HUMANIZED FINAL USER REPORT:/i.test(step) && /what was not done\/fixed/i.test(step)),
+      'orchestrator_guide workflow must include step 8 for humanized final user report',
+    );
     assert.match(guide.translation_executors.quota_fallback_chain, /gemini-4-neon-high.*gemini-helium-high/);
     const approvedPoll = summarizeCycleForPoll(
       { id: 'c_app', title: 'Done', repoName: 'repo', status: 'approved', iteration: 1, maxIterations: 3, executorModel: 'gemini-helium-high', conversationId: 'conv_1', rounds: [] },
       false,
     );
     assert.match(approvedPoll.next_action, /continue the Plan -> start_cycle -> poll_cycle -> submit_review loop/i);
+    assert.match(approvedPoll.next_action, /user_response_style_policy/i);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
@@ -2298,6 +2411,15 @@ test('13. post-session /analise gate: single master session with in-session same
     assert.equal(unfixedRes.analise.verdict, 'findings');
     assert.equal(unfixedRes.analise.subagentConversationId, 'sub_analise_2');
 
+    // Case B3: fallback ANALISE_MODEL defaults to gemini-4-neon-high when round/cycle model is unset
+    const fallbackModelRes = await executor._runPostSessionAnalise(
+      { ...unfixedCycle, executorModel: '' },
+      { ...unfixedCycle.rounds[0], model: '' },
+      { backend: 'conversation', stopped: false, stopping: false },
+      'Done without reporting any fix.',
+    );
+    assert.equal(fallbackModelRes.analise.model, 'gemini-4-neon-high');
+
     // Case C: Safe stop while master session is running cancels the master conversation remotely
     createdReqs.length = 0;
     cancelReqs.length = 0;
@@ -2393,14 +2515,16 @@ test('14. /analise regressions: build.mjs & UTF-8 filenames in patch, prompt foo
       guides: ['js-ts.md'],
       uiTouched: false,
     });
-    assert.ok(pAnalise.includes('APROVADO — 0 pontos'), 'buildAnalisePrompt must preserve output contract footer');
-    assert.ok(pAnalise.includes('Modo estritamente só-leitura'), 'buildAnalisePrompt must preserve read-only rule');
+    assert.ok(pAnalise.includes('APPROVED — 0 findings'), 'buildAnalisePrompt must preserve output contract footer');
+    assert.ok(pAnalise.includes('Strictly read-only mode'), 'buildAnalisePrompt must preserve read-only rule');
+    assert.ok(pAnalise.includes('"Spec Compliance"') && pAnalise.includes('"Code Quality"') && pAnalise.includes('"Not Evaluated"'), 'buildAnalisePrompt must use English section names');
 
     const pFix = buildAnaliseFixPrompt({
       cycle: { repo, repoName: 'repo', title: 'Big fix' },
       analiseReport: hugeText,
     });
-    assert.ok(pFix.includes('NÃO faça git commit nem git push'), 'buildAnaliseFixPrompt must preserve no-commit rule');
+    assert.ok(pFix.includes('Do NOT run git commit or git push'), 'buildAnaliseFixPrompt must preserve no-commit rule');
+    assert.ok(pFix.includes('`fixed`') && pFix.includes('`false_positive (<reason>)`') && pFix.includes('`not_fixed (<reason>)`'), 'buildAnaliseFixPrompt must use English status tokens');
 
     // 5. CLI backend with autoAnalise=true stays on single master session and preserves primary conversationId
     const cliMockPath = path.join(tmp, 'mock-agy-analise.mjs');
@@ -2709,6 +2833,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
       defaultExecutor: 'gemini-helium-high',
       autoAnalise: true,
       maxIterations: 4,
+      autoEvidenceGate: false,
     });
 
     // _runPostSessionAnalise reads live config.json when cycle.autoAnalise is undefined
@@ -3103,7 +3228,7 @@ test('16. OAuth 30d TTL, concurrent refresh_token grace window, Basic client_id 
   }
 });
 
-test('17. SSE keepalive on POST /mcp poll_cycle, 14s JSON vs 45s SSE clamping, and abort cleanup without listener leaks', async () => {
+test('17. SSE keepalive on POST /mcp poll_cycle, 25s JSON vs 45s SSE clamping, and abort cleanup without listener leaks', async () => {
   const tmp = makeTempDir('orch-sse-');
   const repo = path.join(tmp, 'repo');
   const dataDir = path.join(tmp, 'data');
@@ -3232,7 +3357,7 @@ test('17. SSE keepalive on POST /mcp poll_cycle, 14s JSON vs 45s SSE clamping, a
     assert.equal(slowParsed.id, 106);
     assert.equal(slowParsed.result.structuredContent.count, 1);
 
-    // Clamp verification: JSON-only caps wait_seconds at 14s, SSE allows up to 45s
+    // Clamp verification: JSON-only caps wait_seconds at 25s, SSE allows up to 45s
     const waitCalls = [];
     const origWait = executor.waitForCycle.bind(executor);
     executor.waitForCycle = async (cid, waitSec, opts) => {
@@ -3252,7 +3377,7 @@ test('17. SSE keepalive on POST /mcp poll_cycle, 14s JSON vs 45s SSE clamping, a
 
     assert.equal(waitCalls.length, 2);
     assert.equal(waitCalls[0].waitSec, MAX_JSON_POLL_WAIT_SEC);
-    assert.equal(waitCalls[0].opts.maxWaitSeconds, 14);
+    assert.equal(waitCalls[0].opts.maxWaitSeconds, 25);
     assert.equal(waitCalls[1].waitSec, MAX_SSE_POLL_WAIT_SEC);
     assert.equal(waitCalls[1].opts.maxWaitSeconds, 45);
 
@@ -3759,7 +3884,30 @@ test('20. OAuth full disk persistence (signingSecret/clients/accessTokens/refres
     const round = store.beginRound(cycle.id, { kind: 'implement', prompt: 'build', model: cycle.executorModel });
     executor.activeRuns.set(cycle.id, { backend: 'cli', repo: repoA, rKey: executor._repoKey(repoA), iteration: round.iteration });
 
-    assert.equal(isBuildQueueBlockedByOtherRepo(snap, cycle, true), true);
+    // With 0 waiting jobs and no queue-wait live step, 4/4 points held by another repo MUST NOT falsely mark cycle blocked
+    assert.equal(isBuildQueueBlockedByOtherRepo(snap, cycle, true), false);
+    const pUnblocked = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
+    assert.equal(pUnblocked.queue_blocked_by_other_repo, false);
+    assert.equal(pUnblocked.queue_blocked_consecutive_polls, 0);
+
+    // Adding a waiting job owned by repoA makes repoA genuinely blocked by repoB (4/4 pts)
+    const waitingPath = path.join(fichasDir, 'own-waiting.json');
+    fs.writeFileSync(
+      waitingPath,
+      JSON.stringify({
+        id: 'job_own_wait_1',
+        nome: 'repo-alpha waiting build',
+        tipo: 'Build',
+        peso: 2,
+        pid: process.pid,
+        estado: 'espera',
+        cwd: repoA,
+        cmd: 'node --test',
+      }),
+      'utf8',
+    );
+    const blockedSnap = readBuildQueueSnapshot();
+    assert.equal(isBuildQueueBlockedByOtherRepo(blockedSnap, cycle, true), true);
 
     const p1 = (await mcp.callTool('poll_cycle', { cycle_id: cycle.id, wait_seconds: 0 })).structuredContent;
     assert.equal(p1.queue_blocked_by_other_repo, true);
@@ -3800,6 +3948,23 @@ test('20. OAuth full disk persistence (signingSecret/clients/accessTokens/refres
           used_points: 4,
           capacity: 4,
           running_count: 1,
+          waiting_count: 1,
+          running: [{ id: 'sib', nome: 'sibling build', peso: 4, pid: process.pid, cwd: repoAlphaSibling, cmd: 'cargo test' }],
+          waiting: [{ id: 'ownw', nome: 'own wait', peso: 1, pid: process.pid, cwd: repoA, cmd: 'node --test' }],
+        },
+        cycle,
+        true,
+      ),
+      true,
+      'Sibling path prefix must not be misclassified as cycle own repo',
+    );
+    assert.equal(
+      isBuildQueueBlockedByOtherRepo(
+        {
+          paused: false,
+          used_points: 4,
+          capacity: 4,
+          running_count: 1,
           waiting_count: 0,
           running: [{ id: 'sib', nome: 'sibling build', peso: 4, pid: process.pid, cwd: repoAlphaSibling, cmd: 'cargo test' }],
           waiting: [],
@@ -3807,8 +3972,42 @@ test('20. OAuth full disk persistence (signingSecret/clients/accessTokens/refres
         cycle,
         true,
       ),
+      false,
+      'Zero waiting jobs and non-queue-wait step must NOT report blocked',
+    );
+    assert.equal(
+      isBuildQueueBlockedByOtherRepo(
+        {
+          paused: true,
+          used_points: 2,
+          capacity: 4,
+          running_count: 1,
+          waiting_count: 1,
+          running: [{ id: 'b2', nome: 'beta', peso: 2, pid: process.pid, cwd: repoB, cmd: 'ninja' }],
+          waiting: [{ id: 'ownw', nome: 'own wait', peso: 1, pid: process.pid, cwd: repoA, cmd: 'node --test' }],
+        },
+        cycle,
+        true,
+      ),
       true,
-      'Sibling path prefix must not be misclassified as cycle own repo',
+      'Paused queue with own waiting job and other repo running must report blocked',
+    );
+    assert.equal(
+      isBuildQueueBlockedByOtherRepo(
+        {
+          paused: false,
+          used_points: 4,
+          capacity: 4,
+          running_count: 1,
+          waiting_count: 0,
+          running: [{ id: 'b4', nome: 'beta', peso: 4, pid: process.pid, cwd: repoB, cmd: 'cargo build' }],
+          waiting: [],
+        },
+        { ...cycle, rounds: [{ liveSteps: ['build_and_test (RUNNING)'] }] },
+        true,
+      ),
+      true,
+      'Active queue-wait step while other repo holds full capacity must report blocked',
     );
 
     // Waiting job explicitly from a 3rd repo (repo-gamma) while repo-beta uses 2/4 pts does NOT block repo-alpha
@@ -4655,7 +4854,7 @@ const convIdx = args.indexOf('--conversation');
 const convArg = convIdx >= 0 ? args[convIdx + 1] : null;
 const prompt = args[args.indexOf('-p') + 1] || '';
 fs.appendFileSync(${JSON.stringify(cliArgsLog)}, JSON.stringify({ model, convArg, hasOriginalPlan: prompt.includes('Original Plan:'), prompt }) + '\\n', 'utf8');
-if (prompt.includes('/analise')) {
+if (prompt.startsWith('/analise')) {
   console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'APROVADO — 0 pontos\\nCLI ok.' } }));
   process.exit(0);
 }
@@ -4770,6 +4969,8 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
     });
     assert.equal(revOk.structuredContent.status, 'approved');
     assert.match(revOk.structuredContent.next_action, /continue the Plan -> start_cycle -> poll_cycle -> submit_review loop/i);
+    assert.match(revOk.structuredContent.next_action, /user_response_style_policy/i);
+    assert.match(revOk.structuredContent.next_action, /what was done.*what was fixed.*what was not done\/fixed/i);
 
     // 2b. Polling stateError on zero-step Claude session cascades sonnet -> neon-high (429) -> helium-high
     scenarioMode = 'state_0step';
@@ -5341,6 +5542,1172 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
     else process.env.AGY_TOOLKIT_CONFIG_DIR = prevCfgDir;
     await executor.shutdown();
     await new Promise((r) => mockLs.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outbound prompts 100% English, resolves auto model before prompt build, and rebuilds on fallback', async () => {
+  assert.deepEqual(resolvePromptProfile('gemini-helium-medium'), {
+    family: 'helium_family',
+    mode: PROMPT_PROFILE_MODES.HELIUM,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-helium-xhigh'), {
+    family: 'helium_family',
+    mode: PROMPT_PROFILE_MODES.HELIUM,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-4-hydrogen-high'), {
+    family: 'hydrogen_family',
+    mode: PROMPT_PROFILE_MODES.HYDROGEN,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-hydrogen-high'), {
+    family: 'hydrogen_family',
+    mode: PROMPT_PROFILE_MODES.HYDROGEN,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-4-neon-xhigh'), {
+    family: 'neon_family',
+    mode: PROMPT_PROFILE_MODES.NEON,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-pro-orchestrator-neon'), {
+    family: 'neon_family',
+    mode: PROMPT_PROFILE_MODES.NEON,
+  });
+  assert.deepEqual(resolvePromptProfile('claude-opus-5-5-high'), {
+    family: 'literary_l10n',
+    mode: PROMPT_PROFILE_MODES.L10N,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-4-carbon-high', { title: 'Biblia de localizacao', plan: 'gametrans' }), {
+    family: 'literary_l10n',
+    mode: PROMPT_PROFILE_MODES.L10N,
+  });
+  assert.deepEqual(resolvePromptProfile('gemini-4-carbon-high', { title: 'Refactor cache', plan: 'Update parser.mjs' }), {
+    family: 'neon_family',
+    mode: PROMPT_PROFILE_MODES.NEON,
+  });
+
+  const baseCycle = {
+    repo: 'C:\\src\\demo',
+    repoName: 'demo',
+    title: 'Fix renderer bug',
+    plan: '1. Inspect caller.\n2. Fix clamp.',
+    acceptanceCriteria: ['Clamp prevents negative UV'],
+    verificationProfile: 'recomp_gfx',
+    promptProfile: 'goal_guardrailed',
+    executorModel: 'gemini-4-neon-xhigh',
+    immutableFiles: ['src/abi.h', 'crates/core/src/schema.rs'],
+    visualTargets: ['title_screen', 'battle_hud'],
+    iteration: 1,
+    rounds: [{ iteration: 1, diffStat: ' src/render.cpp | 4 ++--' }],
+  };
+
+  const heliumPrompt = buildImplementPrompt({ ...baseCycle, executorModel: 'gemini-helium-xhigh' }, { autoAnalise: true });
+  assert.match(heliumPrompt, /strict_guided/);
+  assert.doesNotMatch(heliumPrompt, /structured_workhorse/);
+  assert.match(heliumPrompt, /Deterministic sequential execution/);
+  assert.match(heliumPrompt, /1-to-1 acceptance mapping/);
+  assert.match(heliumPrompt, /Mandatory edge-case matrix/);
+  assert.match(heliumPrompt, /Zero stubs\/TODOs\/placeholders/);
+  assert.match(heliumPrompt, /title_screen; battle_hud/);
+  assert.match(heliumPrompt, /Visual QA Inspector/);
+  assert.match(heliumPrompt, /`Verification:`/);
+  assert.match(heliumPrompt, /APPROVED — 0 findings/);
+  assert.match(heliumPrompt, /Machine-to-machine reporting rule \(Orchestrator <-> Worker\)/);
+  assert.match(heliumPrompt, /precise technical English/);
+  assert.match(heliumPrompt, /anything not fixed\/out-of-scope and items needing a separate follow-up session/);
+  assert.match(heliumPrompt, /all modified\/created files/);
+
+  const hydrogenPrompt = buildImplementPrompt({ ...baseCycle, executorModel: 'gemini-4-hydrogen-high' }, { autoAnalise: true });
+  assert.match(hydrogenPrompt, /structured_workhorse/);
+  assert.doesNotMatch(hydrogenPrompt, /strict_guided/);
+  assert.match(hydrogenPrompt, /Pre-edit cross-file contract check/);
+  assert.match(hydrogenPrompt, /zero orphan helpers/);
+  assert.match(hydrogenPrompt, /Convention discipline/);
+  assert.match(hydrogenPrompt, /cross-module integration tests/);
+  assert.match(hydrogenPrompt, /APPROVED — 0 findings/);
+
+  const neonPrompt = buildImplementPrompt(baseCycle, { autoAnalise: false });
+  assert.match(neonPrompt, /goal_guardrailed/);
+  assert.match(neonPrompt, /BLAST-RADIUS LOCK/);
+  assert.match(neonPrompt, /Immutable \/ Untouchable Paths \(DO NOT MODIFY\): src\/abi\.h, crates\/core\/src\/schema\.rs/);
+  assert.match(neonPrompt, /Evidence-backed optimization/);
+
+  const l10nPrompt = buildImplementPrompt(
+    { ...baseCycle, executorModel: 'claude-opus-5-5-high', verificationProfile: 'game_l10n' },
+    { autoAnalise: false },
+  );
+  assert.match(l10nPrompt, /literary_l10n/);
+  assert.match(l10nPrompt, /Localization Bible & Living Glossary/);
+  assert.match(l10nPrompt, /L10N_BOX_OVERFLOW_CLIP/);
+  assert.match(l10nPrompt, /L10N_SUBTITLE_UNDUB_SYNC/);
+
+  const neonFix = buildFixPrompt(baseCycle, { verdict: 'changes_requested', summary: 'Fix UV', feedback: 'Check edge' }, false, {
+    autoAnalise: true,
+  });
+  assert.match(neonFix, /goal_guardrailed/);
+  assert.match(neonFix, /BLAST-RADIUS LOCK/);
+  assert.match(neonFix, /Immutable \/ Untouchable Paths/);
+  assert.match(neonFix, /Machine-to-machine reporting rule \(Orchestrator <-> Worker\)/);
+  assert.match(neonFix, /precise technical English/);
+  assert.match(neonFix, /anything not fixed\/out-of-scope and items needing a separate follow-up session/);
+  assert.match(neonFix, /all modified\/created files/);
+
+  const analisePrompt = buildAnalisePrompt({
+    cycle: baseCycle,
+    branch: 'main',
+    patchPath: 'C:\\tmp\\analise.patch',
+    diffStat: ' src/render.cpp | 4 ++--',
+    guides: ['cpp.md'],
+    uiTouched: false,
+  });
+  const analiseFixPrompt = buildAnaliseFixPrompt({
+    cycle: baseCycle,
+    analiseReport: '1. Must src/render.cpp:10 clamp negative UV',
+  });
+  const PT_BOILERPLATE_RE =
+    /[áéíóúãõçÁÉÍÓÚÃÕÇ]|\b(?:APROVADO|corrigido|falso|pontos|rodada|revis[aã]o|fez o que ela pediu|n[aã]o julgado|modo estritamente|somente leitura|reposit[oó]rio|crit[eé]rios|instru[cç][oõ]es)\b/i;
+  for (const [label, promptText] of [
+    ['heliumPrompt', heliumPrompt],
+    ['hydrogenPrompt', hydrogenPrompt],
+    ['neonPrompt', neonPrompt],
+    ['l10nPrompt', l10nPrompt],
+    ['neonFix', neonFix],
+    ['analisePrompt', analisePrompt],
+    ['analiseFixPrompt', analiseFixPrompt],
+  ]) {
+    assert.doesNotMatch(
+      promptText.replaceAll('guias-revisao', ''),
+      PT_BOILERPLATE_RE,
+      `${label} must be 100% English with zero Portuguese boilerplate`,
+    );
+  }
+
+  const hugePrompt = buildImplementPrompt({ ...baseCycle, plan: 'A'.repeat(32_000) }, { autoAnalise: true });
+  assert.ok(hugePrompt.length <= 28_000, 'hugePrompt must fit within MAX_PROMPT_CHARS');
+  assert.match(hugePrompt, /\[plan truncated at \d+ chars\]/);
+  assert.match(hugePrompt, /goal_guardrailed/);
+  assert.match(hugePrompt, /BLAST-RADIUS LOCK/);
+  assert.match(hugePrompt, /Immutable \/ Untouchable Paths/);
+  assert.match(hugePrompt, /title_screen; battle_hud/);
+  assert.match(hugePrompt, /APPROVED — 0 findings/);
+  assert.match(hydrogenPrompt, /Immutable \/ Untouchable Paths/, 'non-Neon prompts must also list immutableFiles');
+  assert.match(heliumPrompt, /Immutable \/ Untouchable Paths/, 'Helium prompts must also list immutableFiles');
+
+  const hugeFixPrompt = buildFixPrompt(
+    { ...baseCycle, plan: 'P'.repeat(32_000) },
+    { verdict: 'changes_requested', summary: 'Fix UV clamp', feedback: 'Clamp negative UVs in shader.cpp' },
+    false,
+    { autoAnalise: true },
+  );
+  assert.ok(hugeFixPrompt.length <= 28_000);
+  assert.match(hugeFixPrompt, /Required Fixes:\nClamp negative UVs in shader\.cpp/);
+  assert.match(hugeFixPrompt, /Immutable \/ Untouchable Paths/);
+  assert.match(hugeFixPrompt, /APPROVED — 0 findings/);
+
+  // executor="auto" resolves BEFORE prompt build in startImplementation, and fallback rebuilds prompt for new model family
+  const tmp = makeTempDir('orch-prompt-shaper-');
+  const repo = path.join(tmp, 'demo-repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  initGitRepo(repo);
+  const captured = [];
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      captured.push({ model: body.model, text: body.prompt?.[0]?.text || '' });
+      if (String(body.model).startsWith('claude-')) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'quota exceeded' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id: 'conv_shaper_1', state: { runState: 'RUN_STATE_IDLE', summary: 'ok' } } }));
+      return;
+    }
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: body.conversationId, state: { runState: 'RUN_STATE_IDLE', summary: 'ok' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsPort = mockLs.address().port;
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'conversation',
+    lsAddress: `127.0.0.1:${lsPort}`,
+    csrfToken: 'tok_shaper',
+    autoAnalise: false,
+    autoEvidenceGate: false,
+    syncModelRouter: false,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+    pollIntervalMs: 50,
+    idleTimeoutSec: 0.2,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  try {
+    const autoCycle = store.createCycle({
+      title: 'Fix Vulkan shader deadlock',
+      repo,
+      plan: 'Inspect SPIR-V pipeline race condition and deadlock.',
+      executorModel: 'auto',
+    });
+    executor.startImplementation(autoCycle.id);
+    await executor.waitForCycle(autoCycle.id, 5);
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].model, 'gemini-4-neon-xhigh');
+    assert.match(captured[0].text, /goal_guardrailed/);
+    assert.equal(store.getCycle(autoCycle.id).promptProfile, 'goal_guardrailed');
+
+    const fallbackCycle = store.createCycle({
+      title: 'Translate scene_01 (ZH -> EN)',
+      repo,
+      plan: 'Translate scene_01 via gametrans scene_submit_step',
+      executorModel: 'claude-opus-5-5-high',
+      verificationProfile: 'game_l10n',
+      promptProfile: 'literary_l10n',
+    });
+    executor.startImplementation(fallbackCycle.id);
+    await executor.waitForCycle(fallbackCycle.id, 5);
+    assert.deepEqual(
+      captured.slice(1).map((c) => c.model),
+      ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-4-neon-high'],
+    );
+    assert.match(captured[1].text, /literary_l10n/);
+    assert.match(captured[2].text, /literary_l10n/);
+    assert.match(captured[3].text, /goal_guardrailed/);
+    assert.equal(store.getCycle(fallbackCycle.id).promptProfile, 'goal_guardrailed');
+  } finally {
+    await executor.shutdown();
+    await new Promise((r) => mockLs.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('26. Verification profile auto-detection, validation, MCP schema, and guide policies', async () => {
+  assert.ok(VALID_VERIFICATION_PROFILES.includes('recomp_gfx'));
+  assert.ok(VALID_VERIFICATION_PROFILES.includes('game_l10n'));
+  assert.ok(VALID_VERIFICATION_PROFILES.includes('desktop_ui'));
+  assert.ok(VALID_VERIFICATION_PROFILES.includes('headless_core'));
+
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\psxrecomp', title: 'Fix CRT' }), 'recomp_gfx');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\Tiandi Jie', title: 'Fix sprite clip' }), 'recomp_gfx');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\other', title: 'Audit', plan: 'Run --qa-dump check' }), 'recomp_gfx');
+
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\GameTranslation', title: 'Scene 1' }), 'game_l10n');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\gujian-translation', title: 'Fix UI' }), 'game_l10n');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\rom', title: 'Fix .SF2', plan: 'Texto não traduzido e box overflow' }), 'game_l10n');
+
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\Prisma-Player', title: 'Fix Stats for Nerds HUD overlay' }), 'desktop_ui');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\Prisma-Player', title: 'Fix audio demuxer parser unit test' }), 'headless_core');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\Agy-gemini-orchestrator', title: 'Add av_check_l10n & --qa-dump gate' }), 'headless_core');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\Agy-gemini-orchestrator', title: 'Tweak monitor.html spacing' }), 'desktop_ui');
+  assert.equal(detectVerificationProfile({ repo: 'C:\\src\\PerformanceHelper', title: 'Add CLI flag' }), 'headless_core');
+
+  assert.equal(resolveVerificationProfile({ verificationProfile: 'DESKTOP_UI', repo: 'C:\\src\\PerformanceHelper' }), 'desktop_ui');
+  assert.throws(() => resolveVerificationProfile({ verificationProfile: 'invalid_mode' }), /Unsupported verification_profile/);
+
+  const prevGateEnv = process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE;
+  delete process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE;
+  try {
+    const tmpDefault = makeTempDir('orch-gate-default-');
+    try {
+      const liveDefaultCfg = loadConfig({ allowedRepos: [tmpDefault], ignoreLsBridge: true });
+      assert.equal(liveDefaultCfg.autoEvidenceGate, true);
+      const hermeticCfg = loadConfig({ allowedRepos: [tmpDefault], ignoreConfigFile: true, ignoreLsBridge: true });
+      assert.equal(hermeticCfg.autoEvidenceGate, false);
+    } finally {
+      fs.rmSync(tmpDefault, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    }
+  } finally {
+    if (prevGateEnv === undefined) delete process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE;
+    else process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE = prevGateEnv;
+  }
+
+  const tmp = makeTempDir('orch-profile-mcp-');
+  const repo = path.join(tmp, 'GameTranslation');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  initGitRepo(repo);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'cli',
+    autoAnalise: false,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const mcp = createMcpDispatcher({ config, store, executor });
+  try {
+    const guide = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.ok(guide.outbound_prompt_language_policy);
+    assert.match(guide.outbound_prompt_language_policy, /100% in English/i);
+    assert.ok(guide.prompt_shaping_policy);
+    for (const mode of Object.values(PROMPT_PROFILE_MODES)) {
+      assert.ok(guide.prompt_shaping_policy.includes(mode), `prompt_shaping_policy must document ${mode}`);
+    }
+    assert.ok(guide.verification_profiles_policy);
+    assert.ok(guide.evidence_gate_policy);
+    assert.equal(guide.auto_evidence_gate_default, false);
+    assert.doesNotMatch(JSON.stringify(guide.model_selection_policy), /[áéíóúãõçÁÉÍÓÚÃÕÇ]/);
+
+    const started = (
+      await mcp.callTool('start_cycle', {
+        title: 'Fix dialog box overflow',
+        repo: path.basename(repo),
+        plan: 'Shorten dialog line and inspect .SF2 texture.',
+        executor: 'hydrogen-high',
+        visual_targets: ['menu_main', 'dlg_intro'],
+        immutable_files: ['src/locked.h'],
+        enforce_evidence_gate: true,
+        auto_start: false,
+      })
+    ).structuredContent;
+    assert.equal(started.verification_profile, 'game_l10n');
+    assert.equal(started.prompt_profile, 'structured_workhorse');
+    assert.equal(started.enforce_evidence_gate, true);
+
+    const listRes = (await mcp.callTool('list_cycles', {})).structuredContent;
+    assert.equal(listRes.cycles[0].verification_profile, 'game_l10n');
+    assert.equal(listRes.cycles[0].prompt_profile, 'structured_workhorse');
+
+    const bad = await mcp.callTool('start_cycle', {
+      title: 'Bad profile',
+      repo: path.basename(repo),
+      plan: 'Test error',
+      verification_profile: 'bogus',
+      auto_start: false,
+    });
+    assert.equal(bad.isError, true);
+    assert.match(bad.content[0].text, /Unsupported verification_profile/);
+
+    const dirBlock = buildVerificationLoopBlock(store.getCycle(started.cycle_id));
+    assert.match(dirBlock, /menu_main; dlg_intro/);
+    assert.match(buildModelDirectiveBlock('gemini-4-neon-xhigh', store.getCycle(started.cycle_id)), /src\/locked\.h/);
+  } finally {
+    await executor.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('27. evaluateRoundVerification and live Evidence Gate auto-fix dispatch (ConversationService + CLI)', async () => {
+  // Part A: Pure unit evaluation
+  const scratchIgnored = evaluateRoundVerification({
+    cycle: { verificationProfile: 'headless_core', executorModel: 'gemini-4-hydrogen-high', immutableFiles: ['src/abi.h'] },
+    git: { status: ' M src/app.js' },
+    events: [
+      { seq: 1, tool: 'edit_file', argsText: JSON.stringify({ Path: 'C:/repo/src/app.js' }), source: 'master' },
+      { seq: 2, tool: 'call_mcp_tool:build_and_test', argsText: '{}', source: 'master' },
+      { seq: 3, tool: 'write_file', argsText: JSON.stringify({ Path: 'C:/brain/scratch/analise-diff.patch' }), source: 'master' },
+    ],
+    mainResponse: 'Done.\nVerification: build_and_test passed 10/10.',
+    enforced: true,
+  });
+  assert.equal(scratchIgnored.passed, true);
+  assert.equal(scratchIgnored.testsAfterLastEdit, true);
+  assert.match(scratchIgnored.summary, /10\/10/);
+
+  const staleAndImmutable = evaluateRoundVerification({
+    cycle: {
+      verificationProfile: 'game_l10n',
+      executorModel: 'gemini-4-neon-xhigh',
+      immutableFiles: ['src/**/*.h', 'locked_dir', '**/root.lock'],
+    },
+    git: { status: 'M src/abi.h\n M locked_dir/foo.c\nD root.lock\n M src/ui.c' },
+    events: [
+      { seq: 1, tool: 'run_command', argsText: JSON.stringify({ CommandLine: 'node --test' }), source: 'master' },
+      { seq: 2, tool: 'edit_file', argsText: JSON.stringify({ Path: 'src/ui.c' }), source: 'master' },
+      // Non-shell tool mentioning --qa-dump / av_check_l10n must NOT satisfy agy-vision
+      { seq: 3, tool: 'invoke_subagent', argsText: JSON.stringify({ Role: 'Clean Code Reviewer', Prompt: 'Run av_check_l10n and --qa-dump' }), source: 'master' },
+      // Binary .rqabuf read must NOT satisfy multimodal visual QA
+      { seq: 4, tool: 'read_file', argsText: JSON.stringify({ Path: 'out/frame_01.rqabuf' }), source: 'master' },
+    ],
+    subagents: [
+      { subId: 'sub_analise', role: 'Clean Code Reviewer', prompt: 'check screenshot', launchSeq: 3 },
+      { subId: 'sub_empty_vis', role: 'Visual QA Inspector', prompt: 'inspect dialog.png', launchSeq: 5 },
+    ],
+    enforced: true,
+  });
+  assert.equal(staleAndImmutable.passed, false);
+  assert.equal(staleAndImmutable.testsRan, true);
+  assert.equal(staleAndImmutable.testsAfterLastEdit, false);
+  assert.equal(staleAndImmutable.agyVisionRan, false);
+  assert.equal(staleAndImmutable.multimodalVisualInspected, false);
+  assert.deepEqual(staleAndImmutable.immutableViolations, ['src/abi.h', 'locked_dir/foo.c', 'root.lock']);
+  assert.ok(staleAndImmutable.missingEvidence.some((m) => /Immutable path/.test(m)));
+  assert.ok(staleAndImmutable.missingEvidence.some((m) => /not re-run after the last/.test(m)));
+  assert.ok(staleAndImmutable.missingEvidence.some((m) => /agy-vision/.test(m)));
+  assert.ok(staleAndImmutable.missingEvidence.some((m) => /Multimodal visual inspection/.test(m)));
+
+  const fullL10n = evaluateRoundVerification({
+    cycle: { verificationProfile: 'game_l10n', executorModel: 'gemini-4-hydrogen-high' },
+    git: { status: ' M patch/text.bin' },
+    events: [
+      { seq: 1, tool: 'edit_file', argsText: JSON.stringify({ Path: 'patch/text.bin' }), source: 'master' },
+      { seq: 2, tool: 'call_mcp_tool:build_and_test', argsText: '{}', source: 'master' },
+      { seq: 3, tool: 'call_mcp_tool:av_check_l10n', argsText: '{}', source: 'master' },
+      { seq: 4, tool: 'img_inspect', argsText: JSON.stringify({ path: 'out/dialog_01.png' }), source: 'subagent', subId: 'sub_vis_1' },
+    ],
+    subagents: [{ subId: 'sub_vis_1', role: 'Visual QA Inspector', launchSeq: 4 }],
+    enforced: true,
+  });
+  assert.equal(fullL10n.passed, true);
+  assert.equal(fullL10n.agyVisionRan, true);
+  assert.equal(fullL10n.multimodalVisualInspected, true);
+  assert.equal(fullL10n.visualSubagentId, 'sub_vis_1');
+
+  const docsOnly = evaluateRoundVerification({
+    cycle: { verificationProfile: 'recomp_gfx', executorModel: 'gemini-4-hydrogen-high' },
+    git: { status: ' M README.md' },
+    events: [{ seq: 1, tool: 'edit_file', argsText: JSON.stringify({ Path: 'README.md' }), source: 'master' }],
+    enforced: true,
+  });
+  assert.equal(docsOnly.passed, true);
+
+  // Direct store.createCycle with explicit verificationProfile preserves it
+  const directTmp = makeTempDir('orch-store-prof-');
+  try {
+    const directStore = new OrchestratorStore(directTmp);
+    const directCycle = directStore.createCycle({
+      title: 'CLI task',
+      repo: directTmp,
+      plan: 'Pure Node logic',
+      executorModel: 'gemini-4-hydrogen-high',
+      verificationProfile: 'recomp_gfx',
+    });
+    assert.equal(directCycle.requestedVerificationProfile, 'recomp_gfx');
+    const directExec = new LoopExecutor({
+      store: directStore,
+      config: loadConfig({ allowedRepos: [directTmp], ignoreConfigFile: true, ignoreLsBridge: true }),
+    });
+    directExec._ensureCycleModelAndProfiles(directCycle);
+    assert.equal(directCycle.verificationProfile, 'recomp_gfx');
+  } finally {
+    fs.rmSync(directTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+
+  // Part B: Live ConversationService Evidence Gate auto-fix (game_l10n)
+  const tmp = makeTempDir('orch-evidence-gate-');
+  const repo = path.join(tmp, 'GameTranslation');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  let convCount = 0;
+  const mockLs = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/product.v1.ConversationService/CreateConversation') {
+      convCount += 1;
+      const cid = `conv_eg_${convCount}`;
+      const logDir = path.join(brainDir, cid, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      if (convCount === 1) {
+        fs.writeFileSync(path.join(repo, 'app.js'), 'export const msg = "Ola";\n', 'utf8');
+        fs.writeFileSync(
+          path.join(logDir, 'transcript_full.jsonl'),
+          [
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              tool_calls: [{ name: 'edit_file', args: { Path: path.join(repo, 'app.js') } }],
+            }),
+            JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Edited app.js without QA.' }),
+          ].join('\n') + '\n',
+          'utf8',
+        );
+      } else {
+        const subId = 'sub_vis_eg_2';
+        const subDir = path.join(brainDir, cid, '.system_generated', 'subagents');
+        const subLogs = path.join(brainDir, subId, '.system_generated', 'logs');
+        fs.mkdirSync(subDir, { recursive: true });
+        fs.mkdirSync(subLogs, { recursive: true });
+        fs.writeFileSync(
+          path.join(subDir, `${subId}.json`),
+          JSON.stringify({
+            conversationId: subId,
+            subagentDescriptor: { role: 'Visual QA Inspector', typeName: 'research' },
+            state: 'SUBAGENT_STATE_ALIVE',
+          }),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(subLogs, 'transcript_full.jsonl'),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'read_file', args: { Path: path.join(tmp, 'dialog.png') } }],
+          }) + '\n',
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(logDir, 'transcript_full.jsonl'),
+          [
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              tool_calls: [
+                { name: 'edit_file', args: { Path: path.join(repo, 'app.js') } },
+                { name: 'call_mcp_tool', args: { ToolName: 'build_and_test' } },
+                { name: 'call_mcp_tool', args: { ToolName: 'av_check_l10n' } },
+                { name: 'invoke_subagent', args: { Role: 'Visual QA Inspector', Prompt: 'Inspect dialog.png' } },
+              ],
+            }),
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              content: 'Fixed & verified.\nVerification: tests ok, av_check_l10n 0 issues, dialog.png clean.',
+            }),
+          ].join('\n') + '\n',
+          'utf8',
+        );
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: { id: cid, state: { runState: 'RUN_STATE_RUNNING' } } }));
+      return;
+    }
+    if (req.url === '/product.v1.ConversationService/GetConversation') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: body.conversationId, state: { runState: 'RUN_STATE_IDLE' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+  const lsPort = mockLs.address().port;
+
+  const convCfg = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'conversation',
+    lsAddress: `127.0.0.1:${lsPort}`,
+    csrfToken: 'tok_eg',
+    brainDir,
+    autoAnalise: false,
+    autoEvidenceGate: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+    pollIntervalMs: 50,
+    idleTimeoutSec: 0.5,
+  });
+  const convStore = new OrchestratorStore(dataDir);
+  const convExec = new LoopExecutor({ store: convStore, config: convCfg });
+  const convMcp = createMcpDispatcher({ config: convCfg, store: convStore, executor: convExec });
+
+  try {
+    const start = (
+      await convMcp.callTool('start_cycle', {
+        title: 'Localize dialog screen',
+        repo: path.basename(repo),
+        plan: 'Translate dialog and verify .SF2 box overflow.',
+        executor: 'hydrogen-high',
+        max_iterations: 3,
+      })
+    ).structuredContent;
+    assert.equal(start.enforce_evidence_gate, true);
+    const polled = (await convMcp.callTool('poll_cycle', { cycle_id: start.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(polled.status, 'awaiting_review');
+    assert.equal(polled.iteration, 2, 'Evidence Gate must seamlessly auto-retry Round #2 inside single poll_cycle');
+    assert.equal(polled.latest_round.verification?.passed, true);
+    assert.equal(polled.latest_round.verification?.agyVisionRan, true);
+    assert.equal(polled.latest_round.verification?.multimodalVisualInspected, true);
+    assert.equal(polled.latest_round.verification?.visualSubagentId, 'sub_vis_eg_2');
+    const saved = convStore.getCycle(start.cycle_id);
+    assert.equal(saved.rounds[0].verification?.passed, false);
+    assert.equal(saved.rounds[0].verification?.autoGateTriggered, true);
+    assert.equal(saved.autoEvidenceRetries, 1);
+
+    // Part C: CLI two-round Evidence Gate auto-recovery + EVIDENCE GAP notice when gate is disabled
+    const cliScript = path.join(tmp, 'mock-cli-eg.mjs');
+    fs.writeFileSync(
+      cliScript,
+      `import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const isResume = args.includes('--conversation');
+fs.writeFileSync(path.join(process.cwd(), 'app.js'), 'export const v = ' + (isResume ? 2 : 1) + ';\\n', 'utf8');
+console.log(JSON.stringify({ event: 'init', conversation_id: 'cli_eg_1' }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { tool_name: 'edit_file', path: 'app.js', state: 'DONE' } }));
+if (isResume) {
+  console.log(JSON.stringify({ event: 'step_update', step_update: { tool_name: 'run_command', command: 'node --test', state: 'DONE' } }));
+}
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'cli_eg_1', response: isResume ? 'Verified.\\nVerification: node --test passed.' : 'Edited only.' } }));
+`,
+      'utf8',
+    );
+    const cliCfg = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'cli',
+      agyBin: [process.execPath, cliScript],
+      autoAnalise: false,
+      autoEvidenceGate: true,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const cliStore = new OrchestratorStore(path.join(tmp, 'cli-eg-data'));
+    const cliExec = new LoopExecutor({ store: cliStore, config: cliCfg });
+    const cliMcp = createMcpDispatcher({ config: cliCfg, store: cliStore, executor: cliExec });
+
+    const cliStart = (
+      await cliMcp.callTool('start_cycle', {
+        title: 'CLI core fix',
+        repo: path.basename(repo),
+        plan: 'Update app.js value.',
+        verification_profile: 'headless_core',
+        executor: 'hydrogen-high',
+        max_iterations: 3,
+      })
+    ).structuredContent;
+    const cliPolled = (await cliMcp.callTool('poll_cycle', { cycle_id: cliStart.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(cliPolled.status, 'awaiting_review');
+    assert.equal(cliPolled.iteration, 2);
+    assert.equal(cliPolled.latest_round.verification?.passed, true);
+    assert.equal(cliStore.getCycle(cliStart.cycle_id).rounds[0].verification?.autoGateTriggered, true);
+
+    // When gate is disabled, single round yields awaiting_review with [EVIDENCE GAP] notice
+    const unGatedStart = (
+      await cliMcp.callTool('start_cycle', {
+        title: 'Ungated check',
+        repo: path.basename(repo),
+        plan: 'Update app.js without running tests.',
+        verification_profile: 'headless_core',
+        enforce_evidence_gate: false,
+        executor: 'hydrogen-high',
+      })
+    ).structuredContent;
+    const unGatedPoll = (await cliMcp.callTool('poll_cycle', { cycle_id: unGatedStart.cycle_id, wait_seconds: 10 })).structuredContent;
+    assert.equal(unGatedPoll.status, 'awaiting_review');
+    assert.equal(unGatedPoll.iteration, 1);
+    assert.equal(unGatedPoll.latest_round.verification?.passed, false);
+    assert.match(unGatedPoll.next_action, /\[EVIDENCE GAP \(headless_core\):/);
+    await cliExec.shutdown();
+
+    // CLI backend merges child subagent visual QA telemetry from brainDir
+    const cliSubConv = 'cli_vis_1';
+    const cliSubId = 'sub_cli_vis_1';
+    const cliSubScript = path.join(tmp, 'mock-cli-vis.mjs');
+    fs.mkdirSync(path.join(brainDir, cliSubConv, '.system_generated', 'subagents'), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, cliSubConv, '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, cliSubId, '.system_generated', 'logs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(brainDir, cliSubConv, '.system_generated', 'subagents', `${cliSubId}.json`),
+      JSON.stringify({
+        conversationId: cliSubId,
+        subagentDescriptor: { role: 'Visual QA Inspector', typeName: 'research' },
+        state: 'SUBAGENT_STATE_ALIVE',
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(brainDir, cliSubConv, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'edit_file', args: { Path: path.join(repo, 'app.js') } },
+          { name: 'run_command', args: { CommandLine: 'node --test' } },
+          { name: 'invoke_subagent', args: { Role: 'Visual QA Inspector', Prompt: 'Inspect ui.png' } },
+        ],
+      }) + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(brainDir, cliSubId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'read_file', args: { Path: path.join(tmp, 'ui.png') } }],
+      }) + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      cliSubScript,
+      `import fs from 'node:fs';
+import path from 'node:path';
+fs.writeFileSync(path.join(process.cwd(), 'app.js'), 'export const ui = true;\\n', 'utf8');
+console.log(JSON.stringify({ event: 'init', conversation_id: '${cliSubConv}' }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { tool_name: 'edit_file', path: 'app.js', state: 'DONE' } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: '${cliSubConv}', response: 'UI verified.' } }));
+`,
+      'utf8',
+    );
+    const cliVisCfg = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'cli',
+      agyBin: [process.execPath, cliSubScript],
+      brainDir,
+      autoAnalise: false,
+      autoEvidenceGate: true,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const cliVisStore = new OrchestratorStore(path.join(tmp, 'cli-vis-data'));
+    const cliVisExec = new LoopExecutor({ store: cliVisStore, config: cliVisCfg });
+    const cliVisMcp = createMcpDispatcher({ config: cliVisCfg, store: cliVisStore, executor: cliVisExec });
+    try {
+      const cliVisStart = (
+        await cliVisMcp.callTool('start_cycle', {
+          title: 'CLI UI check',
+          repo: path.basename(repo),
+          plan: 'Update UI and inspect.',
+          verification_profile: 'desktop_ui',
+          executor: 'hydrogen-high',
+        })
+      ).structuredContent;
+      const cliVisPoll = (await cliVisMcp.callTool('poll_cycle', { cycle_id: cliVisStart.cycle_id, wait_seconds: 10 })).structuredContent;
+      assert.equal(cliVisPoll.status, 'awaiting_review');
+      assert.equal(cliVisPoll.iteration, 1);
+      assert.equal(cliVisPoll.latest_round.verification?.passed, true);
+    assert.equal(cliVisPoll.latest_round.verification?.multimodalVisualInspected, true);
+      assert.equal(cliVisPoll.latest_round.verification?.visualSubagentId, cliSubId);
+    } finally {
+      await cliVisExec.shutdown();
+    }
+  } finally {
+    await convExec.shutdown();
+    await new Promise((r) => mockLs.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('28. Phase 4: baseline diffing, non-git edits, test-only QA preservation, premature wait guard, cumulative tokens, full recovery, preflight pack & batch MCP', async () => {
+  const tmp = makeTempDir('orch-phase4-');
+  const gitRepo = path.join(tmp, 'git-repo');
+  const nonGitRepo = path.join(tmp, 'GuJian-Translation');
+  const extTempDir = path.join(tmp, 'external-temp');
+  const brainDir = path.join(tmp, 'brain');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(path.join(gitRepo, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(gitRepo, 'tests'), { recursive: true });
+  fs.mkdirSync(path.join(nonGitRepo, 'scripts'), { recursive: true });
+  fs.mkdirSync(extTempDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  initGitRepo(gitRepo);
+
+  // Seed git repo with clean + pre-existing dirty files (including a locked file)
+  const lockedFile = path.join(gitRepo, 'src', 'locked.h');
+  const appFile = path.join(gitRepo, 'src', 'app.mjs');
+  const bigFile = path.join(gitRepo, 'src', 'big.mjs');
+  fs.writeFileSync(lockedFile, 'const int ABI_V = 1;\n', 'utf8');
+  fs.writeFileSync(appFile, 'export function greet(name) {\n  return `hi ${name}`;\n}\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: gitRepo, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepo, windowsHide: true });
+
+  // Dirty locked.h BEFORE round baseline
+  fs.writeFileSync(lockedFile, 'const int ABI_V = 2;\n', 'utf8');
+  const baseline = await captureBaselineSnapshot(gitRepo);
+  assert.equal(baseline.isGit, true);
+  assert.ok(baseline.dirtyFiles['src/locked.h']?.sha1);
+
+  // 1a. Pre-existing dirty locked file untouched -> NOT flagged as round edit or immutable violation
+  const cleanAgainstBaseline = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'headless_core', immutableFiles: ['src/locked.h'] },
+    git: { isGit: true, status: ' M src/locked.h', diff: 'diff --git a/src/locked.h b/src/locked.h' },
+    baselineGit: baseline,
+    events: [
+      // Edit outside repo must also be filtered out
+      { seq: 1, tool: 'write_file', argsText: JSON.stringify({ TargetFile: path.join(extTempDir, 'tmp.txt') }), source: 'master' },
+    ],
+    enforced: true,
+  });
+  assert.equal(cleanAgainstBaseline.filesTouched, false);
+  assert.deepEqual(cleanAgainstBaseline.immutableViolations, []);
+  assert.equal(cleanAgainstBaseline.passed, true);
+
+  // 1b. Same-size mtime-only touch on locked.h (same sha1) -> NOT flagged
+  const nowSec = Date.now() / 1000 + 10;
+  fs.utimesSync(lockedFile, nowSec, nowSec);
+  const mtimeOnly = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'headless_core', immutableFiles: ['src/locked.h'] },
+    git: { isGit: true, status: ' M src/locked.h' },
+    baselineGit: baseline,
+    events: [],
+    enforced: true,
+  });
+  assert.equal(mtimeOnly.filesTouched, false);
+  assert.equal(mtimeOnly.passed, true);
+
+  // 1c. Same-byte-length content modification on locked.h (different sha1) -> FLAGGED!
+  fs.writeFileSync(lockedFile, 'const int ABI_V = 9;\n', 'utf8');
+  const modifiedLocked = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'headless_core', immutableFiles: ['src/locked.h'] },
+    git: { isGit: true, status: ' M src/locked.h' },
+    baselineGit: baseline,
+    events: [],
+    enforced: true,
+  });
+  assert.equal(modifiedLocked.filesTouched, true);
+  assert.deepEqual(modifiedLocked.immutableViolations, ['src/locked.h']);
+  assert.equal(modifiedLocked.passed, false);
+
+  // 1d. Large/hashless baseline fallback detects size/mtimeMs change
+  const hashlessRes = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'headless_core', immutableFiles: ['src/huge.bin'] },
+    git: { isGit: true, status: ' M src/huge.bin', dirtyFiles: { 'src/huge.bin': { exists: true, size: 5000, mtimeMs: 200, sha1: null } } },
+    baselineGit: { isGit: true, dirtyFiles: { 'src/huge.bin': { exists: true, size: 5000, mtimeMs: 100, sha1: null } } },
+    events: [{ seq: 1, tool: 'call_mcp_tool:build_and_test', argsText: '{}', source: 'master' }],
+    enforced: true,
+  });
+  assert.deepEqual(hashlessRes.immutableViolations, ['src/huge.bin']);
+
+  // 1e. Non-git repo (GuJian-Translation): transcript FILE_EDIT_TOOL_NAMES drives filesTouched + immutableViolations
+  const nonGitBaseline = await captureBaselineSnapshot(nonGitRepo);
+  assert.equal(nonGitBaseline.isGit, false);
+  const nonGitLocked = path.join(nonGitRepo, 'scripts', 'glossary.tsv');
+  fs.writeFileSync(nonGitLocked, 'term\ttrans\n', 'utf8');
+  const nonGitExtracted = extractRepoEditPathsFromEvent(
+    { tool: 'replace_file_content', argsText: JSON.stringify({ filePath: nonGitLocked }) },
+    nonGitRepo,
+  );
+  assert.deepEqual(nonGitExtracted.paths, ['scripts/glossary.tsv']);
+  const nonGitEval = evaluateRoundVerification({
+    cycle: { repo: nonGitRepo, verificationProfile: 'game_l10n', immutableFiles: ['scripts/glossary.tsv'] },
+    git: { isGit: false, status: '', diff: '', diffStat: '' },
+    baselineGit: nonGitBaseline,
+    events: [
+      { seq: 1, tool: 'replace_file_content', argsText: JSON.stringify({ filePath: nonGitLocked }), source: 'master' },
+    ],
+    enforced: true,
+  });
+  assert.equal(nonGitEval.filesTouched, true);
+  assert.deepEqual(nonGitEval.immutableViolations, ['scripts/glossary.tsv']);
+  assert.equal(nonGitEval.passed, false);
+
+  // 1f. Post-/analise test-only edits preserve prior agyVisionRan & multimodalVisualInspected while requiring testsAfterLastEdit
+  const testOnlyPreserved = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'recomp_gfx' },
+    git: { isGit: true, status: ' M src/app.mjs\n M tests/test_ui.py' },
+    events: [
+      { seq: 1, tool: 'edit_file', argsText: JSON.stringify({ Path: path.join(gitRepo, 'src', 'app.mjs') }), source: 'master' },
+      { seq: 2, tool: 'call_mcp_tool:av_check_dump', argsText: '{}', source: 'master' },
+      { seq: 3, tool: 'img_inspect', argsText: JSON.stringify({ path: 'frame.png' }), source: 'subagent', subId: 'sub_vis' },
+      { seq: 4, tool: 'edit_file', argsText: JSON.stringify({ Path: path.join(gitRepo, 'tests', 'test_ui.py') }), source: 'master' },
+      { seq: 5, tool: 'call_mcp_tool:build_and_test', argsText: '{}', source: 'master' },
+    ],
+    subagents: [{ subId: 'sub_vis', role: 'Visual QA Inspector', launchSeq: 3 }],
+    enforced: true,
+  });
+  assert.equal(testOnlyPreserved.passed, true);
+  assert.equal(testOnlyPreserved.testsAfterLastEdit, true);
+  assert.equal(testOnlyPreserved.agyVisionRan, true);
+  assert.equal(testOnlyPreserved.multimodalVisualInspected, true);
+
+  // Visual code edit after QA MUST still invalidate agyVisionRan & multimodalVisualInspected
+  const visualInvalidated = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'recomp_gfx' },
+    git: { isGit: true, status: ' M src/app.mjs' },
+    events: [
+      { seq: 1, tool: 'call_mcp_tool:av_check_dump', argsText: '{}', source: 'master' },
+      { seq: 2, tool: 'img_inspect', argsText: JSON.stringify({ path: 'frame.png' }), source: 'subagent', subId: 'sub_vis' },
+      { seq: 3, tool: 'edit_file', argsText: JSON.stringify({ Path: path.join(gitRepo, 'src', 'app.mjs') }), source: 'master' },
+      { seq: 4, tool: 'call_mcp_tool:build_and_test', argsText: '{}', source: 'master' },
+    ],
+    subagents: [{ subId: 'sub_vis', role: 'Visual QA Inspector', launchSeq: 2 }],
+    enforced: true,
+  });
+  assert.equal(visualInvalidated.passed, false);
+  assert.equal(visualInvalidated.testsAfterLastEdit, true);
+  assert.equal(visualInvalidated.agyVisionRan, false);
+  assert.equal(visualInvalidated.multimodalVisualInspected, false);
+
+  // Game dialogue script (.txt) edit in game_l10n MUST invalidate prior visual QA (while docs/notes.txt preserves it)
+  const scriptTxtInvalidated = evaluateRoundVerification({
+    cycle: { repo: nonGitRepo, verificationProfile: 'game_l10n' },
+    git: { isGit: false, status: '' },
+    events: [
+      { seq: 1, tool: 'call_mcp_tool:av_check_l10n', argsText: '{}', source: 'master' },
+      { seq: 2, tool: 'img_inspect', argsText: JSON.stringify({ path: 'dlg.png' }), source: 'subagent', subId: 'sub_vis' },
+      { seq: 3, tool: 'edit_file', argsText: JSON.stringify({ file: path.join(nonGitRepo, 'scripts', 'dialog_01.txt') }), source: 'master' },
+      { seq: 4, tool: 'call_mcp_tool:build_and_test', argsText: '{}', source: 'master' },
+    ],
+    subagents: [{ subId: 'sub_vis', role: 'Visual QA Inspector', launchSeq: 2 }],
+    enforced: true,
+  });
+  assert.equal(scriptTxtInvalidated.passed, false);
+  assert.equal(scriptTxtInvalidated.agyVisionRan, false);
+  assert.equal(scriptTxtInvalidated.multimodalVisualInspected, false);
+
+  // 1g. Premature background-wait exit guard
+  for (const [tool, args, msg] of [
+    ['schedule', '{}', 'Waiting for task-42 to finish.'],
+    ['command_status', '{}', 'Still waiting for build output...'],
+    ['manage_task', JSON.stringify({ Action: 'status' }), 'Aguardando compilação terminar.'],
+  ]) {
+    const prem = evaluateRoundVerification({
+      cycle: { repo: gitRepo, verificationProfile: 'headless_core' },
+      git: { isGit: true, status: '' },
+      events: [{ seq: 1, tool, argsText: args, source: 'master' }],
+      mainResponse: msg,
+      enforced: true,
+    });
+    assert.equal(prem.passed, false, `${tool} premature wait must fail gate`);
+    assert.ok(prem.missingEvidence.includes('Session exited prematurely while waiting for a background task to complete.'));
+  }
+  const notPremKill = evaluateRoundVerification({
+    cycle: { repo: gitRepo, verificationProfile: 'headless_core' },
+    git: { isGit: true, status: '' },
+    events: [{ seq: 1, tool: 'manage_task', argsText: JSON.stringify({ Action: 'kill' }), source: 'master' }],
+    mainResponse: 'Waiting for nothing; killed stale task.',
+    enforced: true,
+  });
+  assert.equal(notPremKill.passed, true);
+
+  // 2. Cumulative multi-turn tokens + unclipped transcript_full.jsonl recovery + subagent token merge
+  const masterId = 'conv_p4_master';
+  const subId = 'sub_p4_child';
+  const masterLogDir = path.join(brainDir, masterId, '.system_generated', 'logs');
+  const masterSubDir = path.join(brainDir, masterId, '.system_generated', 'subagents');
+  const subLogDir = path.join(brainDir, subId, '.system_generated', 'logs');
+  fs.mkdirSync(masterLogDir, { recursive: true });
+  fs.mkdirSync(masterSubDir, { recursive: true });
+  fs.mkdirSync(subLogDir, { recursive: true });
+
+  const fullLongResp = `Full Report Start\n${'X'.repeat(5200)}\nFull Report End: Verification ok.`;
+  const compactLines = [
+    JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file' }], input_tokens: 1000, output_tokens: 100, cache_read_tokens: 500 }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Clean Code Reviewer' } }], input_tokens: 1200, output_tokens: 200, cache_read_tokens: 3000 }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Full Report Start\n...<truncated 4800 bytes>...',
+      truncated_fields: ['content'],
+      input_tokens: 800,
+      output_tokens: 300,
+      cache_read_tokens: 2000,
+    }),
+  ];
+  const fullLines = [
+    compactLines[0],
+    compactLines[1],
+    JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: fullLongResp, input_tokens: 800, output_tokens: 300, cache_read_tokens: 2000 }),
+  ];
+  fs.writeFileSync(path.join(masterLogDir, 'transcript.jsonl'), compactLines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(path.join(masterLogDir, 'transcript_full.jsonl'), fullLines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(
+    path.join(masterSubDir, `${subId}.json`),
+    JSON.stringify({ conversationId: subId, subagentDescriptor: { role: 'Clean Code Reviewer' }, state: 'SUBAGENT_STATE_ALIVE' }),
+    'utf8',
+  );
+  // Duplicate descriptor pointing to the same conversationId must not double-count tokens
+  fs.writeFileSync(
+    path.join(masterSubDir, `${subId}_dup.json`),
+    JSON.stringify({ conversationId: subId, subagentDescriptor: { role: 'Clean Code Reviewer' }, state: 'SUBAGENT_STATE_ALIVE' }),
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(subLogDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file' }], input_tokens: 400, output_tokens: 50, cache_read_tokens: 600 }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'APPROVED — 0 findings', input_tokens: 200, output_tokens: 40, cache_read_tokens: 100 }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const progCache = {};
+  const progUncached = readTranscriptProgress(brainDir, masterId);
+  const progCached = readTranscriptProgress(brainDir, masterId, progCache);
+  for (const prog of [progUncached, progCached]) {
+    assert.equal(prog.finalResponse, fullLongResp);
+    assert.equal(prog.usage.input_tokens, 3000);
+    assert.equal(prog.usage.output_tokens, 600);
+    assert.equal(prog.usage.cache_read_tokens, 5500);
+    assert.equal(prog.usage.peak_context_tokens, 4200);
+    assert.equal(prog.usage.planner_turns, 3);
+    assert.deepEqual(prog.usage.last_turn, { input_tokens: 800, output_tokens: 300, cache_read_tokens: 2000 });
+  }
+  assert.equal(recoverFullFinalResponse(brainDir, masterId), fullLongResp);
+
+  const tel = collectConversationTelemetry(brainDir, masterId);
+  assert.deepEqual(tel.subagentTokens, { input_tokens: 600, output_tokens: 90, cache_read_tokens: 700, count: 1 });
+  assert.equal(tel.combinedUsage.combined_total_tokens, 3000 + 600 + 5500 + 600 + 90 + 700);
+
+  // 3. Pre-Flight Context Pack + buildImplementPrompt injection & MAX_PROMPT_CHARS safety
+  const rsFile = path.join(gitRepo, 'src', 'engine.rs');
+  fs.writeFileSync(rsFile, 'pub struct EngineState {\n  ok: bool,\n}\npub fn run_frame(x: i32) -> i32 { x }\n', 'utf8');
+  fs.writeFileSync(path.join(gitRepo, '.env'), 'API_KEY=supersecret123\n', 'utf8');
+  fs.writeFileSync(path.join(gitRepo, 'src', 'cjk.md'), '# Título — 测试\nOlá mundo.\n', 'utf8');
+  const pack = buildPreFlightContextPack({
+    repo: gitRepo,
+    plan: 'Update src/app.mjs:1-3 and src/engine.rs, ignore .env and https://example.com/fake.js and ../escape.js',
+    contextFiles: ['src/cjk.md'],
+  });
+  assert.match(pack, /### src\/cjk\.md/);
+  assert.match(pack, /### src\/app\.mjs/);
+  assert.match(pack, /### src\/engine\.rs/);
+  assert.match(pack, /L1 fn greet/);
+  assert.match(pack, /L4 fn run_frame/);
+  assert.doesNotMatch(pack, /\.env|supersecret|fake\.js|escape\.js/);
+  assert.ok(pack.length <= 5500);
+
+  const implPrompt = buildImplementPrompt({
+    repoName: 'git-repo',
+    repo: gitRepo,
+    title: 'Phase 4 test',
+    plan: 'Refactor src/app.mjs and src/engine.rs.\n' + 'A'.repeat(29_000),
+    acceptanceCriteria: ['Works cleanly'],
+    executorModel: 'gemini-4-hydrogen-high',
+    contextFiles: ['src/cjk.md'],
+    rounds: [],
+  });
+  assert.match(implPrompt, /Pre-Flight Repository Context/);
+  assert.ok(implPrompt.length <= 28_100);
+
+  // 4. MCP upgrades: 25s JSON poll, compact okJson, 800-line read_file, multi-file slices[], since_step & response pagination
+  assert.equal(MAX_JSON_POLL_WAIT_SEC, 25);
+  assert.equal(MAX_READ_LINES, 800);
+  const lines850 = Array.from({ length: 850 }, (_, i) => `export const line_${i + 1} = ${i + 1};`).join('\n');
+  fs.writeFileSync(bigFile, lines850, 'utf8');
+
+  const cfg = loadConfig({
+    allowedRepos: [gitRepo],
+    noAuth: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+    brainDir,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const exec = new LoopExecutor({ store, config: cfg });
+  const mcp = createMcpDispatcher({ config: cfg, store, executor: exec });
+  try {
+    const read800 = await mcp.callTool('read_file', { repo: 'git-repo', path: 'src/big.mjs', start_line: 1, end_line: 800 });
+    assert.equal(read800.isError, undefined);
+    assert.equal(read800.structuredContent.endLine, 800);
+    assert.equal(read800.structuredContent.truncated, true);
+    assert.ok(!read800.content[0].text.includes('\n  '), 'okJson must emit compact JSON');
+    assert.deepEqual(JSON.parse(read800.content[0].text), read800.structuredContent);
+
+    const batchRes = await mcp.callTool('read_file', {
+      repo: 'git-repo',
+      slices: [
+        { path: 'src/app.mjs', start_line: 1, end_line: 10 },
+        { path: 'src/engine.rs', start_line: 1, end_line: 10 },
+      ],
+    });
+    assert.equal(batchRes.structuredContent.count, 2);
+    assert.equal(batchRes.structuredContent.slices[0].path, 'src/app.mjs');
+    assert.equal(batchRes.structuredContent.slices[1].path, 'src/engine.rs');
+
+    assert.equal((await mcp.callTool('read_file', { repo: 'git-repo' })).isError, true);
+    assert.equal((await mcp.callTool('read_file', { repo: 'git-repo', slices: [] })).isError, true);
+    assert.equal(
+      (await mcp.callTool('read_file', { repo: 'git-repo', slices: Array.from({ length: 17 }, () => ({ path: 'src/app.mjs' })) })).isError,
+      true,
+    );
+    assert.equal((await mcp.callTool('read_file', { repo: 'git-repo', slices: [{ path: '.env' }] })).isError, true);
+    assert.equal((await mcp.callTool('read_file', { repo: 'git-repo', slices: [{ path: '../outside.txt' }] })).isError, true);
+    assert.throws(() => readRepoSlices(gitRepo, 'nope'), /non-empty array/);
+
+    const started = (
+      await mcp.callTool('start_cycle', {
+        title: 'Paginated poll check',
+        repo: 'git-repo',
+        plan: 'Check src/app.mjs',
+        context_files: ['src/cjk.md'],
+        auto_start: false,
+      })
+    ).structuredContent;
+    const cyc = store.getCycle(started.cycle_id);
+    assert.deepEqual(cyc.contextFiles, ['src/cjk.md']);
+    const r = store.beginRound(cyc.id, { kind: 'implement', prompt: 'p', model: cyc.executorModel });
+    store.pushLiveStep(cyc.id, r.iteration, 'step-0', { forceFlush: true });
+    store.pushLiveStep(cyc.id, r.iteration, 'step-1', { forceFlush: true });
+    store.pushLiveStep(cyc.id, r.iteration, 'step-2', { forceFlush: true });
+    store.finishRound(cyc.id, r.iteration, {
+      status: 'completed',
+      response: '0123456789ABCDEF',
+      usage: tel.combinedUsage,
+    });
+
+    const pDelta = (
+      await mcp.callTool('poll_cycle', {
+        cycle_id: cyc.id,
+        wait_seconds: 0,
+        since_step: 2,
+        response_offset: 4,
+        response_max_chars: 6,
+      })
+    ).structuredContent;
+    assert.deepEqual(pDelta.latest_round.live_steps, ['step-2']);
+    assert.equal(pDelta.latest_round.total_steps, 3);
+    assert.equal(pDelta.latest_round.since_step, 2);
+    assert.equal(pDelta.latest_round.response, '456789');
+    assert.equal(pDelta.latest_round.response_total_chars, 16);
+    assert.equal(pDelta.latest_round.response_next_offset, 10);
+    assert.equal(pDelta.latest_round.usage.combined_total_tokens, tel.combinedUsage.combined_total_tokens);
+
+    const listPaged = (
+      await mcp.callTool('list_cycles', { cycle_id: cyc.id, response_offset: 10, response_max_chars: 10 })
+    ).structuredContent;
+    assert.equal(listPaged.rounds[0].response, 'ABCDEF');
+    assert.equal(listPaged.rounds[0].response_next_offset, null);
+    // response_max_chars: 0 must return null next_offset (no infinite pagination loop)
+    const zeroPage = (
+      await mcp.callTool('poll_cycle', { cycle_id: cyc.id, wait_seconds: 0, response_offset: 0, response_max_chars: 0 })
+    ).structuredContent;
+    assert.equal(zeroPage.latest_round.response, '');
+    assert.equal(zeroPage.latest_round.response_next_offset, null);
+    // Stored round must remain unmutated
+    assert.equal(store.getCycle(cyc.id).rounds[0].response, '0123456789ABCDEF');
+
+    // >14-step since_step rollover keeps monotonic total_steps and returns exact unseen steps
+    const rRoll = store.beginRound(cyc.id, { kind: 'fix', prompt: 'roll', model: cyc.executorModel });
+    for (let i = 0; i < 18; i++) {
+      store.pushLiveStep(cyc.id, rRoll.iteration, `roll-step-${i}`, { forceFlush: true });
+    }
+    const roll10 = (await mcp.callTool('poll_cycle', { cycle_id: cyc.id, wait_seconds: 0, since_step: 10 })).structuredContent;
+    assert.equal(roll10.latest_round.total_steps, 18);
+    assert.deepEqual(
+      roll10.latest_round.live_steps,
+      Array.from({ length: 8 }, (_, k) => `roll-step-${10 + k}`),
+    );
+    const roll14 = (await mcp.callTool('poll_cycle', { cycle_id: cyc.id, wait_seconds: 0, since_step: 14 })).structuredContent;
+    assert.equal(roll14.latest_round.total_steps, 18);
+    assert.deepEqual(
+      roll14.latest_round.live_steps,
+      Array.from({ length: 4 }, (_, k) => `roll-step-${14 + k}`),
+    );
+
+    // readRepoSlices byte-budget truncation past 96 KB
+    const wideContent = Array.from({ length: 380 }, (_, i) => `export const wide_${i} = "${'W'.repeat(70)}";`).join('\n');
+    const wideFiles = ['src/w1.mjs', 'src/w2.mjs', 'src/w3.mjs', 'src/w4.mjs', 'src/w5.mjs'];
+    for (const wf of wideFiles) fs.writeFileSync(path.join(gitRepo, wf), wideContent, 'utf8');
+    const overBudget = readRepoSlices(
+      gitRepo,
+      wideFiles.map((wf) => ({ path: wf, start_line: 1, end_line: 380 })),
+    );
+    assert.equal(overBudget.batchTruncated, true);
+    assert.ok(overBudget.totalBytes <= 96 * 1024);
+    assert.equal(overBudget.slices[overBudget.slices.length - 1].omitted, 'batch_budget_exceeded');
+  } finally {
+    await exec.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

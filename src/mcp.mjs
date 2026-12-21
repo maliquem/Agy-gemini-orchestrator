@@ -1,10 +1,14 @@
+import path from 'node:path';
 import {
   PARETO_EXECUTOR_ALIASES,
   TRANSLATION_EXECUTOR_ALIASES,
+  VALID_VERIFICATION_PROFILES,
   classifyCycleWithModelRouter,
   resolveCycleExecutorModel,
   resolveLiveAllowedRepos,
   resolveLiveCycleDefaults,
+  resolvePromptProfile,
+  resolveVerificationProfile,
 } from './config.mjs';
 import { isBuildQueueBlockedByOtherRepo, readBuildQueueSnapshot } from './executor.mjs';
 import { TERMINAL_STATUSES } from './store.mjs';
@@ -13,6 +17,7 @@ import {
   listAllowedReposInfo,
   listRepoFiles,
   readRepoFile,
+  readRepoSlices,
   resolveAllowedRepo,
   searchRepoCode,
 } from './workspace.mjs';
@@ -23,7 +28,7 @@ export const SERVER_INFO = Object.freeze({
 });
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-export const MAX_JSON_POLL_WAIT_SEC = 14;
+export const MAX_JSON_POLL_WAIT_SEC = 25;
 export const MAX_SSE_POLL_WAIT_SEC = 45;
 
 export const TOOLS = [
@@ -53,16 +58,30 @@ export const TOOLS = [
   },
   {
     name: 'read_file',
-    description: 'Reads a UTF-8 file slice (with line numbers) from an allowed repository. Secret files (.env, keys) are blocked.',
+    description:
+      'Reads a UTF-8 file slice (up to 800 lines, with line numbers) or a batch of up to 16 multi-file slices from an allowed repository. Secret files (.env, keys) are blocked.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string', description: 'Repo name or full path.' },
-        path: { type: 'string', description: 'Relative path inside the repo.' },
+        path: { type: 'string', description: 'Relative path inside the repo (required unless slices is provided).' },
         start_line: { type: 'integer', description: '1-based start line (default 1).' },
-        end_line: { type: 'integer', description: '1-based end line (max 400 lines per call).' },
+        end_line: { type: 'integer', description: '1-based end line (max 800 lines per call).' },
+        slices: {
+          type: 'array',
+          description: 'Optional batch of up to 16 file slices to read in one MCP call.',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative path inside the repo.' },
+              start_line: { type: 'integer', description: '1-based start line (default 1).' },
+              end_line: { type: 'integer', description: '1-based end line (max 800 lines per slice).' },
+            },
+            required: ['path'],
+          },
+        },
       },
-      required: ['repo', 'path'],
+      required: ['repo'],
     },
   },
   {
@@ -98,7 +117,7 @@ export const TOOLS = [
   {
     name: 'start_cycle',
     description:
-      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Leave executor="auto" (or omit executor) to delegate directly to agy-toolkit’s model-router, or choose among the 4 Pareto-optimal engineering tiers: helium-medium (Helium Mid: reads, searches, docs, simple CSS/UI, deterministic agy-vision QA, small 1-2 file fixes), hydrogen-high (Hydrogen High: main engineering workhorse for multi-file features, parsers/algorithms, bug fixes, tests, VWF/ETE code, CLI/MCP tools), helium-xhigh (Helium XHigh: large-repo sweeps, architecture/redesign, inserir-iso, /watcher, /desempenho, root-cause/edge-case debugging, 1st retry), or neon-xhigh (Neon XHigh: ONLY surgical high-precision cases — PS1/PS2 recomp, Vulkan/GS/SPU2, concurrent C++/Rust, WAL/MVCC, memory corruption/UB, OAuth/security/crypto, /auditoria, and escalation after Helium XHigh failure). Literary translation / gametrans cycles use helium-high (general ~88% volume: Passo 1-2, NPCs, UI, VWF shorten), neon-high (key scenes, poems, homophonic wordplay, cross-scene voice review, Step 4 votes), or carbon-high (Localization Bible & Glossary), with optional explicit Claude opt-in via opus-high or sonnet-high (cascading on quota exhaustion to neon-high -> helium-high). When run_analise is enabled (default), the single worker session runs an in-session clean-context /analise subagent (Model="inherit" on non-Carbon workers; model-router routes Carbon/Orchestrator parent /analise to Helium XHigh / Neon XHigh), fixing findings inside the session without spawning extra sessions. When the user’s request or plan has multiple phases or tasks, Carbon MUST execute the entire plan end-to-end in a continuous Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without stopping after each task to ask permission to continue.',
+      'Submits Carbon’s implementation plan and launches Antigravity to execute it. Leave executor="auto" (or omit executor) to delegate directly to agy-toolkit’s model-router, or choose among the 5 Pareto-optimal engineering tiers: helium-medium (Helium Mid: reads, searches, docs, simple CSS/UI, deterministic agy-vision QA, small 1-2 file fixes), hydrogen-high (Hydrogen High: primary engineering workhorse for multi-file features, parsers/codecs/algorithms, bug fixes, tests, VWF/ETE code, CLI/MCP tools, and ordinary checksum/compaction helpers), helium-xhigh (Helium XHigh: architecture/redesign, inserir-iso / pointer-table reinsertion, /watcher, and wide mechanical sweeps), neon-high (Neon High: first-class engineering Pareto tier for /desempenho, hot-path/algorithmic optimization, transactional MVCC/WAL/crash-recovery, subtle root-cause bug fixing, 1st retry escalation, and fallback /analise), or neon-xhigh (Neon XHigh: ONLY surgical XHigh ceiling — PS1/PS2 recomp, Vulkan/GS/SPU2/shaders, hard concurrency/memory safety like deadlocks/data-races/UB/segfaults, security/OAuth/crypto, /auditoria, and 2nd retry escalation after Helium XHigh or Neon High failure). Literary translation / gametrans cycles use helium-high (general ~88% volume: Steps 1-2, NPCs, UI, VWF shorten), neon-high (key scenes, poems, homophonic wordplay, cross-scene voice review, Step 4 votes), or carbon-high (Localization Bible & Glossary), with optional explicit Claude opt-in via opus-high or sonnet-high (cascading on quota exhaustion to neon-high -> helium-high). All outbound title, plan, acceptance_criteria, and carbon_notes fields sent to Antigravity MUST be written 100% in English (never mix Portuguese and English). When run_analise is enabled (default), the single worker session runs an in-session clean-context /analise subagent (Model="inherit" on non-Carbon workers; model-router routes Carbon/Orchestrator parent /analise to Helium XHigh / Neon High / Neon XHigh), fixing findings inside the session without spawning extra sessions. When the user’s request or plan has multiple phases or tasks, Carbon MUST execute the entire plan end-to-end in a continuous Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without stopping after each task to ask permission to continue.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,12 +131,12 @@ export const TOOLS = [
         },
         executor: {
           type: 'string',
-          description: `Executor chosen by Carbon (default "auto" delegates to agy-toolkit model-router). Engineering tasks use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (auto, helium-medium, hydrogen-high, helium-xhigh, or neon-xhigh). Literary translation / gametrans cycles use helium-high (~88% general scenes/VWF), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in (${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')}; Opus/Sonnet are rejected on non-translation cycles).`,
+          description: `Executor chosen by Carbon (default "auto" delegates to agy-toolkit model-router). Engineering tasks use ${Object.keys(PARETO_EXECUTOR_ALIASES).join(', ')} (auto, helium-medium, hydrogen-high, helium-xhigh, neon-high, or neon-xhigh). Literary translation / gametrans cycles use helium-high (~88% general scenes/VWF), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in (${Object.keys(TRANSLATION_EXECUTOR_ALIASES).join(', ')}; Opus/Sonnet are rejected on non-translation cycles).`,
         },
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh'],
-          description: 'Optional reasoning effort combined with executor family and normalized onto Pareto tiers (helium/hydrogen+low/medium -> helium-medium; hydrogen+high -> hydrogen-high; helium+high -> helium-high; helium+xhigh -> helium-xhigh; neon+high -> neon-high; neon+xhigh -> neon-xhigh).',
+          description: 'Optional reasoning effort combined with executor family and normalized onto Pareto tiers (helium/hydrogen+low/medium -> helium-medium; hydrogen+high/xhigh -> hydrogen-high; helium+high -> helium-high; helium+xhigh -> helium-xhigh; neon+low -> helium-medium; neon+medium -> hydrogen-high; neon+high -> neon-high; neon+xhigh -> neon-xhigh).',
         },
         model_reason: {
           type: 'string',
@@ -139,6 +158,30 @@ export const TOOLS = [
           type: 'boolean',
           description: 'Run mandatory in-session clean-context /analise subagent of the exact same model and effort (Model="inherit") inside the single master session before Carbon review, fixing findings in-session without spawning extra sessions (default: server autoAnalise setting, true).',
         },
+        verification_profile: {
+          type: 'string',
+          enum: [...VALID_VERIFICATION_PROFILES],
+          description: 'Closed-loop QA & verification profile: "auto" (default), "recomp_gfx", "game_l10n", "desktop_ui", or "headless_core".',
+        },
+        visual_targets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional specific scenes, menus, dialogs, or UI states that must be captured and visually verified.',
+        },
+        immutable_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional paths/files locked against modification (Blast-Radius Lock, especially for Neon).',
+        },
+        context_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional repo-relative files to pre-index in the Pre-Flight Context Pack.',
+        },
+        enforce_evidence_gate: {
+          type: 'boolean',
+          description: 'Automatically enforce post-session Evidence Gate (tests after last edit + agy-vision + multimodal visual inspection for visual/L10N profiles) before yielding awaiting_review.',
+        },
       },
       required: ['title', 'repo', 'plan'],
     },
@@ -151,7 +194,10 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cycle_id: { type: 'string', description: 'Cycle ID returned by start_cycle.' },
-        wait_seconds: { type: 'integer', description: 'Seconds to wait before returning (0-45, default 20).' },
+        wait_seconds: { type: 'integer', description: 'Seconds to wait before returning (0-45, default 20/25).' },
+        since_step: { type: 'integer', description: 'Optional 0-based slice start (pass previous total_steps to receive only new steps).' },
+        response_offset: { type: 'integer', description: 'Optional character offset for latest_round.response pagination.' },
+        response_max_chars: { type: 'integer', description: 'Optional maximum characters of latest_round.response to return.' },
       },
       required: ['cycle_id'],
     },
@@ -159,7 +205,7 @@ export const TOOLS = [
   {
     name: 'submit_review',
     description:
-      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues. When verdict="approved" and the user’s plan has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without asking permission to continue.',
+      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues. All outbound summary and feedback fields sent to Antigravity MUST be written 100% in English (never mix Portuguese and English). When verdict="approved" and the user’s plan has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without asking permission to continue.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -199,6 +245,8 @@ export const TOOLS = [
       properties: {
         limit: { type: 'integer', description: 'Number of cycles to return (default 10, max 30).' },
         cycle_id: { type: 'string', description: 'Optional single cycle_id to return full details for.' },
+        response_offset: { type: 'integer', description: 'Optional character offset for round responses when cycle_id is provided.' },
+        response_max_chars: { type: 'integer', description: 'Optional max characters for round responses when cycle_id is provided.' },
       },
     },
   },
@@ -206,8 +254,28 @@ export const TOOLS = [
 
 function okJson(obj) {
   return {
-    content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }],
+    content: [{ type: 'text', text: JSON.stringify(obj) }],
     structuredContent: obj,
+  };
+}
+
+function sliceResponseText(text, responseOffset, responseMaxChars) {
+  const raw = String(text ?? '');
+  const hasOffset = responseOffset !== undefined && responseOffset !== null && Number.isFinite(Number(responseOffset));
+  const hasMax = responseMaxChars !== undefined && responseMaxChars !== null && Number.isFinite(Number(responseMaxChars));
+  if (!hasOffset && !hasMax) {
+    return { response: raw, sliced: false, totalChars: raw.length, offset: 0, nextOffset: null };
+  }
+  const start = hasOffset ? Math.max(0, Math.trunc(Number(responseOffset))) : 0;
+  const maxLen = hasMax ? Math.max(0, Math.trunc(Number(responseMaxChars))) : Math.max(0, raw.length - start);
+  const sliced = raw.slice(start, start + maxLen);
+  const end = start + sliced.length;
+  return {
+    response: sliced,
+    sliced: true,
+    totalChars: raw.length,
+    offset: start,
+    nextOffset: sliced.length > 0 && end < raw.length ? end : null,
   };
 }
 
@@ -218,10 +286,20 @@ function errText(message) {
   };
 }
 
+const APPROVED_CYCLE_NEXT_ACTION =
+  'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> submit_review loop in this turn without asking permission; yield only once the entire plan is finished, and ensure your final user-facing reply follows user_response_style_policy (humanized, natural, well-detailed, low-jargon in the user\'s language, explicitly covering what was done, what was fixed, what was not done/fixed and why, what needs another session to inspect, and all modified/created files; dense technical report only on explicit demand).';
+
 export function summarizeCycleForPoll(
   cycle,
   running,
-  { blockedStreak = 0, acceptsSse = false, buildQueue = undefined } = {},
+  {
+    blockedStreak = 0,
+    acceptsSse = false,
+    buildQueue = undefined,
+    sinceStep = undefined,
+    responseOffset = undefined,
+    responseMaxChars = undefined,
+  } = {},
 ) {
   const latest = cycle.rounds[cycle.rounds.length - 1] || null;
   const isExecuting = Boolean(running) && (!cycle.status || cycle.status === 'executing');
@@ -234,7 +312,7 @@ export function summarizeCycleForPoll(
     : cycle.status === 'awaiting_review'
       ? 'Review the executor response and git diff below, then call submit_review(verdict="approved"|"changes_requested", summary=..., feedback=...).'
       : cycle.status === 'approved'
-        ? 'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> submit_review loop in this turn without asking permission; yield only once the entire plan is finished.'
+        ? APPROVED_CYCLE_NEXT_ACTION
         : cycle.status === 'paused'
           ? 'Cycle is paused (user paused or reached max_iterations). Inform the user.'
           : cycle.status === 'stopped'
@@ -244,6 +322,12 @@ export function summarizeCycleForPoll(
   if (isExecuting && queueBlocked && consecutiveBlocked >= 3) {
     nextAction =
       'Build queue has been blocked by another repository for multiple consecutive polls. Stop polling in this turn and notify the user before burning the 120 tool-call budget.';
+  } else if (cycle.status === 'awaiting_review' && latest?.verification && !latest.verification.passed) {
+    const missing =
+      Array.isArray(latest.verification.missingEvidence) && latest.verification.missingEvidence.length
+        ? latest.verification.missingEvidence.join(' | ')
+        : 'verification incomplete';
+    nextAction = `[EVIDENCE GAP (${latest.verification.profile || cycle.verificationProfile || 'unknown'}): ${missing}] ${nextAction}`;
   }
 
   return {
@@ -255,27 +339,49 @@ export function summarizeCycleForPoll(
     iteration: cycle.iteration,
     max_iterations: cycle.maxIterations,
     executor_model: cycle.executorModel,
+    verification_profile: cycle.verificationProfile || null,
+    prompt_profile: cycle.promptProfile || null,
     conversation_id: cycle.conversationId,
     next_action: nextAction,
     queue_blocked_by_other_repo: queueBlocked,
     queue_blocked_consecutive_polls: consecutiveBlocked,
     ...(queueSnap ? { build_queue: queueSnap } : {}),
     latest_round: latest
-      ? {
-          iteration: latest.iteration,
-          kind: latest.kind,
-          conversation_id: latest.conversationId || null,
-          status: latest.status,
-          duration_ms: latest.durationMs,
-          live_steps: latest.liveSteps,
-          response: latest.response,
-          git_status: latest.gitStatus,
-          diff_stat: latest.diffStat,
-          diff_preview: latest.diffPreview,
-          error: latest.error,
-          analise: latest.analise || null,
-          review: latest.review,
-        }
+      ? (() => {
+          const allSteps = Array.isArray(latest.liveSteps) ? latest.liveSteps : [];
+          const totalSteps = Math.max(allSteps.length, Number(latest.totalSteps) || 0);
+          const evicted = totalSteps - allSteps.length;
+          const hasSinceStep = sinceStep !== undefined && sinceStep !== null && Number.isFinite(Number(sinceStep));
+          const sinceIdx = hasSinceStep ? Math.max(0, Math.trunc(Number(sinceStep))) : 0;
+          const liveSteps = hasSinceStep ? allSteps.slice(Math.max(0, sinceIdx - evicted)) : allSteps;
+          const resp = sliceResponseText(latest.response, responseOffset, responseMaxChars);
+          return {
+            iteration: latest.iteration,
+            kind: latest.kind,
+            conversation_id: latest.conversationId || null,
+            status: latest.status,
+            duration_ms: latest.durationMs,
+            live_steps: liveSteps,
+            total_steps: totalSteps,
+            ...(hasSinceStep ? { since_step: sinceIdx } : {}),
+            response: resp.response,
+            ...(resp.sliced
+              ? {
+                  response_offset: resp.offset,
+                  response_total_chars: resp.totalChars,
+                  response_next_offset: resp.nextOffset,
+                }
+              : {}),
+            git_status: latest.gitStatus,
+            diff_stat: latest.diffStat,
+            diff_preview: latest.diffPreview,
+            usage: latest.usage || null,
+            error: latest.error,
+            analise: latest.analise || null,
+            verification: latest.verification || null,
+            review: latest.review,
+          };
+        })()
       : null,
   };
 }
@@ -314,34 +420,48 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           return okJson({
             workflow: [
               '1. Inspect the codebase using list_files, read_file, search_code, and git_diff.',
-              '2. Leave executor="auto" (recommended — delegates directly to agy-toolkit model-router) or pick from the 4 engineering Pareto tiers: helium-medium (Helium Mid + agy-vision QA), hydrogen-high (Hydrogen High main coding workhorse), helium-xhigh (Helium XHigh architecture/inserir-iso/watcher/perf/root-cause), or neon-xhigh (Neon XHigh surgical ceiling). Literary translation / gametrans cycles use helium-high (~88% general scenes), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in opus-high / sonnet-high.',
+              '2. Leave executor="auto" (recommended — delegates directly to agy-toolkit model-router) or pick from the 5 engineering Pareto tiers: helium-medium (Helium Mid + agy-vision QA), hydrogen-high (Hydrogen High main coding workhorse), helium-xhigh (Helium XHigh architecture/inserir-iso/watcher), neon-high (Neon High /desempenho/MVCC-WAL/root-cause/1st retry), or neon-xhigh (Neon XHigh surgical ceiling + 2nd retry). Literary translation / gametrans cycles use helium-high (~88% general scenes), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in opus-high / sonnet-high.',
               '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
               '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, the single worker session runs a clean-context /analise subagent via Model="inherit" — protected against Carbon inheritance by model-router — and fixes findings in-session without spawning extra sessions).',
               '5. Review the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
               '6. If verdict="changes_requested", auto_fix dispatches the next round; keep polling with poll_cycle until approved or max_iterations reached.',
               '7. AUTONOMOUS FULL-PLAN LOOP: Execute the user’s entire multi-task plan or roadmap end-to-end in a continuous Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop without stopping between tasks to ask permission to continue. Yield to the user ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
+              '8. HUMANIZED FINAL USER REPORT: When reporting back to the user (in the user\'s language), write in a humanized, accessible, well-detailed tone without heavy technical jargon, explicitly covering: what was done, what was fixed, what was not done/fixed, what needs another session to inspect, and all modified/created files (provide a dense technical report only if requested on demand).',
             ],
             analise_policy:
-              'Single worker session policy: when auto_analise is enabled (default true), the worker session invokes ONE clean-context research subagent via invoke_subagent(TypeName="research", Model="inherit", Role="Clean Code Reviewer") — while agy-toolkit model-router automatically routes any Carbon/Orchestrator parent /analise to Helium XHigh (or Neon XHigh on critical systems) so Carbon quota is never burned reading diffs — fixes all confirmed findings inside that same session (single anti-loop pass), and re-runs tests synchronously (1 CreateConversation per round).',
+              'Single worker session policy: when auto_analise is enabled (default true), the worker session invokes ONE clean-context research subagent via invoke_subagent(TypeName="research", Model="inherit", Role="Clean Code Reviewer") — while agy-toolkit model-router automatically routes any Carbon/Orchestrator parent /analise to Helium XHigh / Neon High / Neon XHigh so Carbon quota is never burned reading diffs, and fallback ANALISE_MODEL uses Neon High (gemini-4-neon-high) — fixes all confirmed findings inside that same session (single anti-loop pass), and re-runs tests synchronously (1 CreateConversation per round).',
+            outbound_prompt_language_policy:
+              'All outbound prompts, titles, plans, acceptance_criteria, carbon_notes, and review feedback sent to Antigravity MUST be written 100% in English — never mix Portuguese and English.',
+            user_response_style_policy:
+              'Two-layer communication contract: (1) Machine-to-machine (Orchestrator <-> Antigravity worker) is strictly 100% technical English for maximum engineering precision. (2) User-facing replies (Carbon -> User, written in the user\'s language once the plan finishes or hits a real blocker) MUST be humanized, natural, well-detailed, and free of unnecessary technical jargon — explicitly covering: (a) what was done, (b) what was fixed, (c) what was NOT done or could not be fixed (and why), (d) what needs another dedicated session to inspect, and (e) every modified/created file explicitly marked/listed. Emit a dense low-level technical report to the user ONLY when explicitly requested on demand (e.g., to hand off to another agent/session).',
+            prompt_shaping_policy:
+              'Model-tailored prompt shaping across 4 distinct profiles: Helium workers receive strict_guided directives (deterministic sequential execution, 1-to-1 acceptance mapping, mandatory edge-case matrix, zero stubs/TODOs); Hydrogen workers receive structured_workhorse directives (pre-edit cross-file contract/caller/export check, complete end-to-end wiring with zero orphan helpers, convention discipline, unit + cross-module integration tests); Neon workers receive goal_guardrailed directives (invariant preservation, Blast-Radius Lock, immutable_files enforcement, no speculative refactors, equivalence-proved optimizations); Claude and Carbon translation cycles receive literary_l10n directives (Bible/Glossary voice, natural prose, VWF width limits, zero untranslated residue).',
+            verification_profiles_policy:
+              'Generalist closed-loop QA profiles (auto-detected or explicitly set via verification_profile): recomp_gfx (up to 4 internal visual passes: build/test -> --qa-dump/game_smoke -> agy-vision VIS_*/AUD_* -> Helium Medium Visual QA Inspector), game_l10n (up to 4 internal passes: build/pack -> capture -> agy-vision/insert_qa_vision 7 L10N_* rules -> Visual QA Inspector for box overflow/untranslated .SF2/.TSF/alpha), desktop_ui (real UI state captures -> img_inspect/contact sheet -> Visual QA Inspector), headless_core (edge-case regression tests + synchronous build/test strictly after last edit).',
+            evidence_gate_policy:
+              'Post-session Evidence Gate (auto_evidence_gate_default / enforce_evidence_gate): checks immutable_files violations, build/test execution after the last non-scratch repository edit, agy-vision audit (recomp_gfx & game_l10n), and multimodal visual inspection (recomp_gfx, game_l10n & desktop_ui). When enforced and incomplete (with retries and max_iterations remaining), automatically dispatches one fix round before yielding awaiting_review.',
             autonomous_loop_policy:
               'Continuous Plan -> Execute -> Verify loop: Carbon must execute the user’s entire multi-task plan or roadmap end-to-end in the same turn (start_cycle -> poll_cycle -> Verify -> submit_review -> next task) without stopping after each approved task to ask permission to continue. Yield ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
             model_selection_policy: {
               auto:
-                'Model Router (default) — classifica automaticamente o título + plano do ciclo pelas regras empíricas do agy-toolkit/model-router (APEX-9 + CJK-BENCH-12).',
+                'Model Router (default) — automatically classifies the cycle title + plan using agy-toolkit/model-router empirical rules (AGY-EVAL-2026 + CJK-BENCH-12).',
               'helium-medium':
-                'Helium Mid — leituras, buscas, docs, CSS/UI simples, QA visual de screenshots, QA determinístico agy-vision e ajustes triviais (1–2 arquivos).',
+                'Helium Mid — reads, searches, docs, log summaries, simple CSS/UI, screenshot visual QA, deterministic agy-vision QA, and trivial fixes (1-2 files).',
               'hydrogen-high':
-                'Hydrogen High — executor principal de engenharia: features multi-arquivo, algoritmos/parsers, correções de bugs, testes, código VWF/ETE e CLI/MCP.',
+                'Hydrogen High — primary engineering workhorse: multi-file features, algorithms/parsers/codecs, bug fixes, unit/integration tests, VWF/ETE code, CLI/MCP tools, refactors, and ordinary checksum/compaction/atomic-write helpers.',
               'helium-xhigh':
-                'Helium XHigh — varredura de bugs em repo grande, arquitetura/redesign, inserir-iso, /watcher, /desempenho, causa raiz/edge cases e 1º retry.',
+                'Helium XHigh — high parallel tool throughput for architecture/redesign blueprints, inserir-iso / pointer-table reinsertion, /watcher objective checklist verification, and wide mechanical sweeps.',
+              'neon-high':
+                'Neon High — first-class engineering Pareto tier (#1 perf/algorithmic speedup, concise MVCC/WAL, blind bug detection at high effort): /desempenho, hot-path optimization, transactional MVCC/WAL/crash-recovery, subtle root-cause debugging, 1st retry escalation, and fallback /analise (also literary key scenes/poetry/wordplay/Step 4).',
               'neon-xhigh':
-                'Neon XHigh — APENAS teto cirúrgico de alta precisão (PS1/PS2 recomp, Vulkan/GS/SPU2, C++/Rust concorrente, WAL/MVCC, corrupção de memória/UB, segurança/OAuth/cripto, /auditoria e escalonamento após falha em Helium XHigh).',
+                'Neon XHigh — ONLY surgical XHigh ceiling (PS1/PS2 recomp, Vulkan/SPIR-V/GLSL/HLSL/WGSL shaders, hard concurrency/memory safety like deadlocks/data-races/lock-free/UB/segfaults, security/OAuth/JWT/crypto, full-repo /auditoria, and 2nd retry escalation after Helium XHigh or Neon High failure).',
             },
             recommended_executors: {
               auto: PARETO_EXECUTOR_ALIASES.auto,
               'helium-medium': PARETO_EXECUTOR_ALIASES['helium-medium'],
               'hydrogen-high': PARETO_EXECUTOR_ALIASES['hydrogen-high'],
               'helium-xhigh': PARETO_EXECUTOR_ALIASES['helium-xhigh'],
+              'neon-high': PARETO_EXECUTOR_ALIASES['neon-high'],
               'neon-xhigh': PARETO_EXECUTOR_ALIASES['neon-xhigh'],
             },
             translation_executors: {
@@ -359,6 +479,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             default_executor: liveDefaults.defaultExecutor,
             executor_aliases: PARETO_EXECUTOR_ALIASES,
             auto_analise_default: liveDefaults.autoAnalise,
+            auto_evidence_gate_default: liveDefaults.autoEvidenceGate,
             max_iterations_default: liveDefaults.maxIterations,
             allowed_repos: repos,
             recent_cycles: recent,
@@ -376,6 +497,12 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
 
         case 'read_file': {
           const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
+          if (Array.isArray(args.slices)) {
+            return okJson(readRepoSlices(repo, args.slices));
+          }
+          if (!args.path) {
+            return errText('Either "path" or "slices" is required.');
+          }
           return okJson(readRepoFile(repo, args.path, args.start_line, args.end_line));
         }
 
@@ -441,6 +568,20 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             .join('\n');
 
           const autoAnalise = args.run_analise === undefined ? liveDefaults.autoAnalise : Boolean(args.run_analise);
+          const requestedVerificationProfile = args.verification_profile || 'auto';
+          const verificationProfile = resolveVerificationProfile({
+            verificationProfile: requestedVerificationProfile,
+            repo,
+            repoName: path.basename(repo),
+            title,
+            plan,
+            acceptanceCriteria: args.acceptance_criteria,
+          });
+          const promptProfile = resolvePromptProfile(executorModel, { title, plan }).mode;
+          const enforceEvidenceGate =
+            args.enforce_evidence_gate === undefined
+              ? liveDefaults.autoEvidenceGate
+              : Boolean(args.enforce_evidence_gate);
           const cycle = store.createCycle({
             title,
             repo,
@@ -450,6 +591,13 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             maxIterations,
             carbonNotes: combinedNotes,
             autoAnalise,
+            verificationProfile,
+            requestedVerificationProfile,
+            promptProfile,
+            visualTargets: args.visual_targets,
+            immutableFiles: args.immutable_files,
+            contextFiles: args.context_files,
+            enforceEvidenceGate,
           });
 
           let launch = { started: false };
@@ -461,6 +609,9 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             cycle_id: cycle.id,
             status: store.getCycle(cycle.id).status,
             executor_model: executorModel,
+            verification_profile: verificationProfile,
+            prompt_profile: promptProfile,
+            enforce_evidence_gate: enforceEvidenceGate,
             auto_analise: autoAnalise,
             max_iterations: maxIterations,
             started: launch.started,
@@ -476,11 +627,16 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           const existing = store.getCycle(cycleId, { fresh: readOnly });
           if (!existing) return errText(`Cycle not found: ${cycleId}`);
           const acceptsSse = Boolean(rpcCtx?.acceptsSse);
+          const pollSliceOpts = {
+            sinceStep: args.since_step,
+            responseOffset: args.response_offset,
+            responseMaxChars: args.response_max_chars,
+          };
           if (readOnly) {
             const running = existing.status === 'executing';
             const buildQueue = readBuildQueueSnapshot();
             const blockedStreak = updateBlockedStreak(existing, running, buildQueue);
-            return okJson(summarizeCycleForPoll(existing, running, { blockedStreak, acceptsSse, buildQueue }));
+            return okJson(summarizeCycleForPoll(existing, running, { blockedStreak, acceptsSse, buildQueue, ...pollSliceOpts }));
           }
           const maxWaitSeconds = acceptsSse ? MAX_SSE_POLL_WAIT_SEC : MAX_JSON_POLL_WAIT_SEC;
           const rawWait = args.wait_seconds === undefined ? (acceptsSse ? 20 : MAX_JSON_POLL_WAIT_SEC) : Number(args.wait_seconds);
@@ -498,12 +654,13 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
                 blockedStreak: blockedPollStreaks.get(cycleId) || 0,
                 acceptsSse,
                 buildQueue: null,
+                ...pollSliceOpts,
               }),
             );
           }
           const buildQueue = readBuildQueueSnapshot();
           const blockedStreak = updateBlockedStreak(updated, running, buildQueue);
-          return okJson(summarizeCycleForPoll(updated, running, { blockedStreak, acceptsSse, buildQueue }));
+          return okJson(summarizeCycleForPoll(updated, running, { blockedStreak, acceptsSse, buildQueue, ...pollSliceOpts }));
         }
 
         case 'submit_review': {
@@ -538,7 +695,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             next_action: fixLaunch?.started
               ? 'Fix round dispatched to Neon/Helium. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.'
               : finalCycle.status === 'approved'
-                ? 'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> submit_review loop in this turn without asking permission; yield only once the entire plan is finished.'
+                ? APPROVED_CYCLE_NEXT_ACTION
                 : `Cycle is now "${finalCycle.status}".`,
           });
         }
@@ -560,7 +717,23 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           if (args.cycle_id) {
             const c = store.getCycle(String(args.cycle_id), { fresh: readOnly });
             if (!c) return errText(`Cycle not found: ${args.cycle_id}`);
-            return okJson(c);
+            const hasPagination =
+              (args.response_offset !== undefined && args.response_offset !== null) ||
+              (args.response_max_chars !== undefined && args.response_max_chars !== null);
+            if (!hasPagination || !Array.isArray(c.rounds)) return okJson(c);
+            return okJson({
+              ...c,
+              rounds: c.rounds.map((r) => {
+                const resp = sliceResponseText(r.response, args.response_offset, args.response_max_chars);
+                return {
+                  ...r,
+                  response: resp.response,
+                  response_offset: resp.offset,
+                  response_total_chars: resp.totalChars,
+                  response_next_offset: resp.nextOffset,
+                };
+              }),
+            });
           }
           const cycles = store.listCycles(args.limit || 10, { fresh: readOnly }).map((c) => {
             const latest = c.rounds[c.rounds.length - 1] || null;
@@ -570,8 +743,11 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
               repo: c.repoName,
               status: c.status,
               executor_model: c.executorModel,
+              verification_profile: c.verificationProfile || null,
+              prompt_profile: c.promptProfile || null,
               iteration: `${c.iteration}/${c.maxIterations}`,
               plan_preview: c.plan.slice(0, 260),
+              latest_verification: latest?.verification || null,
               latest_review: latest?.review || null,
               updated_at: c.updatedAt,
             };

@@ -104,6 +104,34 @@ function sanitizeAnalise(analise) {
   };
 }
 
+function sanitizeStringList(arr, maxItems, maxLen = 240) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .map((s) => redactSecrets(String(s ?? '').trim()).slice(0, maxLen))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+function sanitizeVerification(v) {
+  if (!v || typeof v !== 'object') return null;
+  return {
+    ...(v.profile ? { profile: String(v.profile).slice(0, 40) } : {}),
+    ...(v.promptProfile ? { promptProfile: String(v.promptProfile).slice(0, 40) } : {}),
+    enforced: Boolean(v.enforced),
+    passed: Boolean(v.passed),
+    filesTouched: Boolean(v.filesTouched),
+    testsRan: Boolean(v.testsRan),
+    testsAfterLastEdit: Boolean(v.testsAfterLastEdit),
+    agyVisionRan: Boolean(v.agyVisionRan),
+    multimodalVisualInspected: Boolean(v.multimodalVisualInspected),
+    visualSubagentId: v.visualSubagentId ? String(v.visualSubagentId).slice(0, 120) : null,
+    immutableViolations: sanitizeStringList(v.immutableViolations, 30, 300),
+    missingEvidence: sanitizeStringList(v.missingEvidence, 20, 400),
+    autoGateTriggered: Boolean(v.autoGateTriggered),
+    ...(v.summary !== undefined ? { summary: redactSecrets(String(v.summary || '').trim()).slice(0, 1200) } : {}),
+  };
+}
+
 export class OrchestratorStore {
   constructor(dataDir = getOrchestratorDataDir()) {
     this.dataDir = path.resolve(dataDir);
@@ -290,6 +318,13 @@ export class OrchestratorStore {
     maxIterations = 3,
     carbonNotes = '',
     autoAnalise,
+    verificationProfile = undefined,
+    requestedVerificationProfile = undefined,
+    promptProfile = 'strict_guided',
+    visualTargets = [],
+    immutableFiles = [],
+    contextFiles = [],
+    enforceEvidenceGate,
   }) {
     const now = new Date().toISOString();
     const cycle = {
@@ -299,6 +334,14 @@ export class OrchestratorStore {
       repoName: path.basename(path.resolve(repo)),
       executorModel,
       ...(autoAnalise !== undefined ? { autoAnalise: Boolean(autoAnalise) } : {}),
+      verificationProfile: String(verificationProfile || 'headless_core').trim(),
+      requestedVerificationProfile: String(requestedVerificationProfile ?? verificationProfile ?? 'auto').trim(),
+      promptProfile: String(promptProfile || 'strict_guided').trim(),
+      visualTargets: sanitizeStringList(visualTargets, 15, 240),
+      immutableFiles: sanitizeStringList(immutableFiles, 30, 300),
+      contextFiles: sanitizeStringList(contextFiles, 20, 300),
+      ...(enforceEvidenceGate !== undefined ? { enforceEvidenceGate: Boolean(enforceEvidenceGate) } : {}),
+      autoEvidenceRetries: 0,
       status: 'planned',
       iteration: 0,
       maxIterations: Math.max(1, Math.min(5, Number(maxIterations) || 3)),
@@ -341,6 +384,7 @@ export class OrchestratorStore {
       finishedAt: null,
       durationMs: null,
       liveSteps: [],
+      totalSteps: 0,
       response: '',
       diffStat: '',
       diffPreview: '',
@@ -348,6 +392,7 @@ export class OrchestratorStore {
       usage: null,
       error: null,
       analise: null,
+      verification: null,
       review: null,
     };
     cycle.iteration = iteration;
@@ -375,6 +420,7 @@ export class OrchestratorStore {
     if (!clean) return;
     if (round.liveSteps[round.liveSteps.length - 1] === clean) return;
     round.liveSteps.push(clean);
+    round.totalSteps = (Number(round.totalSteps) || 0) + 1;
     if (round.liveSteps.length > MAX_LIVE_STEPS) {
       round.liveSteps = round.liveSteps.slice(-MAX_LIVE_STEPS);
     }
@@ -461,10 +507,29 @@ export class OrchestratorStore {
     return this.reconcileOrphanedCycles(reason);
   }
 
+  incrementAutoEvidenceRetries(cycleId) {
+    const cycle = this.getCycle(cycleId);
+    if (!cycle) return 0;
+    cycle.autoEvidenceRetries = Math.max(0, Number(cycle.autoEvidenceRetries) || 0) + 1;
+    cycle.updatedAt = new Date().toISOString();
+    this._persist();
+    return cycle.autoEvidenceRetries;
+  }
+
   finishRound(
     cycleId,
     iteration,
-    { status, response = '', diffStat = '', diffPreview = '', gitStatus = '', usage = null, error = null, analise = null },
+    {
+      status,
+      response = '',
+      diffStat = '',
+      diffPreview = '',
+      gitStatus = '',
+      usage = null,
+      error = null,
+      analise = null,
+      verification = null,
+    },
   ) {
     const cycle = this.getCycle(cycleId);
     if (!cycle) return null;
@@ -482,6 +547,7 @@ export class OrchestratorStore {
     round.usage = usage || null;
     round.error = error ? redactSecrets(String(error)) : null;
     round.analise = sanitizeAnalise(analise);
+    round.verification = sanitizeVerification(verification);
 
     if (cycle.status !== 'stopped' && cycle.status !== 'paused') {
       if (status === 'completed') cycle.status = 'awaiting_review';
@@ -496,7 +562,7 @@ export class OrchestratorStore {
       action: 'executor_done',
       status: status === 'completed' ? 'ok' : status === 'stopped' ? 'warn' : 'error',
       title: `Exec #${iteration} ${status} · ${cycle.title}`,
-      detail: round.diffStat ? round.diffStat.split('\n').pop() : (round.error || 'Pronto para revisão do Carbon'),
+      detail: round.diffStat ? round.diffStat.split('\n').pop() : (round.error || 'Ready for Carbon review'),
       durationMs: round.durationMs,
       meta: { cycleId: cycle.id, iteration, status },
     });
@@ -541,7 +607,7 @@ export class OrchestratorStore {
       action: 'carbon_review',
       status: normVerdict === 'approved' ? 'ok' : 'warn',
       title: `Carbon Review (${normVerdict}) · ${cycle.title}`,
-      detail: latest.review.summary || latest.review.feedback || `Rodada #${latest.iteration}`,
+      detail: latest.review.summary || latest.review.feedback || `Round #${latest.iteration}`,
       meta: { cycleId: cycle.id, iteration: latest.iteration, verdict: normVerdict },
     });
     return cycle;
@@ -610,6 +676,7 @@ export class OrchestratorStore {
         `- **ID:** \`${cycle.id}\``,
         `- **Repo:** \`${cycle.repo}\``,
         `- **Executor:** \`${cycle.executorModel}\``,
+        `- **Profile:** \`${cycle.verificationProfile || 'headless_core'}\` (Prompt: \`${cycle.promptProfile || 'default'}\`)`,
         `- **Status:** \`${cycle.status}\` (${cycle.iteration}/${cycle.maxIterations})`,
         cycle.conversationId ? `- **Antigravity Conversation:** \`${cycle.conversationId}\`` : null,
         ``,
@@ -635,6 +702,21 @@ export class OrchestratorStore {
             lines.push(`#### /analise-fix`, r.analise.fixSummary.slice(0, 2000), ``);
           }
           if (r.analise.error) lines.push(`**Erro /analise:** ${r.analise.error}`, ``);
+        }
+        if (r.verification) {
+          lines.push(`### Verification & QA (${r.verification.passed ? 'passed' : 'incomplete'})`);
+          lines.push(
+            `- **Profile:** \`${r.verification.profile || cycle.verificationProfile || 'headless_core'}\` | **Tests after edit:** ${r.verification.testsAfterLastEdit ? 'yes' : 'no'} | **agy-vision:** ${r.verification.agyVisionRan ? 'yes' : 'no'} | **Visual QA:** ${r.verification.multimodalVisualInspected ? 'yes' : 'no'}`,
+          );
+          if (r.verification.autoGateTriggered) lines.push(`- **Auto Evidence Gate:** retry dispatched`);
+          if (r.verification.immutableViolations?.length) {
+            lines.push(`- **Immutable Violations:** ${r.verification.immutableViolations.join(', ')}`);
+          }
+          if (r.verification.missingEvidence?.length) {
+            lines.push(`- **Missing Evidence:**`, ...r.verification.missingEvidence.map((m) => `  - ${m}`));
+          }
+          if (r.verification.summary) lines.push(r.verification.summary);
+          lines.push(``);
         }
         if (r.review) {
           lines.push(

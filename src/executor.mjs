@@ -4,15 +4,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  PROMPT_PROFILE_MODES,
   isClaudeTranslationModel,
   isPidAlive,
   readLsBridge,
   resolveCycleExecutorModel,
   resolveLiveCycleDefaults,
   resolveProjectIdForRepo,
+  resolvePromptProfile,
+  resolveVerificationProfile,
   stripBom,
 } from './config.mjs';
-import { getGitSnapshot, redactSecrets } from './workspace.mjs';
+import {
+  buildPreFlightContextPack,
+  captureBaselineSnapshot,
+  fingerprintRepoFile,
+  getGitSnapshot,
+  redactSecrets,
+  snapshotDirtyFingerprints,
+} from './workspace.mjs';
 import { appendToolkitActivity, writeJsonAtomic } from './store.mjs';
 
 export const CLAUDE_QUOTA_ERROR_RE =
@@ -32,9 +42,9 @@ export function nextQuotaFallbackModel(modelId, { fromClaudeFallback = false } =
   return null;
 }
 
-const MAX_PROMPT_CHARS = 24_000;
-const ANALISE_MODEL = 'gemini-helium-xhigh';
-const ANALISE_APPROVED_RE = /APROVADO\s*(?:—|–|-|:)?\s*0\s*pontos/i;
+const MAX_PROMPT_CHARS = 28_000;
+const ANALISE_MODEL = 'gemini-4-neon-high';
+const ANALISE_APPROVED_RE = /(?:APPROVED\s*(?:—|–|-|:)?\s*0\s*(?:findings|issues|points)|APROVADO\s*(?:—|–|-|:)?\s*0\s*pontos)/i;
 const LANG_GUIDE_RULES = [
   [/\.rs$/i, 'rust.md'],
   [/\.(?:c|h)$/i, 'c.md'],
@@ -119,50 +129,876 @@ export function markRouterClaudeQuotaExhausted({ config = {}, routerConfigPath =
 
 export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides, uiTouched }) {
   const criteria = cycle.acceptanceCriteria?.length
-    ? `\n\nCritérios de aceite:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
+    ? `\n\nAcceptance criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
     : '';
-  const guidesText = guides.length ? guides.join(', ') : 'nenhum guia específico além de AVISOS.md';
-  const boundedStat = clipSection(diffStat || '(sem diffStat)', 4_000, 'diffStat truncated');
+  const guidesText = guides.length ? guides.join(', ') : 'no specific language guide beyond AVISOS.md';
+  const boundedStat = clipSection(diffStat || '(no diffStat)', 4_000, 'diffStat truncated');
   const boundedPlan = clipSection(`${cycle.plan || ''}${criteria}`, 15_000, 'plan truncated');
   return (
-    `/analise — worktree review pós-sessão pré-avaliação (ponytail-review).\n` +
-      `Repositório: ${cycle.repo} | Branch: ${branch || 'unknown'} | Modo: worktree (pós-sessão pré-avaliação) | UI tocada: ${uiTouched ? 'sim' : 'não'}\n` +
-      `Diff salvo em: ${patchPath}\n` +
-      `Resumo de arquivos (--stat):\n${boundedStat}\n\n` +
-      `Pedido original literal:\n${boundedPlan}\n\n` +
-      `Instruções:\n` +
-      `1. Leia antes ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/AVISOS.md e os guias das linguagens tocadas (${guidesText} em ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/). Se ~/.claude/pacotes/guias-revisao/ existir na máquina, leia-o também como complemento.\n` +
-      `2. Siga a skill ponytail-review (~/.gemini/config/plugins/ponytail/skills/ponytail-review/SKILL.md; fallback se ausente: ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/ponytail-review.md) sobre o patch salvo e o código conectado (leia arquivos ao redor, callers e testes — não só as linhas +/- do diff).\n` +
-      `3. Modo estritamente só-leitura: NÃO altere arquivos nem git, NÃO rode build/testes, NÃO abra subagentes nem chame /analise. Todo achado exige arquivo:linha (ou arquivo::função), severidade (Must/Should/Nice) e caso concreto de falha — sem gosto pessoal nem preocupações vagas.\n` +
-      `4. Saída:\n` +
-      `   - Se 0 pontos nas duas partes: responda apenas \`APROVADO — 0 pontos\` + 1 linha com o que foi conferido.\n` +
-      `   - Senão, devolva as seções "Fez o que ela pediu", "Qualidade" (Must/Should/Nice com arquivo:linha) e "Não julgado".`
+    `/analise — post-session pre-evaluation worktree review (ponytail-review).\n` +
+      `Repository: ${cycle.repo} | Branch: ${branch || 'unknown'} | Mode: worktree (post-session pre-evaluation) | UI touched: ${uiTouched ? 'yes' : 'no'}\n` +
+      `Diff saved at: ${patchPath}\n` +
+      `File summary (--stat):\n${boundedStat}\n\n` +
+      `Literal original request:\n${boundedPlan}\n\n` +
+      `Instructions:\n` +
+      `1. Read ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/AVISOS.md first, then the guides for touched languages (${guidesText} in ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/). If ~/.claude/pacotes/guias-revisao/ exists on this machine, read it as a supplement.\n` +
+      `2. Follow the ponytail-review skill (~/.gemini/config/plugins/ponytail/skills/ponytail-review/SKILL.md; fallback if missing: ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/ponytail-review.md) over the saved patch and connected code (read surrounding files, callers, and tests — not only the +/- diff lines).\n` +
+      `3. Strictly read-only mode: do NOT modify files or git state, do NOT run builds/tests, do NOT spawn subagents or invoke /analise. Every finding requires file:line (or file::function), severity (Must/Should/Nice), and a concrete failure case — no personal preference or vague concerns.\n` +
+      `4. Output:\n` +
+      `   - If 0 findings across both parts: respond only with \`APPROVED — 0 findings\` + 1 line stating what was checked.\n` +
+      `   - Otherwise, return the sections "Spec Compliance", "Code Quality" (Must/Should/Nice with file:line), and "Not Evaluated".`
   );
 }
 
 export function buildAnaliseFixPrompt({ cycle, analiseReport }) {
   const boundedReport = clipSection(analiseReport, 19_000, 'analise report truncated');
   return (
-    `Você está executando a única passagem de correção pós-/analise na worktree do repositório "${cycle.repoName}" (${cycle.repo}).\n` +
-      `Tarefa: ${cycle.title}\n\n` +
-      `Relatório /analise:\n${boundedReport}\n\n` +
-      `Instruções:\n` +
-      `- Confira cada ponto do relatório acima no código real em "${cycle.repo}".\n` +
-      `- Corrija TODOS os pontos confirmados na worktree (não apenas os Must; exceção apenas para refactor especulativo fora de escopo que arrisque regressão).\n` +
-      `- Re-rode os builds/testes relevantes para confirmar que tudo passa.\n` +
-      `- Execute de forma autônoma: NÃO faça git commit nem git push e evite comandos interativos.\n` +
-      `- Responda 1 linha por ponto com o status (\`corrigido\`, \`falso (<motivo>)\` ou \`não corrigido (<motivo>)\`) e o resultado dos testes.`
+    `You are running the single post-/analise fix pass in the worktree of repository "${cycle.repoName}" (${cycle.repo}).\n` +
+      `Task: ${cycle.title}\n\n` +
+      `/analise Report:\n${boundedReport}\n\n` +
+      `Instructions:\n` +
+      `- Verify every finding in the report above against the real code in "${cycle.repo}".\n` +
+      `- Fix ALL confirmed findings in the worktree (not only Must items; skip only speculative out-of-scope refactors that risk regression).\n` +
+      `- Re-run the relevant builds/tests to confirm everything passes.\n` +
+      `- Run autonomously: Do NOT run git commit or git push, and avoid interactive commands.\n` +
+      `- Reply with 1 line per finding using status (\`fixed\`, \`false_positive (<reason>)\`, or \`not_fixed (<reason>)\`) and the test results.`
   );
 }
 
 function clipPrompt(text) {
   const s = String(text || '').trim();
   if (s.length <= MAX_PROMPT_CHARS) return s;
-  return s.slice(0, MAX_PROMPT_CHARS) + '\n\n[Prompt truncated at 24,000 chars]';
+  return s.slice(0, MAX_PROMPT_CHARS) + '\n\n[Prompt truncated at 28,000 chars]';
 }
 
 export function resolveCycleAutoAnalise(cycle, config) {
   return (cycle?.autoAnalise !== undefined ? cycle.autoAnalise : resolveLiveCycleDefaults(config).autoAnalise) !== false;
+}
+
+export function resolveCycleEvidenceGate(cycle, config) {
+  if (cycle?.enforceEvidenceGate !== undefined) return Boolean(cycle.enforceEvidenceGate);
+  return Boolean(resolveLiveCycleDefaults(config).autoEvidenceGate);
+}
+
+export function buildModelDirectiveBlock(modelId, cycle = {}) {
+  const { mode } = resolvePromptProfile(modelId || cycle?.executorModel || '', {
+    title: cycle?.title || '',
+    plan: cycle?.plan || '',
+  });
+  const immutableLines =
+    Array.isArray(cycle?.immutableFiles) && cycle.immutableFiles.length
+      ? `\n- Immutable / Untouchable Paths (DO NOT MODIFY): ${cycle.immutableFiles.join(', ')}.`
+      : '';
+  if (mode === PROMPT_PROFILE_MODES.NEON) {
+    return (
+      `\n\nModel Execution Profile — Neon Surgical Precision & Guardrails (goal_guardrailed):\n` +
+      `- Goal-first invariant preservation: satisfy all architectural, memory/ABI, concurrency, zero-alloc hot-path, and rendering invariants before and after edits.\n` +
+      `- BLAST-RADIUS LOCK: modify ONLY files and functions strictly required by the plan. Do NOT opportunistically refactor adjacent modules, rename public APIs, reorganize unrelated imports, or add speculative abstractions.` +
+      immutableLines +
+      `\n- Evidence-backed optimization: any optimization beyond literal bugfix/feature requirements must preserve exact functional equivalence and prove measurable benefit without regression.`
+    );
+  }
+  if (mode === PROMPT_PROFILE_MODES.L10N) {
+    return (
+      `\n\nModel Execution Profile — Literary Localization (literary_l10n):\n` +
+      `- Follow the Localization Bible & Living Glossary strictly for character voice, register, locked terms, and honorifics.\n` +
+      `- Keep target-language prose natural and idiomatic (avoid literal translationese) and preserve control tags/placeholders verbatim.\n` +
+      `- Enforce strict VWF pixel/character width limits so no dialog or menu line overflows its box.\n` +
+      `- Leave zero untranslated source CJK/EN residue in strings or graphical UI text.` +
+      immutableLines
+    );
+  }
+  if (mode === PROMPT_PROFILE_MODES.HYDROGEN) {
+    return (
+      `\n\nModel Execution Profile — Hydrogen Multi-File Engineering Workhorse (structured_workhorse):\n` +
+      `1. Pre-edit cross-file contract check: inspect contracts, direct callers, shared types, and exports across all touched modules before editing.\n` +
+      `2. Complete end-to-end wiring: connect every new helper, option, export, and call path cleanly with zero orphan helpers or disconnected plumbing.\n` +
+      `3. Convention discipline: strictly follow existing repository patterns and structure without unrelated churn or speculative refactors.\n` +
+      `4. Thorough verification: add focused unit and cross-module integration tests covering boundary conditions and failure paths.` +
+      immutableLines
+    );
+  }
+  return (
+    `\n\nModel Execution Profile — Helium Deterministic Guided Engineering (strict_guided):\n` +
+    `1. Deterministic sequential execution: follow every plan step literally in exact order and keep changes tightly scoped to each step.\n` +
+    `2. 1-to-1 acceptance mapping: explicitly map every acceptance criterion to a concrete automated test or visual capture.\n` +
+    `3. Mandatory edge-case matrix: test bounds/overflow limits, empty or truncated inputs, encoding/CJK/diacritics, state transitions, and error/cleanup paths.\n` +
+    `4. Zero stubs/TODOs/placeholders: never leave partial implementations or hardcoded bypasses.` +
+    immutableLines
+  );
+}
+
+export function buildVerificationLoopBlock(cycle = {}) {
+  const profile =
+    cycle?.verificationProfile ||
+    resolveVerificationProfile({
+      verificationProfile: cycle?.requestedVerificationProfile || 'auto',
+      repo: cycle?.repo || '',
+      repoName: cycle?.repoName || '',
+      title: cycle?.title || '',
+      plan: cycle?.plan || '',
+      acceptanceCriteria: cycle?.acceptanceCriteria || [],
+    });
+  const targetsLine =
+    Array.isArray(cycle?.visualTargets) && cycle.visualTargets.length
+      ? `\n- Mandatory Visual Targets / Scenes to Capture & Verify: ${cycle.visualTargets.join('; ')}.`
+      : '';
+  const footerLine = `\n- Include a \`Verification:\` line/section in your final response summarizing tests run after the last edit, \`agy-vision\` status, and visual frames inspected.`;
+
+  if (profile === 'recomp_gfx') {
+    return (
+      `\n\nGeneralist Closed-Loop QA & Visual Verification (profile: recomp_gfx):\n` +
+      `- Run up to 4 internal visual passes before finishing: Build/Test -> Capture frames/audio via \`--qa-dump\` or \`agy-toolkit_lab/game_smoke\` -> Run \`agy-vision\` deterministic audit (\`av_check_dump\` / \`av_run_scene\` / \`av_run_batch\` / \`av_diff_golden\` for \`VIS_*\` and \`AUD_*\`) -> Delegate multimodal PNG / \`diag_<RULE_ID>.png\` visual inspection to a Helium Medium (\`flash\`) subagent (\`Role: "Visual QA Inspector"\`, using \`img_contact_sheet\` / \`img_inspect\` / \`view_file\` so raw images never bloat the master KV cache) checking for black screens, cursor/sprite clones, NaN/clipped geometry, CRT/post-FX bleed over HUD, and aspect ratio/UV glitches -> Fix root cause & re-capture until 0 technical + 0 visual defects.` +
+      targetsLine +
+      footerLine
+    );
+  }
+  if (profile === 'game_l10n') {
+    return (
+      `\n\nGeneralist Closed-Loop QA & Visual Verification (profile: game_l10n):\n` +
+      `- Run up to 4 internal visual passes before finishing: Build/Pack/Test -> Capture target scenes/menus/dialogs -> Run \`agy-vision\` localization audit (\`av_check_l10n\` / \`av_plan_l10n\` / \`gametrans insert_qa_vision\` checking all 7 \`L10N_*\` rules: \`L10N_BOX_OVERFLOW_CLIP\`, \`L10N_UNTRANSLATED_SOURCE\`, \`L10N_EXPECTED_TEXT_MISMATCH\`, \`L10N_MOJIBAKE_GARBLED_GLYPH\`, \`L10N_LINE_OVERLAP_EMPTY\`, \`L10N_TEXTURE_ALPHA_HALO\`, \`L10N_SUBTITLE_UNDUB_SYNC\`) -> Delegate multimodal PNG / contact-sheet inspection to a Helium Medium (\`flash\`) subagent (\`Role: "Visual QA Inspector"\`) verifying zero text touching/overflowing dialog or menu boxes, zero untranslated original-language text or UI button textures (\`.SF2\`/\`.TSF\`/sprites), clean diacritics/kerning, and clean alpha edges -> Fix translation/VWF/texture & re-capture until 100% clean.` +
+      targetsLine +
+      footerLine
+    );
+  }
+  if (profile === 'desktop_ui') {
+    return (
+      `\n\nGeneralist Closed-Loop QA & Visual Verification (profile: desktop_ui):\n` +
+      `- Run up to 4 internal visual passes before finishing: Build/Test -> Capture real UI states in hidden window / screenshot mode / \`agent-desktop\` (empty, populated, long text, resize/DPI, overlays/HUD) -> Run \`agy-vision\` / \`img_inspect\` / \`img_contact_sheet\` -> Delegate multimodal PNG inspection to a Helium Medium (\`flash\`) subagent (\`Role: "Visual QA Inspector"\`) verifying alignment, zero overlap, zero unintended text truncation, readable contrast, and artifact-free thumbnails/HUD -> Fix & re-shoot until clean.` +
+      targetsLine +
+      footerLine
+    );
+  }
+  return (
+    `\n\nGeneralist Verification Gate (profile: headless_core):\n` +
+    `- Add or update unit & boundary regression tests covering edge cases, keep warnings clean, and execute \`build_and_test\` / test runner synchronously **strictly after** the final repository file edit (plus \`av-audio\` \`AUD_*\` checks if audio DSP buffers are modified).` +
+    targetsLine +
+    footerLine
+  );
+}
+
+const FILE_EDIT_TOOL_NAMES = new Set([
+  'edit_file',
+  'write_file',
+  'write_to_file',
+  'multi_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'create_file',
+  'delete_file',
+  'apply_patch',
+  'notebook_edit',
+]);
+const TEST_TOOL_NAMES = new Set(['build_and_test', 'game_smoke', 'av_run_scene', 'av_run_batch', 'run_tests', 'test']);
+const SHELL_TOOL_NAMES = new Set(['run_command', 'execute_command', 'bash', 'shell', 'powershell']);
+const IMAGE_TOOL_NAMES = new Set(['view_file', 'read_media', 'img_inspect', 'img_contact_sheet', 'view_image', 'read_file']);
+const TEST_CMD_RE =
+  /\b(?:cargo\s+(?:test|check|clippy|nextest)|ctest|ninja|cmake\s+--build|node\s+[^\n]*--test|npm\s+test|pnpm\s+test|pytest|run-tests\.mjs|go\s+test)\b/i;
+const AGY_VISION_RE =
+  /\b(?:av_check_dump|av_run_scene|av_run_batch|av_suite_status|av_diff_golden|av_check_l10n|av_plan_l10n|insert_qa_vision|agy-vision|game_smoke|audit_trilogy_l10n)\b|--qa-dump\b/i;
+const IMAGE_REF_RE = /(?:\.(?:png|jpe?g|webp|bmp)(?=$|[\s"'`,;:)\]}])|\bdiag_[a-z0-9_]+)/i;
+const VISUAL_SUBAGENT_RE = /visual\s*qa|visual\s*inspector|ui\s*qa|screenshot|fotograf|conferencia\s*visual/i;
+const ANALISE_SUBAGENT_RE = /clean\s*code\s*reviewer|\/analise|\banalise\b|ponytail-review/i;
+const SCRATCH_OR_PATCH_RE = /(?:^|[\\/])scratch[\\/]|analise-diff\.patch(?:$|[\\/])/i;
+const EDIT_PATH_KEYS = ['TargetFile', 'targetFile', 'Path', 'AbsolutePath', 'file_path', 'FilePath', 'path', 'filePath', 'file'];
+const TEST_OR_MD_PATH_RE = /(?:(?:^|\/)(?:tests?|__tests__|specs?)\/|(?:^|\/)test_[^/]+\.py$|\.(?:test|spec)\.[a-z0-9]+$|\.md$)/i;
+const DOC_TXT_PATH_RE = /^(?:docs?\/|(?:readme|changelog|license|todo|notes)\.txt$)/i;
+const isDocOnlyPath = (relPath, profile) =>
+  /\.md$/i.test(relPath) || (/\.txt$/i.test(relPath) && (profile === 'headless_core' || DOC_TXT_PATH_RE.test(relPath)));
+const isTestOrDocPath = (relPath, profile) => TEST_OR_MD_PATH_RE.test(relPath) || isDocOnlyPath(relPath, profile);
+const PREMATURE_WAIT_MSG_RE = /^\s*(?:waiting\s+for\s+|aguardando\s+|still\s+waiting\s+for\s+)/i;
+const TRUNCATED_MARKER_RE = /<truncated\s+\d+\s+bytes>/i;
+
+const ALL_KNOWN_TOOL_NAMES = [
+  ...FILE_EDIT_TOOL_NAMES,
+  ...TEST_TOOL_NAMES,
+  ...SHELL_TOOL_NAMES,
+  ...IMAGE_TOOL_NAMES,
+];
+
+function normalizeToolBaseName(tool) {
+  const raw = String(tool || '').trim().toLowerCase();
+  if (!raw) return '';
+  const afterColon = raw.includes(':') ? raw.slice(raw.lastIndexOf(':') + 1) : raw;
+  const afterSlash = afterColon.includes('/') ? afterColon.slice(afterColon.lastIndexOf('/') + 1) : afterColon;
+  for (const name of ALL_KNOWN_TOOL_NAMES) {
+    if (afterSlash === name) return name;
+  }
+  for (const name of ALL_KNOWN_TOOL_NAMES) {
+    if (name !== 'test' && afterSlash.endsWith(`_${name}`)) return name;
+  }
+  return afterSlash;
+}
+
+function isScratchOnlyEdit(argsText) {
+  const raw = String(argsText || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const paths = [];
+      for (const key of EDIT_PATH_KEYS) {
+        if (typeof parsed[key] === 'string' && parsed[key].trim()) {
+          paths.push(parsed[key].trim());
+        }
+      }
+      if (paths.length > 0) {
+        return paths.every((p) => SCRATCH_OR_PATCH_RE.test(p));
+      }
+    }
+  } catch {
+    // fall back to text check below
+  }
+  return SCRATCH_OR_PATCH_RE.test(raw) && !/[\\/](?:src|test|lib|include|crates|app)[\\/]/i.test(raw);
+}
+
+function isFileEditEvent(ev) {
+  const base = normalizeToolBaseName(ev?.tool);
+  if (!FILE_EDIT_TOOL_NAMES.has(base)) return false;
+  return !isScratchOnlyEdit(ev?.argsText);
+}
+
+function isTestOrBuildEvent(ev) {
+  const base = normalizeToolBaseName(ev?.tool);
+  if (TEST_TOOL_NAMES.has(base)) return true;
+  if (SHELL_TOOL_NAMES.has(base)) {
+    return TEST_CMD_RE.test(String(ev?.argsText || ''));
+  }
+  return TEST_CMD_RE.test(String(ev?.tool || ''));
+}
+
+function isAgyVisionEvent(ev) {
+  const base = normalizeToolBaseName(ev?.tool);
+  if (SHELL_TOOL_NAMES.has(base)) {
+    return AGY_VISION_RE.test(String(ev?.argsText || ''));
+  }
+  return AGY_VISION_RE.test(String(ev?.tool || ''));
+}
+
+function isMultimodalVisualEvent(ev) {
+  const base = normalizeToolBaseName(ev?.tool);
+  return IMAGE_TOOL_NAMES.has(base) && IMAGE_REF_RE.test(String(ev?.argsText || ''));
+}
+
+function parseGitStatusPaths(gitStatus) {
+  const out = [];
+  for (const rawLine of String(gitStatus || '').split(/\r?\n/)) {
+    if (!rawLine.trim()) continue;
+    const body =
+      rawLine.length >= 4 && /^[ MADRCU?!]{2}\s/.test(rawLine)
+        ? rawLine.slice(3).trim()
+        : rawLine.length >= 3 && /^[MADRCU?!]\s/.test(rawLine)
+          ? rawLine.slice(2).trim()
+          : rawLine.trim();
+    const parts = body.includes(' -> ') ? body.split(' -> ') : [body];
+    for (const part of parts) {
+      const clean = part.trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/').replace(/^\.\//, '');
+      if (clean) out.push(clean);
+    }
+  }
+  return [...new Set(out)];
+}
+
+function matchesImmutablePattern(relPath, pattern) {
+  const normPath = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  const normPat = String(pattern || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
+  if (!normPath || !normPat) return false;
+  if (normPat.includes('*') || normPat.includes('?')) {
+    const regexStr =
+      '^' +
+      normPat.replace(/\*\*\/|\*\*|\*|\?|./g, (tok) => {
+        if (tok === '**/') return '(?:.*/)?';
+        if (tok === '**') return '.*';
+        if (tok === '*') return '[^/]*';
+        if (tok === '?') return '.';
+        return escapeRegExp(tok);
+      }) +
+      '$';
+    return new RegExp(regexStr, 'i').test(normPath);
+  }
+  if (normPath === normPat || normPath.startsWith(`${normPat}/`)) return true;
+  if (!normPat.includes('/') && path.posix.basename(normPath) === normPat) return true;
+  return false;
+}
+
+function extractMainVerificationSummary(mainResponse) {
+  const raw = String(mainResponse || '').trim();
+  if (!raw) return '';
+  const headingMatch = raw.match(/(?:^|\n)[ \t]*#{1,4}[ \t]+(?:verification|verificação)\b[^\n]*\n([\s\S]*?)(?=\n#{1,4}[ \t]+|$)/i);
+  if (headingMatch?.[1]) return headingMatch[1].trim().slice(0, 1000);
+  const lineMatch = raw.match(/(?:^|\n)[ \t]*(?:[-*][ \t]+)?(?:\*\*|`)?(?:verification|verificação)(?::(?:\*\*|`)|(?:\*\*|`)?[ \t]*:)[ \t]*([^\n]+(?:\n(?![ \t]*#{1,4}[ \t]+|[ \t]*(?:[-*][ \t]+)?(?:\*\*|`)?(?:\/analise|arquivos|files|riscos|risks)(?::|\*\*))[^\n]+)*)/i);
+  return lineMatch?.[1]?.trim().slice(0, 1000) || '';
+}
+
+function normRepoPathForCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function getRepoRootsForCompare(repoRoot) {
+  const raw = String(repoRoot || '').trim();
+  if (!raw) return [];
+  const roots = [path.resolve(raw)];
+  try {
+    if (fs.existsSync(raw)) {
+      const real = fs.realpathSync(raw);
+      if (normRepoPathForCompare(real) !== normRepoPathForCompare(roots[0])) {
+        roots.push(real);
+      }
+    }
+  } catch {
+    // ignore realpath failures on synthetic paths
+  }
+  return roots;
+}
+
+function toRepoRelativePath(rawPath, repoRoot) {
+  const clean = String(rawPath || '').trim();
+  if (!clean || clean.includes('\0') || SCRATCH_OR_PATCH_RE.test(clean)) return null;
+  if (!repoRoot) {
+    if (path.isAbsolute(clean) || /^[a-zA-Z]:[\\/]/.test(clean)) return null;
+    const norm = clean.replace(/\\/g, '/').replace(/^\.\//, '');
+    return norm.startsWith('..') ? null : norm;
+  }
+  const roots = getRepoRootsForCompare(repoRoot);
+  for (const root of roots) {
+    const abs = path.isAbsolute(clean) || /^[a-zA-Z]:[\\/]/.test(clean) ? path.resolve(clean) : path.resolve(root, clean);
+    const absCmp = normRepoPathForCompare(abs);
+    const rootCmp = normRepoPathForCompare(root);
+    const sep = path.sep;
+    const inside = absCmp === rootCmp || absCmp.startsWith(rootCmp.endsWith(sep) ? rootCmp : rootCmp + sep);
+    if (!inside) continue;
+    const rel = path.relative(root, abs).replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel || rel.startsWith('..') || SCRATCH_OR_PATCH_RE.test(rel)) return null;
+    return rel;
+  }
+  return null;
+}
+
+function collectRawEditPathValues(ev) {
+  if (Array.isArray(ev?.editPaths) && ev.editPaths.length > 0) {
+    return ev.editPaths.map((p) => String(p ?? '').trim()).filter(Boolean);
+  }
+  const raw = String(ev?.argsText || '').trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const vals = [];
+      for (const key of EDIT_PATH_KEYS) {
+        if (typeof parsed[key] === 'string' && parsed[key].trim()) {
+          vals.push(parsed[key].trim());
+        }
+      }
+      return vals;
+    }
+  } catch {
+    // ignore malformed args JSON
+  }
+  return [];
+}
+
+export function extractRepoEditPathsFromEvent(ev, repoRoot = '') {
+  if (!FILE_EDIT_TOOL_NAMES.has(normalizeToolBaseName(ev?.tool))) return { hasPathArg: false, paths: [] };
+  const rawVals = collectRawEditPathValues(ev);
+  if (rawVals.length === 0) return { hasPathArg: false, paths: [] };
+  const out = [];
+  const seen = new Set();
+  for (const raw of rawVals) {
+    const rel = toRepoRelativePath(raw, repoRoot);
+    if (!rel || seen.has(rel)) continue;
+    seen.add(rel);
+    out.push(rel);
+  }
+  return { hasPathArg: true, paths: out };
+}
+
+function hasFileChangedSinceBaseline(repoRoot, relPath, baseEntry, currentEntry) {
+  if (!baseEntry) return true;
+  const cur =
+    currentEntry !== undefined
+      ? currentEntry
+      : repoRoot && fs.existsSync(repoRoot)
+        ? fingerprintRepoFile(repoRoot, relPath)
+        : null;
+  if (!cur) return false;
+  if (Boolean(cur.exists) !== Boolean(baseEntry.exists)) return true;
+  if (!cur.exists && !baseEntry.exists) return false;
+  if (cur.sha1 && baseEntry.sha1) {
+    return cur.sha1 !== baseEntry.sha1 || cur.size !== baseEntry.size;
+  }
+  return cur.size !== baseEntry.size || cur.mtimeMs !== baseEntry.mtimeMs;
+}
+
+function isWaitToolEvent(ev) {
+  const base = normalizeToolBaseName(ev?.tool);
+  if (base === 'schedule' || base === 'command_status') return true;
+  if (base === 'manage_task') {
+    const args = String(ev?.argsText || '');
+    return !/"action"\s*:\s*"kill"/i.test(args);
+  }
+  return false;
+}
+
+function accumulateUsage(prev, obj) {
+  if (!obj || (obj.input_tokens == null && obj.output_tokens == null && obj.cache_read_tokens == null)) {
+    return prev || null;
+  }
+  const turnIn = Math.max(0, Number(obj.input_tokens) || 0);
+  const turnOut = Math.max(0, Number(obj.output_tokens) || 0);
+  const turnCache = Math.max(0, Number(obj.cache_read_tokens) || 0);
+  const base = prev || {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    peak_context_tokens: 0,
+    planner_turns: 0,
+    last_turn: null,
+  };
+  return {
+    input_tokens: base.input_tokens + turnIn,
+    output_tokens: base.output_tokens + turnOut,
+    cache_read_tokens: base.cache_read_tokens + turnCache,
+    peak_context_tokens: Math.max(base.peak_context_tokens || 0, turnIn + turnCache),
+    planner_turns: (base.planner_turns || 0) + 1,
+    last_turn: {
+      input_tokens: turnIn,
+      output_tokens: turnOut,
+      cache_read_tokens: turnCache,
+    },
+  };
+}
+
+function mergeUsageWithSubagents(baseUsage, subagentTokens) {
+  const sub = subagentTokens || { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, count: 0 };
+  if (!baseUsage && sub.count === 0) return null;
+  const master = baseUsage || {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    peak_context_tokens: 0,
+    planner_turns: 0,
+    last_turn: null,
+  };
+  const combined_total_tokens =
+    (master.input_tokens || 0) +
+    (master.output_tokens || 0) +
+    (master.cache_read_tokens || 0) +
+    (sub.input_tokens || 0) +
+    (sub.output_tokens || 0) +
+    (sub.cache_read_tokens || 0);
+  return {
+    ...master,
+    subagent_tokens: {
+      input_tokens: sub.input_tokens || 0,
+      output_tokens: sub.output_tokens || 0,
+      cache_read_tokens: sub.cache_read_tokens || 0,
+      count: sub.count || 0,
+    },
+    combined_total_tokens,
+  };
+}
+
+export function recoverFullFinalResponse(brainDir, conversationId) {
+  if (!brainDir || !conversationId) return '';
+  const fullPath = path.join(brainDir, String(conversationId), '.system_generated', 'logs', 'transcript_full.jsonl');
+  if (!fs.existsSync(fullPath)) return '';
+  let lastText = '';
+  let finalResponse = '';
+  try {
+    const lines = stripBom(fs.readFileSync(fullPath, 'utf8')).split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (obj?.type !== 'PLANNER_RESPONSE') continue;
+      const statusUpper = String(obj.status || '').toUpperCase();
+      if (statusUpper === 'ERROR' || statusUpper === 'FAILED') continue;
+      const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+      if (typeof obj.content === 'string' && obj.content.trim()) {
+        lastText = obj.content.trim();
+        if (!hasTools) finalResponse = lastText;
+      }
+    }
+  } catch {
+    return '';
+  }
+  return finalResponse || lastText;
+}
+
+function collectTranscriptEventsFromFile(filePath, { source = 'master', role = 'master', fixedSeq = null, subId = null } = {}) {
+  const events = [];
+  const subagentLaunches = [];
+  let usage = null;
+  if (!filePath || !fs.existsSync(filePath)) return { events, subagentLaunches, lastSeq: 0, usage: null };
+  let seq = 0;
+  try {
+    const lines = stripBom(fs.readFileSync(filePath, 'utf8')).split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (obj?.type !== 'PLANNER_RESPONSE') continue;
+      const statusUpper = String(obj.status || '').toUpperCase();
+      if (statusUpper === 'ERROR' || statusUpper === 'FAILED') continue;
+      usage = accumulateUsage(usage, obj);
+      const tcs = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+      for (const tc of tcs) {
+        seq += 1;
+        const baseName = String(tc?.name || tc?.tool_name || 'tool');
+        const innerName = baseName === 'call_mcp_tool' ? unwrapMcpToolName(tc) : '';
+        const tool = innerName ? `call_mcp_tool:${innerName}` : baseName;
+        const rawArgs = tc?.arguments ?? tc?.args ?? tc?.input ?? '';
+        const argsText = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
+        events.push({
+          seq: fixedSeq !== null ? fixedSeq : seq,
+          tool,
+          argsText,
+          source,
+          role,
+          ...(subId ? { subId } : {}),
+        });
+        if (baseName === 'invoke_subagent') {
+          let parsed = null;
+          if (typeof rawArgs === 'string') {
+            try {
+              parsed = JSON.parse(rawArgs);
+            } catch {
+              parsed = null;
+            }
+          } else if (rawArgs && typeof rawArgs === 'object') {
+            parsed = rawArgs;
+          }
+          subagentLaunches.push({
+            seq,
+            role: String(parsed?.Role || parsed?.role || ''),
+            prompt: String(parsed?.Prompt || parsed?.prompt || ''),
+            used: false,
+          });
+        }
+      }
+    }
+  } catch {
+    return { events: [], subagentLaunches: [], lastSeq: 0, usage: null };
+  }
+  return { events, subagentLaunches, lastSeq: seq, usage };
+}
+
+function listSubagentDescriptors(brainDir, primaryConvId) {
+  if (!brainDir || !primaryConvId) return [];
+  const subDir = path.join(brainDir, String(primaryConvId), '.system_generated', 'subagents');
+  if (!fs.existsSync(subDir)) return [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(subDir).sort();
+  } catch {
+    return [];
+  }
+  const descriptors = [];
+  const seenSubIds = new Set();
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(path.join(subDir, name), 'utf8')));
+      if (!parsed || typeof parsed !== 'object') continue;
+      const subId = String(parsed.conversationId || name.slice(0, -5)).trim();
+      if (!subId || seenSubIds.has(subId) || subId === String(primaryConvId) || subId.includes('/') || subId.includes('\\') || subId === '..') {
+        continue;
+      }
+      seenSubIds.add(subId);
+      const desc =
+        parsed.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
+      const role = [
+        desc.role,
+        desc.title,
+        desc.agentName,
+        desc.name,
+        desc.typeName,
+        desc.type,
+        parsed.role,
+        parsed.title,
+        parsed.agentName,
+        parsed.name,
+        parsed.typeName,
+        parsed.type,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      descriptors.push({
+        subId,
+        role,
+        prompt: String(desc.prompt || parsed.prompt || ''),
+        state: String(parsed.state || ''),
+      });
+    } catch {
+      // ignore malformed subagent descriptor
+    }
+  }
+  return descriptors;
+}
+
+export function collectConversationTelemetry(brainDir, primaryConvId) {
+  if (!brainDir || !primaryConvId) {
+    return {
+      events: [],
+      subagents: [],
+      usage: null,
+      subagentTokens: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, count: 0 },
+      combinedUsage: null,
+    };
+  }
+  const masterLogs = path.join(brainDir, String(primaryConvId), '.system_generated', 'logs');
+  const masterFull = path.join(masterLogs, 'transcript_full.jsonl');
+  const masterCompact = path.join(masterLogs, 'transcript.jsonl');
+  const masterFullParsed = fs.existsSync(masterFull)
+    ? collectTranscriptEventsFromFile(masterFull, { source: 'master', role: 'master' })
+    : null;
+  const masterCompactParsed =
+    fs.existsSync(masterCompact) && (!masterFullParsed || (masterFullParsed.events.length === 0 && !masterFullParsed.usage))
+      ? collectTranscriptEventsFromFile(masterCompact, { source: 'master', role: 'master' })
+      : null;
+  let master = masterFullParsed || masterCompactParsed || { events: [], subagentLaunches: [], lastSeq: 0, usage: null };
+  if (masterFullParsed && masterCompactParsed) {
+    if (masterFullParsed.events.length === 0 && masterCompactParsed.events.length > 0) {
+      master = { ...masterCompactParsed, usage: masterFullParsed.usage || masterCompactParsed.usage };
+    } else if (!masterFullParsed.usage && masterCompactParsed.usage) {
+      master = { ...masterFullParsed, usage: masterCompactParsed.usage };
+    }
+  }
+  const events = [...master.events];
+  const subagents = [];
+  const subagentTokens = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, count: 0 };
+
+  for (const desc of listSubagentDescriptors(brainDir, primaryConvId)) {
+    const normRole = desc.role.toLowerCase();
+    const launch =
+      (normRole
+        ? master.subagentLaunches.find(
+            (l) => !l.used && l.role && (normRole.includes(l.role.toLowerCase()) || l.role.toLowerCase().includes(normRole)),
+          )
+        : null) || master.subagentLaunches.find((l) => !l.used);
+    if (launch) launch.used = true;
+    const launchSeq = launch ? launch.seq : -1;
+    subagents.push({
+      subId: desc.subId,
+      role: desc.role,
+      prompt: launch?.prompt || desc.prompt,
+      state: desc.state,
+      launchSeq,
+    });
+    const cLogs = path.join(brainDir, desc.subId, '.system_generated', 'logs');
+    const cFull = path.join(cLogs, 'transcript_full.jsonl');
+    const cCompact = path.join(cLogs, 'transcript.jsonl');
+    const cPath = fs.existsSync(cFull) ? cFull : cCompact;
+    const child = collectTranscriptEventsFromFile(cPath, {
+      source: 'subagent',
+      role: desc.role,
+      fixedSeq: launchSeq,
+      subId: desc.subId,
+    });
+    events.push(...child.events);
+    if (child.usage) {
+      subagentTokens.input_tokens += child.usage.input_tokens || 0;
+      subagentTokens.output_tokens += child.usage.output_tokens || 0;
+      subagentTokens.cache_read_tokens += child.usage.cache_read_tokens || 0;
+      subagentTokens.count += 1;
+    }
+  }
+  const combinedUsage = mergeUsageWithSubagents(master.usage, subagentTokens);
+  return { events, subagents, usage: master.usage, subagentTokens, combinedUsage };
+}
+
+export function evaluateRoundVerification({
+  cycle = {},
+  git = {},
+  baselineGit = null,
+  events = [],
+  subagents = [],
+  mainResponse = '',
+  enforced = false,
+} = {}) {
+  const profile =
+    cycle?.verificationProfile ||
+    resolveVerificationProfile({
+      verificationProfile: cycle?.requestedVerificationProfile || 'auto',
+      repo: cycle?.repo || '',
+      repoName: cycle?.repoName || '',
+      title: cycle?.title || '',
+      plan: cycle?.plan || '',
+      acceptanceCriteria: cycle?.acceptanceCriteria || [],
+    });
+  const promptProfile =
+    cycle?.promptProfile ||
+    resolvePromptProfile(cycle?.executorModel || '', { title: cycle?.title || '', plan: cycle?.plan || '' }).mode;
+
+  const repoRoot = String(cycle?.repo || '').trim();
+  const isNonGit = git?.isGit === false;
+  const hasBaselineGit = Boolean(baselineGit && baselineGit.isGit === true && !isNonGit);
+  const baseDirtyMap =
+    hasBaselineGit && baselineGit.dirtyFiles && typeof baselineGit.dirtyFiles === 'object' ? baselineGit.dirtyFiles : {};
+  const curDirtyMap =
+    git?.dirtyFiles && typeof git.dirtyFiles === 'object'
+      ? git.dirtyFiles
+      : git?.fileFingerprints && typeof git.fileFingerprints === 'object'
+        ? git.fileFingerprints
+        : {};
+
+  const gitPaths = isNonGit ? [] : parseGitStatusPaths(git?.status);
+  const roundGitPaths = hasBaselineGit
+    ? gitPaths.filter((rel) => hasFileChangedSinceBaseline(repoRoot, rel, baseDirtyMap[rel], curDirtyMap[rel]))
+    : gitPaths;
+
+  const orderedEvents = [...(Array.isArray(events) ? events : [])].sort((a, b) => (a?.seq || 0) - (b?.seq || 0));
+  const transcriptEditPaths = [];
+  const transcriptEditSet = new Set();
+  let lastEditSeq = -1;
+  let lastVisualCodeEditSeq = -1;
+  let testsRan = false;
+  let lastTestSeq = -1;
+  let lastAgyVisionSeq = -1;
+  let lastVisualSeq = -1;
+  let visualSubagentId = null;
+  let lastMasterEvent = null;
+
+  const subRoleById = new Map();
+  for (const sub of Array.isArray(subagents) ? subagents : []) {
+    if (sub?.subId) subRoleById.set(String(sub.subId), String(sub?.role || ''));
+  }
+
+  for (const ev of orderedEvents) {
+    const seq = Number(ev?.seq) || 0;
+    if (ev?.source !== 'subagent') {
+      lastMasterEvent = ev;
+    }
+    if (isFileEditEvent(ev)) {
+      const extracted = extractRepoEditPathsFromEvent(ev, repoRoot);
+      const allPathsFilteredOut = Boolean(repoRoot && extracted.hasPathArg && extracted.paths.length === 0);
+      if (!allPathsFilteredOut) {
+        for (const p of extracted.paths) {
+          if (!transcriptEditSet.has(p)) {
+            transcriptEditSet.add(p);
+            transcriptEditPaths.push(p);
+          }
+        }
+        if (seq > lastEditSeq) lastEditSeq = seq;
+        const explicitPaths =
+          extracted.paths.length > 0
+            ? extracted.paths
+            : Array.isArray(ev?.editPaths) && ev.editPaths.length > 0
+              ? ev.editPaths.map((p) => String(p || '').replace(/\\/g, '/').replace(/^\.\//, ''))
+              : [];
+        const touchesVisualCode =
+          explicitPaths.length === 0 || explicitPaths.some((p) => !isTestOrDocPath(p, profile));
+        if (touchesVisualCode && seq > lastVisualCodeEditSeq) {
+          lastVisualCodeEditSeq = seq;
+        }
+      }
+    }
+    if (isTestOrBuildEvent(ev)) {
+      testsRan = true;
+      if (seq > lastTestSeq) lastTestSeq = seq;
+    }
+    if (isAgyVisionEvent(ev)) {
+      if (seq > lastAgyVisionSeq) lastAgyVisionSeq = seq;
+    }
+    if (isMultimodalVisualEvent(ev)) {
+      const evRole = String(ev?.role || (ev?.subId ? subRoleById.get(String(ev.subId)) : '') || '');
+      if (ev?.source === 'subagent' && ANALISE_SUBAGENT_RE.test(evRole)) continue;
+      if (seq >= lastVisualSeq) {
+        lastVisualSeq = seq;
+        if (ev?.source === 'subagent' && ev?.subId) visualSubagentId = String(ev.subId);
+      }
+    }
+  }
+
+  const touchedPaths = [...new Set([...roundGitPaths, ...transcriptEditPaths])];
+  const filesTouched =
+    hasBaselineGit || isNonGit
+      ? touchedPaths.length > 0
+      : Boolean(
+          touchedPaths.length > 0 ||
+            (git?.status && git.status.trim()) ||
+            (git?.diff && git.diff.trim()) ||
+            (git?.diffStat && git.diffStat.trim()),
+        );
+  const onlyDocsTouched = touchedPaths.length > 0 && touchedPaths.every((p) => isDocOnlyPath(p, profile));
+
+  const immutableViolations = [];
+  const immutablePatterns = Array.isArray(cycle?.immutableFiles) ? cycle.immutableFiles : [];
+  for (const tp of touchedPaths) {
+    if (immutablePatterns.some((pat) => matchesImmutablePattern(tp, pat))) {
+      immutableViolations.push(tp);
+    }
+  }
+
+  const afterLastEdit = (seq) => (seq >= 0 ? (lastEditSeq < 0 ? true : seq > lastEditSeq) : false);
+  const afterLastVisualEdit = (seq) =>
+    seq >= 0 ? (lastVisualCodeEditSeq < 0 ? true : seq > lastVisualCodeEditSeq) : false;
+  const testsAfterLastEdit = testsRan && afterLastEdit(lastTestSeq);
+  const agyVisionRan = afterLastVisualEdit(lastAgyVisionSeq);
+  const multimodalVisualInspected = afterLastVisualEdit(lastVisualSeq);
+
+  const missingEvidence = [];
+  const trimmedResponse = String(mainResponse || '').trim();
+  const prematureWaitExit = Boolean(
+    lastMasterEvent &&
+      isWaitToolEvent(lastMasterEvent) &&
+      trimmedResponse.length > 0 &&
+      trimmedResponse.length < 280 &&
+      PREMATURE_WAIT_MSG_RE.test(trimmedResponse),
+  );
+  if (prematureWaitExit) {
+    missingEvidence.push('Session exited prematurely while waiting for a background task to complete.');
+  }
+  if (immutableViolations.length > 0) {
+    missingEvidence.push(`Immutable path(s) modified: ${immutableViolations.join(', ')}`);
+  }
+  if (filesTouched && !onlyDocsTouched) {
+    if (!testsRan) {
+      missingEvidence.push('No build/test execution detected in session telemetry.');
+    } else if (!testsAfterLastEdit) {
+      missingEvidence.push('Build/tests were not re-run after the last repository file edit.');
+    }
+    if (profile === 'recomp_gfx' || profile === 'game_l10n') {
+      if (!agyVisionRan) {
+        missingEvidence.push(`\`agy-vision\` / QA dump audit was not executed after edits for profile "${profile}".`);
+      }
+      if (!multimodalVisualInspected) {
+        missingEvidence.push(
+          `Multimodal visual inspection of captured PNG frames (via Visual QA Inspector subagent or image tools) was not performed after edits for profile "${profile}".`,
+        );
+      }
+    } else if (profile === 'desktop_ui') {
+      if (!multimodalVisualInspected) {
+        missingEvidence.push(
+          'Multimodal visual inspection of captured UI states (via Visual QA Inspector subagent or image tools) was not performed after edits for profile "desktop_ui".',
+        );
+      }
+    }
+  }
+
+  return {
+    profile,
+    promptProfile,
+    enforced: Boolean(enforced),
+    passed: missingEvidence.length === 0,
+    filesTouched,
+    testsRan,
+    testsAfterLastEdit,
+    agyVisionRan,
+    multimodalVisualInspected,
+    visualSubagentId,
+    immutableViolations,
+    missingEvidence,
+    autoGateTriggered: false,
+    summary: extractMainVerificationSummary(mainResponse),
+  };
 }
 
 function buildInSessionAnaliseBlock() {
@@ -171,8 +1007,8 @@ function buildInSessionAnaliseBlock() {
     `After implementing and running initial build/tests, whenever files were modified or created in the repository, before finishing this master session:\n` +
     `1. Materialize the clean diff (\`git diff HEAD\` plus relevant untracked new files, excluding lockfiles/\`target\`/\`build\`/\`dist\`/\`node_modules\`) to \`<Artifact Directory Path>/scratch/analise-diff.patch\`.\n` +
     `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
-    `3. Receive the subagent findings back inside THIS master session: if it returns \`APROVADO — 0 pontos\`, proceed to the final summary; otherwise inspect and fix ALL confirmed findings directly in this master session (single anti-loop pass — do NOT re-run \`/analise\` on the fix) and re-run builds/tests synchronously after the last edit.\n` +
-    `4. Include in the final summary a \`/analise:\` line/section with \`APROVADO — 0 pontos\` or 1 line per finding (\`corrigido\`, \`falso (<motivo>)\`, \`não corrigido (<motivo>)\`).`
+    `3. Receive the subagent findings back inside THIS master session: if it returns \`APPROVED — 0 findings\`, proceed to the final summary; otherwise inspect and fix ALL confirmed findings directly in this master session (single anti-loop pass — do NOT re-run \`/analise\` on the fix) and re-run builds/tests synchronously after the last edit.\n` +
+    `4. Include in the final summary a \`/analise:\` line/section with \`APPROVED — 0 findings\` or 1 line per finding (\`fixed\`, \`false_positive (<reason>)\`, \`not_fixed (<reason>)\`).`
   );
 }
 
@@ -239,47 +1075,90 @@ function extractMainAnaliseSection(mainResponse) {
   return { section, fixSummary: body || section };
 }
 
-function buildImplementPrompt(cycle, { autoAnalise = true } = {}) {
+function buildWorkerReportingInstruction(focus) {
+  return `- Machine-to-machine reporting rule (Orchestrator <-> Worker): this session reports directly to Carbon/Orchestrator (NOT directly to the end user), so override interactive user-chat mode and reply strictly in precise technical English listing: (a) all modified/created files, (b) ${focus}, (c) anything not fixed/out-of-scope and items needing a separate follow-up session, plus \`Verification:\` and \`/analise:\` sections so Carbon can audit rigorously and translate into a humanized report for the user.`;
+}
+
+export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '' } = {}) {
+  const effectiveModel = modelId || cycle.executorModel || 'auto';
   const criteria = cycle.acceptanceCriteria.length
     ? `\n\nAcceptance Criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
     : '';
-  const analiseBlock = autoAnalise ? buildInSessionAnaliseBlock() : '';
-  return clipPrompt(
+  const tail =
+    buildModelDirectiveBlock(effectiveModel, cycle) +
+    buildVerificationLoopBlock(cycle) +
+    (autoAnalise ? buildInSessionAnaliseBlock() : '');
+  const prefix =
     `You are executing an implementation plan authored by Carbon (architect/reviewer) in repository "${cycle.repoName}" (${cycle.repo}).\n` +
-      `Task: ${cycle.title}\n\n` +
-      `Plan:\n${cycle.plan}${criteria}\n\n` +
-      `Instructions:\n` +
-      `- Implement the plan cleanly in "${cycle.repo}".\n` +
-      `- Run relevant build/tests to verify your changes.\n` +
-      `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
-      `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
-      `- Do NOT push to remote.\n` +
-      `- End with a concise summary of changed files, test results, and any remaining risk so Carbon can review your work.` +
-      analiseBlock,
+    `Task: ${cycle.title}\n\n` +
+    `Plan:\n`;
+  const mid =
+    `${criteria}\n\n` +
+    `Instructions:\n` +
+    `- Implement the plan cleanly in "${cycle.repo}".\n` +
+    `- Run relevant build/tests to verify your changes.\n` +
+    `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
+    `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
+    `- Do NOT push to remote.\n` +
+    buildWorkerReportingInstruction('what was implemented, exact root causes fixed, and test results');
+  const availForPack = Math.min(
+    5500,
+    Math.max(0, MAX_PROMPT_CHARS - prefix.length - mid.length - tail.length - Math.min(String(cycle.plan || '').length, 4000) - 128),
   );
+  const preflightPack = buildPreFlightContextPack({
+    repo: cycle.repo,
+    plan: cycle.plan,
+    contextFiles: cycle.contextFiles || [],
+    maxChars: availForPack,
+  });
+  const preflightBlock = preflightPack
+    ? `\n\nPre-Flight Repository Context (auto-indexed outlines — jump directly to target line ranges without redundant whole-file reads):\n${preflightPack}`
+    : '';
+  const planBudget = Math.max(400, MAX_PROMPT_CHARS - prefix.length - mid.length - tail.length - preflightBlock.length - 64);
+  const boundedPlan = clipSection(cycle.plan, planBudget, 'plan truncated');
+  return clipPrompt(`${prefix}${boundedPlan}${mid}${tail}${preflightBlock}`);
 }
 
-function buildFixPrompt(cycle, review, isResume, { autoAnalise = true } = {}) {
+export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, modelId = '' } = {}) {
+  const effectiveModel = modelId || cycle.executorModel || 'auto';
   const latestRound = cycle.rounds[cycle.rounds.length - 1];
-  const prevDiffBlock = !isResume && latestRound?.diffStat ? `\n\nPrevious Round Diff Stat:\n${latestRound.diffStat}` : '';
+  const tail =
+    buildModelDirectiveBlock(effectiveModel, cycle) +
+    buildVerificationLoopBlock(cycle) +
+    (autoAnalise ? buildInSessionAnaliseBlock() : '');
   const header = isResume
     ? `Carbon reviewed your previous round (#${cycle.iteration}) and requested fixes.`
-    : `You are continuing task "${cycle.title}" in repository "${cycle.repoName}" (${cycle.repo}). Carbon reviewed round #${cycle.iteration} and requested fixes.\n\nOriginal Plan:\n${cycle.plan}${prevDiffBlock}`;
-  const analiseBlock = autoAnalise ? buildInSessionAnaliseBlock() : '';
-  return clipPrompt(
-    `${header}\n\n` +
-      `Review Verdict: ${review.verdict}\n` +
-      (review.summary ? `Review Summary:\n${review.summary}\n\n` : '') +
-      (review.feedback ? `Required Fixes:\n${review.feedback}\n\n` : '') +
-      `Instructions:\n` +
-      `- Fix every confirmed issue above cleanly in "${cycle.repo}".\n` +
-      `- Re-run relevant build/tests to verify.\n` +
-      `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
-      `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
-      `- Do NOT push to remote.\n` +
-      `- End with a concise summary of fixes and verification results.` +
-      analiseBlock,
-  );
+    : `You are continuing task "${cycle.title}" in repository "${cycle.repoName}" (${cycle.repo}). Carbon reviewed round #${cycle.iteration} and requested fixes.`;
+  const instructions =
+    `\n\nInstructions:\n` +
+    `- Fix every confirmed issue above cleanly in "${cycle.repo}".\n` +
+    `- Re-run relevant build/tests to verify.\n` +
+    `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
+    `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
+    `- Do NOT push to remote.\n` +
+    buildWorkerReportingInstruction('exact root causes fixed and verification/test results');
+  const rawSummary = review.summary ? clipSection(review.summary, 2_000, 'summary truncated') : '';
+  const rawFeedback = review.feedback ? clipSection(review.feedback, 14_000, 'feedback truncated') : '';
+  const reviewBlock =
+    `\n\nReview Verdict: ${review.verdict}` +
+    (rawSummary ? `\nReview Summary:\n${rawSummary}` : '') +
+    (rawFeedback ? `\n\nRequired Fixes:\n${rawFeedback}` : '');
+  let contextBlock = '';
+  if (!isResume) {
+    const remaining = MAX_PROMPT_CHARS - header.length - reviewBlock.length - instructions.length - tail.length - 160;
+    if (remaining > 120) {
+      const diffBudget = latestRound?.diffStat ? Math.min(3_000, Math.floor(remaining * 0.25)) : 0;
+      const diffBlock =
+        diffBudget > 80
+          ? `\n\nPrevious Round Diff Stat:\n${clipSection(latestRound.diffStat, diffBudget, 'diffStat truncated')}`
+          : '';
+      const planBudget = Math.max(0, remaining - diffBlock.length - 32);
+      const planBlock =
+        planBudget > 80 ? `\n\nOriginal Plan:\n${clipSection(cycle.plan, planBudget, 'plan truncated')}` : '';
+      contextBlock = `${planBlock}${diffBlock}`;
+    }
+  }
+  return clipPrompt(`${header}${reviewBlock}${contextBlock}${instructions}${tail}`);
 }
 
 function killProcessTree(child) {
@@ -503,24 +1382,25 @@ export function isBuildQueueBlockedByOtherRepo(buildQueue, cycle, running = fals
 
   const capacity = Number(buildQueue.capacity) || 4;
   const usedPoints = Number(buildQueue.used_points) || 0;
-  if (usedPoints >= capacity) return true;
+  if (!(usedPoints >= capacity || Boolean(buildQueue.paused))) {
+    return false;
+  }
 
   const waitingItems = Array.isArray(buildQueue.waiting) ? buildQueue.waiting : null;
+  let hasOwnOrUnattributedWaiting = false;
   if (waitingItems && waitingItems.length > 0) {
-    const hasOwnOrUnattributedWaiting = waitingItems.some((item) => {
+    hasOwnOrUnattributedWaiting = waitingItems.some((item) => {
       if (queueItemBelongsToCycleRepo(item, cycle)) return true;
       const wCwd = String(item?.cwd || '').trim();
       return !(wCwd && path.isAbsolute(wCwd));
     });
-    if (hasOwnOrUnattributedWaiting) return true;
   } else if (!waitingItems && (Number(buildQueue.waiting_count) || 0) > 0) {
-    return true;
+    hasOwnOrUnattributedWaiting = true;
   }
 
   const latest = Array.isArray(cycle.rounds) ? cycle.rounds[cycle.rounds.length - 1] : null;
   const lastStep = Array.isArray(latest?.liveSteps) ? latest.liveSteps[latest.liveSteps.length - 1] || '' : '';
-  if (isQueueWaitStep(lastStep)) return true;
-  return false;
+  return hasOwnOrUnattributedWaiting || isQueueWaitStep(lastStep);
 }
 
 const NON_ERROR_TRANSCRIPT_TYPES = new Set(['USER_INPUT', 'SYSTEM_MESSAGE', 'GENERIC']);
@@ -608,19 +1488,20 @@ function processTranscriptLine(line, state) {
       state.steps.push(`${name} (${obj.status || 'DONE'})`);
     }
   }
+  const truncatedFields = Array.isArray(obj.truncated_fields) ? obj.truncated_fields : [];
+  const contentTruncated = truncatedFields.includes('content');
   if (typeof obj.content === 'string' && obj.content.trim()) {
     state.lastText = obj.content.trim();
+    state.lastTextTruncated = contentTruncated;
     if (!hasTools) {
       state.finalResponse = state.lastText;
       state.hasFinalPlanner = true;
+      state.finalResponseTruncated = contentTruncated;
     }
   }
-  if (obj.input_tokens != null || obj.output_tokens != null) {
-    state.usage = {
-      input_tokens: Number(obj.input_tokens) || 0,
-      output_tokens: Number(obj.output_tokens) || 0,
-      cache_read_tokens: Number(obj.cache_read_tokens) || 0,
-    };
+  const nextUsage = accumulateUsage(state.usage, obj);
+  if (nextUsage) {
+    state.usage = nextUsage;
   }
 }
 
@@ -654,6 +1535,8 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
           cache.steps = [];
           cache.finalResponse = '';
           cache.lastText = '';
+          cache.finalResponseTruncated = false;
+          cache.lastTextTruncated = false;
           cache.transcriptError = '';
           cache.usage = null;
           cache.hasFinalPlanner = false;
@@ -696,9 +1579,17 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
             }
           }
         }
+        let finalResp = cache.finalResponse || cache.lastText;
+        const needsFull =
+          Boolean(cache.finalResponse ? cache.finalResponseTruncated : cache.lastTextTruncated) ||
+          TRUNCATED_MARKER_RE.test(finalResp);
+        if (needsFull) {
+          const recovered = recoverFullFinalResponse(brainDir, conversationId);
+          if (recovered) finalResp = recovered;
+        }
         return {
           steps: [...cache.steps],
-          finalResponse: cache.finalResponse || cache.lastText,
+          finalResponse: finalResp,
           transcriptError: cache.transcriptError || '',
           usage: cache.usage,
           hasFinalPlanner: cache.hasFinalPlanner,
@@ -711,14 +1602,31 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
     }
 
     const stat = fs.statSync(filePath);
-    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
-    const state = { steps: [], finalResponse: '', lastText: '', transcriptError: '', usage: null, hasFinalPlanner: false };
+    const lines = stripBom(fs.readFileSync(filePath, 'utf8')).split(/\r?\n/).filter(Boolean);
+    const state = {
+      steps: [],
+      finalResponse: '',
+      lastText: '',
+      finalResponseTruncated: false,
+      lastTextTruncated: false,
+      transcriptError: '',
+      usage: null,
+      hasFinalPlanner: false,
+    };
     for (const line of lines) {
       processTranscriptLine(line, state);
     }
+    let finalResp = state.finalResponse || state.lastText;
+    const needsFull =
+      Boolean(state.finalResponse ? state.finalResponseTruncated : state.lastTextTruncated) ||
+      TRUNCATED_MARKER_RE.test(finalResp);
+    if (needsFull) {
+      const recovered = recoverFullFinalResponse(brainDir, conversationId);
+      if (recovered) finalResp = recovered;
+    }
     return {
       steps: state.steps,
-      finalResponse: state.finalResponse || state.lastText,
+      finalResponse: finalResp,
       transcriptError: state.transcriptError || '',
       usage: state.usage,
       hasFinalPlanner: state.hasFinalPlanner,
@@ -804,11 +1712,96 @@ export class LoopExecutor extends EventEmitter {
     return this.repoLocks.get(this._repoKey(repo)) || null;
   }
 
+  _ensureCycleModelAndProfiles(cycle) {
+    if (!cycle.executorModel || cycle.executorModel === 'auto') {
+      cycle.executorModel = resolveCycleExecutorModel({
+        executor: 'auto',
+        title: cycle.title,
+        plan: cycle.plan,
+      });
+    }
+    cycle.promptProfile = resolvePromptProfile(cycle.executorModel, {
+      title: cycle.title,
+      plan: cycle.plan,
+    }).mode;
+    cycle.verificationProfile = resolveVerificationProfile({
+      verificationProfile: cycle.requestedVerificationProfile || cycle.verificationProfile || 'auto',
+      repo: cycle.repo,
+      repoName: cycle.repoName,
+      title: cycle.title,
+      plan: cycle.plan,
+      acceptanceCriteria: cycle.acceptanceCriteria,
+    });
+    return cycle;
+  }
+
+  _maybeAutoDispatchEvidenceFix(cycle, round, verification) {
+    if (
+      !verification ||
+      !verification.enforced ||
+      verification.passed ||
+      this.pausedCycles.has(cycle.id) ||
+      cycle.status === 'paused' ||
+      cycle.status === 'stopped' ||
+      (cycle.autoEvidenceRetries || 0) >= 1 ||
+      cycle.iteration >= cycle.maxIterations
+    ) {
+      return false;
+    }
+    this.store.incrementAutoEvidenceRetries(cycle.id);
+    const feedbackLines = [
+      `Automatic Evidence Gate blocked round #${round.iteration} (profile: ${verification.profile}).`,
+      ...verification.missingEvidence.map((m, i) => `${i + 1}. ${m}`),
+      '',
+      'Complete ALL missing verification steps now (do not skip them):',
+      '- Revert any unintended edits to immutable/locked paths immediately.',
+      '- Run build/tests synchronously AFTER your final repository edit.',
+      ...(verification.profile === 'recomp_gfx' || verification.profile === 'game_l10n'
+        ? [
+            '- Execute agy-vision deterministic checks (av_check_dump / av_check_l10n / av_run_scene / insert_qa_vision) after edits.',
+            '- Delegate multimodal visual inspection of captured PNG frames to a Helium Medium (flash) subagent (Role: "Visual QA Inspector").',
+          ]
+        : verification.profile === 'desktop_ui'
+          ? [
+              '- Capture real UI states and delegate multimodal PNG inspection to a Helium Medium (flash) subagent (Role: "Visual QA Inspector").',
+            ]
+          : []),
+    ];
+    this.store.recordReview(cycle.id, {
+      verdict: 'changes_requested',
+      summary: `[Evidence Gate] Missing verification evidence (${verification.profile})`,
+      feedback: feedbackLines.join('\n'),
+    });
+    const latestCycle = this.store.getCycle(cycle.id);
+    const latestRound = latestCycle?.rounds?.[latestCycle.rounds.length - 1];
+    const launched = latestRound?.review ? this.startFix(cycle.id, latestRound.review) : { started: false };
+    if (launched.started) {
+      this.emit('evidence_gate_retry', {
+        cycleId: cycle.id,
+        fromIteration: round.iteration,
+        toIteration: launched.iteration,
+        profile: verification.profile,
+      });
+      return true;
+    }
+    return false;
+  }
+
   startImplementation(cycleId) {
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
-    const prompt = buildImplementPrompt(cycle, { autoAnalise: resolveCycleAutoAnalise(cycle, this.config) });
-    return this._launchRound(cycle, { kind: 'implement', prompt, resume: false });
+    this._ensureCycleModelAndProfiles(cycle);
+    const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
+    const promptBuilder = (modelId) => buildImplementPrompt(cycle, { autoAnalise, modelId });
+    const prompt = promptBuilder(cycle.executorModel);
+    return this._launchRound(cycle, {
+      kind: 'implement',
+      prompt,
+      fallbackPrompt: prompt,
+      promptBuilder,
+      fallbackPromptBuilder: promptBuilder,
+      resume: false,
+    });
   }
 
   startFix(cycleId, review) {
@@ -821,15 +1814,30 @@ export class LoopExecutor extends EventEmitter {
     if (this.pausedCycles.has(cycleId) || cycle.status === 'paused' || cycle.status === 'stopped') {
       return { started: false, reason: `Cycle is ${cycle.status}.` };
     }
+    this._ensureCycleModelAndProfiles(cycle);
     const useConversationApi = this.hasConversationService();
     const resume = !useConversationApi && Boolean(cycle.conversationId);
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
-    const prompt = buildFixPrompt(cycle, review, resume, { autoAnalise });
-    const fallbackPrompt = resume ? buildFixPrompt(cycle, review, false, { autoAnalise }) : prompt;
-    return this._launchRound(cycle, { kind: 'fix', prompt, fallbackPrompt, resume });
+    const promptBuilder = (modelId) => buildFixPrompt(cycle, review, resume, { autoAnalise, modelId });
+    const fallbackPromptBuilder = resume
+      ? (modelId) => buildFixPrompt(cycle, review, false, { autoAnalise, modelId })
+      : promptBuilder;
+    const prompt = promptBuilder(cycle.executorModel);
+    const fallbackPrompt = fallbackPromptBuilder(cycle.executorModel);
+    return this._launchRound(cycle, {
+      kind: 'fix',
+      prompt,
+      fallbackPrompt,
+      promptBuilder,
+      fallbackPromptBuilder,
+      resume,
+    });
   }
 
-  _launchRound(cycle, { kind, prompt, fallbackPrompt = prompt, resume }) {
+  _launchRound(
+    cycle,
+    { kind, prompt, fallbackPrompt = prompt, promptBuilder = null, fallbackPromptBuilder = null, resume },
+  ) {
     const rKey = this._repoKey(cycle.repo);
     const lockOwner = this.repoLocks.get(rKey);
     if (lockOwner && lockOwner !== cycle.id) {
@@ -839,13 +1847,12 @@ export class LoopExecutor extends EventEmitter {
       throw new Error(`Cycle ${cycle.id} is already running.`);
     }
 
-    if (!cycle.executorModel || cycle.executorModel === 'auto') {
-      cycle.executorModel = resolveCycleExecutorModel({
-        executor: 'auto',
-        title: cycle.title,
-        plan: cycle.plan,
-      });
-    }
+    this._ensureCycleModelAndProfiles(cycle);
+    const baselineGitPromise = captureBaselineSnapshot(cycle.repo).catch(() => ({
+      isGit: false,
+      status: '',
+      dirtyFiles: {},
+    }));
     const round = this.store.beginRound(cycle.id, {
       kind,
       prompt,
@@ -853,7 +1860,16 @@ export class LoopExecutor extends EventEmitter {
     });
 
     if (this.hasConversationService()) {
-      return this._launchViaConversationService(cycle, round, { kind, prompt, fallbackPrompt, rKey, resume });
+      return this._launchViaConversationService(cycle, round, {
+        kind,
+        prompt,
+        fallbackPrompt,
+        promptBuilder,
+        fallbackPromptBuilder,
+        rKey,
+        resume,
+        baselineGit: baselineGitPromise,
+      });
     }
     if (this.config.executionBackend === 'conversation') {
       this.store.finishRound(cycle.id, round.iteration, {
@@ -862,7 +1878,15 @@ export class LoopExecutor extends EventEmitter {
       });
       throw new Error('executionBackend="conversation" requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.');
     }
-    return this._launchViaCli(cycle, round, { prompt, fallbackPrompt, resume, rKey });
+    return this._launchViaCli(cycle, round, {
+      prompt,
+      fallbackPrompt,
+      promptBuilder,
+      fallbackPromptBuilder,
+      resume,
+      rKey,
+      baselineGit: baselineGitPromise,
+    });
   }
 
   _markLingering(rKey, convId) {
@@ -1189,6 +2213,7 @@ export class LoopExecutor extends EventEmitter {
     triedModels.add(nextModel);
     round.model = nextModel;
     cycle.executorModel = nextModel;
+    cycle.promptProfile = resolvePromptProfile(nextModel, { title: cycle.title, plan: cycle.plan }).mode;
     if (isClaudeTranslationModel(activeModel) && !isClaudeTranslationModel(nextModel)) {
       try {
         markRouterClaudeQuotaExhausted({ config: this.config });
@@ -1206,7 +2231,11 @@ export class LoopExecutor extends EventEmitter {
     return nextModel;
   }
 
-  _launchViaConversationService(cycle, round, { kind, prompt, fallbackPrompt = prompt, rKey, resume }) {
+  _launchViaConversationService(
+    cycle,
+    round,
+    { kind, prompt, fallbackPrompt = prompt, promptBuilder = null, fallbackPromptBuilder = null, rKey, resume, baselineGit = null },
+  ) {
     this.repoLocks.set(rKey, cycle.id);
 
     const runState = {
@@ -1248,6 +2277,9 @@ export class LoopExecutor extends EventEmitter {
       runState.cancelAttempt = null;
       runState.cancelSubSession = null;
       let finalStatus = status;
+      let willAutoRetry = false;
+      let pausedNow = false;
+      let verification = null;
       try {
         const git =
           gitOverride ||
@@ -1256,22 +2288,81 @@ export class LoopExecutor extends EventEmitter {
             diffStat: '',
             diff: '',
           })));
+        pausedNow = this.pausedCycles.has(cycle.id);
+        let finalResponse = response;
+        let finalUsage = usage;
+        if (finalStatus === 'completed') {
+          const resolvedBaselineGit = await Promise.resolve(baselineGit).catch(() => null);
+          const enforced = resolveCycleEvidenceGate(cycle, this.config);
+          const convId = runState.conversationId || round.conversationId || cycle.conversationId || null;
+          const cacheTrunc = Boolean(
+            runState.transcriptCache?.finalResponse
+              ? runState.transcriptCache.finalResponseTruncated
+              : runState.transcriptCache?.lastTextTruncated,
+          );
+          if (cacheTrunc || TRUNCATED_MARKER_RE.test(String(finalResponse || ''))) {
+            const recovered = recoverFullFinalResponse(this.config.brainDir, convId);
+            if (recovered) finalResponse = recovered;
+          }
+          const telemetry = collectConversationTelemetry(this.config.brainDir, convId);
+          const pollUsageTotal = usage
+            ? (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0) + (Number(usage.cache_read_tokens) || 0)
+            : 0;
+          const telUsageTotal = telemetry.usage
+            ? (Number(telemetry.usage.input_tokens) || 0) +
+              (Number(telemetry.usage.output_tokens) || 0) +
+              (Number(telemetry.usage.cache_read_tokens) || 0)
+            : 0;
+          const masterUsage = telUsageTotal >= pollUsageTotal && telemetry.usage ? telemetry.usage : usage || telemetry.usage;
+          finalUsage = mergeUsageWithSubagents(masterUsage, telemetry.subagentTokens) || masterUsage;
+          const gitForEval =
+            resolvedBaselineGit?.isGit && git?.isGit !== false && git?.status
+              ? {
+                  ...git,
+                  dirtyFiles: snapshotDirtyFingerprints(cycle.repo, git.status, {
+                    preferPaths: Object.keys(resolvedBaselineGit.dirtyFiles || {}),
+                  }),
+                }
+              : git;
+          verification = evaluateRoundVerification({
+            cycle,
+            git: gitForEval,
+            baselineGit: resolvedBaselineGit,
+            events: telemetry.events,
+            subagents: telemetry.subagents,
+            mainResponse: finalResponse,
+            enforced,
+          });
+          willAutoRetry =
+            enforced &&
+            !verification.passed &&
+            !pausedNow &&
+            !runState.stopped &&
+            cycle.status !== 'stopped' &&
+            (cycle.autoEvidenceRetries || 0) < 1 &&
+            cycle.iteration < cycle.maxIterations;
+          if (willAutoRetry) {
+            verification.autoGateTriggered = true;
+          }
+        }
         this.store.finishRound(cycle.id, round.iteration, {
           status: finalStatus,
-          response,
+          response: finalResponse,
           diffStat: git.diffStat,
           diffPreview: git.diff,
           gitStatus: git.status,
-          usage,
+          usage: finalUsage,
           error,
           analise,
+          verification,
         });
-        if (this.pausedCycles.has(cycle.id) && finalStatus === 'completed') {
+        if (pausedNow && finalStatus === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
       } catch (err) {
         console.error('[executor] finalize (conversation) failed:', err?.message || err);
         finalStatus = 'failed';
+        willAutoRetry = false;
         try {
           this.store.setCycleStatus(cycle.id, 'failed');
         } catch {
@@ -1281,7 +2372,18 @@ export class LoopExecutor extends EventEmitter {
         this.pausedCycles.delete(cycle.id);
         this.activeRuns.delete(cycle.id);
         if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
-        this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: finalStatus });
+        let autoRestarted = false;
+        if (willAutoRetry && !pausedNow && !runState.stopped && finalStatus === 'completed') {
+          try {
+            autoRestarted = this._maybeAutoDispatchEvidenceFix(cycle, round, verification);
+          } catch (gateErr) {
+            console.error('[executor] evidence gate auto-retry failed:', gateErr?.message || gateErr);
+            autoRestarted = false;
+          }
+        }
+        if (!autoRestarted) {
+          this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: finalStatus });
+        }
       }
     };
 
@@ -1343,7 +2445,10 @@ export class LoopExecutor extends EventEmitter {
 
     void (async () => {
       try {
-        const guard = await this._ensureRepoConversationsIdle(cycle, rKey);
+        const [guard] = await Promise.all([
+          this._ensureRepoConversationsIdle(cycle, rKey),
+          Promise.resolve(baselineGit).catch(() => null),
+        ]);
         if (runState.stopped || runState.finalizing) return;
         if (!guard.ok) {
           this.store.pushLiveStep(cycle.id, round.iteration, guard.error, { forceFlush: true });
@@ -1372,7 +2477,12 @@ export class LoopExecutor extends EventEmitter {
 
           let created;
           try {
-            created = await this._callConversationApi('CreateConversation', { ...baseBody, model: activeModel });
+            const activePrompt = promptBuilder ? promptBuilder(activeModel) : prompt;
+            created = await this._callConversationApi('CreateConversation', {
+              ...baseBody,
+              prompt: [{ text: activePrompt }],
+              model: activeModel,
+            });
           } catch (err) {
             if (runState.stopped || runState.stopping || runState.finalizing) return;
             const nextModel = this._tryAdvanceQuotaFallback(cycle, round, {
@@ -1657,7 +2767,15 @@ export class LoopExecutor extends EventEmitter {
             { forceFlush: true },
           );
           try {
-            this._launchViaCli(cycle, round, { prompt, fallbackPrompt, resume, rKey });
+            this._launchViaCli(cycle, round, {
+              prompt,
+              fallbackPrompt,
+              promptBuilder,
+              fallbackPromptBuilder,
+              resume,
+              rKey,
+              baselineGit,
+            });
           } catch {
             // _launchViaCli already marked failed and emitted round_finished
           }
@@ -1676,7 +2794,11 @@ export class LoopExecutor extends EventEmitter {
     };
   }
 
-  _launchViaCli(cycle, round, { prompt, fallbackPrompt = prompt, resume, rKey }) {
+  _launchViaCli(
+    cycle,
+    round,
+    { prompt, fallbackPrompt = prompt, promptBuilder = null, fallbackPromptBuilder = null, resume, rKey, baselineGit = null },
+  ) {
     const binSpec = this.config.agyBin || 'agy';
     const [exe, ...prefixArgs] = Array.isArray(binSpec) ? binSpec : [binSpec];
     let activeModel = round.model;
@@ -1705,27 +2827,9 @@ export class LoopExecutor extends EventEmitter {
 
     this.repoLocks.set(rKey, cycle.id);
 
-    let child;
-    try {
-      child = spawn(exe, buildCliArgs(activeModel, resume, prompt), {
-        cwd: cycle.repo,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env },
-      });
-    } catch (spawnErr) {
-      if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
-      this.store.finishRound(cycle.id, round.iteration, {
-        status: 'failed',
-        error: spawnErr?.message || String(spawnErr),
-      });
-      this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status: 'failed' });
-      throw spawnErr;
-    }
-
     const runState = {
       backend: 'cli',
-      child,
+      child: null,
       repo: cycle.repo,
       rKey,
       iteration: round.iteration,
@@ -1738,6 +2842,9 @@ export class LoopExecutor extends EventEmitter {
       textParts: [],
       resultObj: null,
       stepCount: 0,
+      toolSeq: 0,
+      toolEvents: [],
+      seenToolStepIds: new Set(),
     };
     this.activeRuns.set(cycle.id, runState);
 
@@ -1769,6 +2876,32 @@ export class LoopExecutor extends EventEmitter {
           const stateTag = su.state ? ` (${su.state})` : '';
           this.store.pushLiveStep(cycle.id, round.iteration, `${label}${stateTag}`);
         }
+        if (su.tool_name || (su.step_type && su.step_type !== 'system_message' && su.step_type !== 'user_input')) {
+          const tool = String(su.tool_name || su.step_type || '').trim();
+          const stateUpper = String(su.state || '').trim().toUpperCase();
+          if (!['RUNNING', 'PENDING', 'ERROR', 'FAILED'].includes(stateUpper)) {
+            const stepKey = su.step_id ? String(su.step_id) : '';
+            if (!stepKey || !runState.seenToolStepIds.has(stepKey)) {
+              if (stepKey) runState.seenToolStepIds.add(stepKey);
+              const structuredArgs = su.tool_args ?? su.args ?? su.arguments ?? su.input;
+              const rawArgs =
+                structuredArgs !== undefined
+                  ? structuredArgs
+                  : su.path || su.file_path
+                    ? { path: su.path || su.file_path }
+                    : su.command ?? su.detail ?? '';
+              const argsText = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
+              runState.toolSeq += 1;
+              runState.toolEvents.push({
+                seq: runState.toolSeq,
+                tool,
+                argsText,
+                source: 'master',
+                role: 'master',
+              });
+            }
+          }
+        }
         return;
       }
 
@@ -1783,6 +2916,9 @@ export class LoopExecutor extends EventEmitter {
       if (runState.finalizing) return;
       runState.finalizing = true;
       let status = 'completed';
+      let willAutoRetry = false;
+      let pausedNow = false;
+      let verification = null;
       try {
         if (runState.stdoutBuf.trim()) {
           handleLine(runState.stdoutBuf);
@@ -1796,9 +2932,11 @@ export class LoopExecutor extends EventEmitter {
             diffStat: '',
             diff: '',
           })));
+        pausedNow = this.pausedCycles.has(cycle.id);
 
         const res = runState.resultObj;
-        const response = (res?.response || runState.textParts.join('')).trim();
+        let response = (res?.response || runState.textParts.join('')).trim();
+        let finalUsage = res?.usage || null;
         const stderrText = runState.stderrChunks.join('').trim();
 
         let error = null;
@@ -1819,23 +2957,92 @@ export class LoopExecutor extends EventEmitter {
           error = redactSecrets(stderrText || `agy exited with code ${exitCode}`).slice(0, 600);
         }
 
+        if (status === 'completed') {
+          const enforced = resolveCycleEvidenceGate(cycle, this.config);
+          const convId = round.conversationId || res?.conversation_id || cycle.conversationId || null;
+          if (TRUNCATED_MARKER_RE.test(response)) {
+            const recovered = recoverFullFinalResponse(this.config.brainDir, convId);
+            if (recovered) response = recovered;
+          }
+          const brainTelemetry =
+            this.config.brainDir && convId
+              ? collectConversationTelemetry(this.config.brainDir, convId)
+              : {
+                  events: [],
+                  subagents: [],
+                  usage: null,
+                  subagentTokens: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, count: 0 },
+                  combinedUsage: null,
+                };
+          const cliTotal =
+            (Number(res?.usage?.input_tokens) || 0) +
+            (Number(res?.usage?.output_tokens) || 0) +
+            (Number(res?.usage?.cache_read_tokens) || 0);
+          const brainTotal = brainTelemetry.usage
+            ? (brainTelemetry.usage.input_tokens || 0) +
+              (brainTelemetry.usage.output_tokens || 0) +
+              (brainTelemetry.usage.cache_read_tokens || 0)
+            : 0;
+          if (brainTelemetry.combinedUsage && brainTotal >= cliTotal) {
+            finalUsage = brainTelemetry.combinedUsage;
+          } else {
+            finalUsage = mergeUsageWithSubagents(res?.usage || null, brainTelemetry.subagentTokens) || res?.usage || null;
+          }
+          const hasMasterInBrain = brainTelemetry.events.some((e) => e.source === 'master');
+          const cliEvents = hasMasterInBrain
+            ? brainTelemetry.events
+            : [...runState.toolEvents, ...brainTelemetry.events.filter((e) => e.source === 'subagent')];
+          const resolvedBaselineGit = await Promise.resolve(baselineGit).catch(() => null);
+          const gitForEval =
+            resolvedBaselineGit?.isGit && git?.isGit !== false && git?.status
+              ? {
+                  ...git,
+                  dirtyFiles: snapshotDirtyFingerprints(cycle.repo, git.status, {
+                    preferPaths: Object.keys(resolvedBaselineGit.dirtyFiles || {}),
+                  }),
+                }
+              : git;
+          verification = evaluateRoundVerification({
+            cycle,
+            git: gitForEval,
+            baselineGit: resolvedBaselineGit,
+            events: cliEvents,
+            subagents: brainTelemetry.subagents,
+            mainResponse: response,
+            enforced,
+          });
+          willAutoRetry =
+            enforced &&
+            !verification.passed &&
+            !pausedNow &&
+            !runState.stopped &&
+            cycle.status !== 'stopped' &&
+            (cycle.autoEvidenceRetries || 0) < 1 &&
+            cycle.iteration < cycle.maxIterations;
+          if (willAutoRetry) {
+            verification.autoGateTriggered = true;
+          }
+        }
+
         this.store.finishRound(cycle.id, round.iteration, {
           status,
           response,
           diffStat: git.diffStat,
           diffPreview: git.diff,
           gitStatus: git.status,
-          usage: res?.usage || null,
+          usage: finalUsage,
           error,
           analise,
+          verification,
         });
 
-        if (this.pausedCycles.has(cycle.id) && status === 'completed') {
+        if (pausedNow && status === 'completed') {
           this.store.setCycleStatus(cycle.id, 'paused');
         }
       } catch (err) {
         console.error('[executor] finalize (cli) failed:', err?.message || err);
         status = 'failed';
+        willAutoRetry = false;
         try {
           this.store.setCycleStatus(cycle.id, 'failed');
         } catch {
@@ -1845,7 +3052,18 @@ export class LoopExecutor extends EventEmitter {
         this.pausedCycles.delete(cycle.id);
         this.activeRuns.delete(cycle.id);
         if (this.repoLocks.get(rKey) === cycle.id) this.repoLocks.delete(rKey);
-        this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status });
+        let autoRestarted = false;
+        if (willAutoRetry && !pausedNow && !runState.stopped && status === 'completed') {
+          try {
+            autoRestarted = this._maybeAutoDispatchEvidenceFix(cycle, round, verification);
+          } catch (gateErr) {
+            console.error('[executor] evidence gate auto-retry failed:', gateErr?.message || gateErr);
+            autoRestarted = false;
+          }
+        }
+        if (!autoRestarted) {
+          this.emit('round_finished', { cycleId: cycle.id, iteration: round.iteration, status });
+        }
       }
     };
 
@@ -1911,9 +3129,17 @@ export class LoopExecutor extends EventEmitter {
           runState.textParts = [];
           runState.resultObj = null;
           runState.stepCount = 0;
+          runState.toolSeq = 0;
+          runState.toolEvents = [];
+          runState.seenToolStepIds.clear();
           try {
-            // Start a fresh non-resumed CLI session with full context when falling back to another model
-            const nextChild = spawn(exe, buildCliArgs(nextModel, false, fallbackPrompt || prompt), {
+            // Start a fresh non-resumed CLI session with full context & model-tailored prompt when falling back
+            const nextPrompt = fallbackPromptBuilder
+              ? fallbackPromptBuilder(nextModel)
+              : promptBuilder
+                ? promptBuilder(nextModel)
+                : fallbackPrompt || prompt;
+            const nextChild = spawn(exe, buildCliArgs(nextModel, false, nextPrompt), {
               cwd: cycle.repo,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
@@ -1958,7 +3184,28 @@ export class LoopExecutor extends EventEmitter {
       });
     };
 
-    attachChild(child);
+    const startInitialCli = () => {
+      if (runState.stopped || runState.finalizing) {
+        void finalize(1, null);
+        return;
+      }
+      try {
+        const child = spawn(exe, buildCliArgs(activeModel, resume, prompt), {
+          cwd: cycle.repo,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env },
+        });
+        attachChild(child);
+      } catch (spawnErr) {
+        void finalize(1, spawnErr);
+      }
+    };
+    if (baselineGit && typeof baselineGit.then === 'function') {
+      void baselineGit.then(startInitialCli, startInitialCli);
+    } else {
+      startInitialCli();
+    }
 
     return {
       started: true,
@@ -1987,67 +3234,28 @@ export class LoopExecutor extends EventEmitter {
 
     // Single-session policy: inspect child subagents spawned by this master session (never open extra CreateConversation/CLI runs)
     let analiseSub = null;
-    if (this.config.brainDir && primaryConvId) {
-      const subDir = path.join(this.config.brainDir, String(primaryConvId), '.system_generated', 'subagents');
-      if (fs.existsSync(subDir)) {
-        let entries = [];
-        try {
-          entries = fs.readdirSync(subDir);
-        } catch {
-          entries = [];
+    const rawDescriptors = listSubagentDescriptors(this.config.brainDir, primaryConvId);
+    if (rawDescriptors.length > 0) {
+      const descriptors = rawDescriptors.map((d) => ({
+        subId: d.subId,
+        state: d.state,
+        metaMatch: ANALISE_SUBAGENT_RE.test(d.role),
+      }));
+      const nonKilled = descriptors.filter((d) => d.state !== 'SUBAGENT_STATE_KILLED');
+      const candidates = nonKilled.length > 0 ? nonKilled : descriptors;
+      const matches = [];
+      for (const cand of candidates) {
+        const { report: subText, mtimeMs } = readSubagentReport(this.config.brainDir, cand.subId);
+        const contentMatch =
+          ANALISE_APPROVED_RE.test(subText) ||
+          /ponytail-review|spec compliance|code quality|fez o que ela pediu|##\s*qualidade|\/analise/i.test(subText);
+        if (cand.metaMatch || contentMatch) {
+          matches.push({ subId: cand.subId, report: subText, mtimeMs, metaMatch: cand.metaMatch });
         }
-        const descriptors = [];
-        for (const name of entries) {
-          if (!name.endsWith('.json')) continue;
-          try {
-            const parsed = JSON.parse(stripBom(fs.readFileSync(path.join(subDir, name), 'utf8')));
-            if (!parsed || typeof parsed !== 'object') continue;
-            const subId = String(parsed.conversationId || name.slice(0, -5)).trim();
-            if (!subId || subId === String(primaryConvId) || subId.includes('/') || subId.includes('\\') || subId === '..') {
-              continue;
-            }
-            const desc = parsed.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
-            const metaText = [
-              desc.role,
-              desc.title,
-              desc.agentName,
-              desc.name,
-              desc.type,
-              desc.typeName,
-              parsed.role,
-              parsed.title,
-              parsed.agentName,
-              parsed.name,
-              parsed.type,
-              parsed.typeName,
-            ]
-              .filter(Boolean)
-              .join(' ');
-            descriptors.push({
-              subId,
-              state: String(parsed.state || ''),
-              metaMatch: /clean\s*code\s*reviewer|\/analise|\banalise\b|ponytail-review/i.test(metaText),
-            });
-          } catch {
-            // ignore unreadable descriptor
-          }
-        }
-        const nonKilled = descriptors.filter((d) => d.state !== 'SUBAGENT_STATE_KILLED');
-        const candidates = nonKilled.length > 0 ? nonKilled : descriptors;
-        const matches = [];
-        for (const cand of candidates) {
-          const { report: subText, mtimeMs } = readSubagentReport(this.config.brainDir, cand.subId);
-          const contentMatch =
-            ANALISE_APPROVED_RE.test(subText) ||
-            /ponytail-review|fez o que ela pediu|##\s*qualidade|\/analise/i.test(subText);
-          if (cand.metaMatch || contentMatch) {
-            matches.push({ subId: cand.subId, report: subText, mtimeMs, metaMatch: cand.metaMatch });
-          }
-        }
-        matches.sort((a, b) => (Number(b.metaMatch) - Number(a.metaMatch)) || (b.mtimeMs - a.mtimeMs));
-        if (matches.length > 0) {
-          analiseSub = matches[0];
-        }
+      }
+      matches.sort((a, b) => (Number(b.metaMatch) - Number(a.metaMatch)) || (b.mtimeMs - a.mtimeMs));
+      if (matches.length > 0) {
+        analiseSub = matches[0];
       }
     }
 
@@ -2066,8 +3274,8 @@ export class LoopExecutor extends EventEmitter {
     if (subReport || extractedMainAnalise) {
       const report = subReport || extractedMainAnalise;
       const passed = subReport ? ANALISE_APPROVED_RE.test(subReport) : ANALISE_APPROVED_RE.test(extractedMainAnalise);
-      const strippedFixText = extractedMainFixSummary.replace(/n[ãa]o\s+corrigido/gi, '');
-      const fixApplied = !passed && Boolean(extractedMainAnalise) && /\bcorrigido\b/i.test(strippedFixText);
+      const strippedFixText = extractedMainFixSummary.replace(/not[\s_-]+fixed|n[ãa]o\s+corrigido/gi, '');
+      const fixApplied = !passed && Boolean(extractedMainAnalise) && /\b(?:fixed|corrigido)\b/i.test(strippedFixText);
       const verdict = passed ? 'approved' : fixApplied ? 'fixed' : 'findings';
       this.store.pushLiveStep(
         cycle.id,
