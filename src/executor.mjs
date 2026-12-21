@@ -7,6 +7,7 @@ import {
   PROMPT_PROFILE_MODES,
   isClaudeTranslationModel,
   isPidAlive,
+  normalizeGoldQualityMode,
   readLsBridge,
   resolveCycleExecutorModel,
   resolveLiveCycleDefaults,
@@ -23,7 +24,7 @@ import {
   redactSecrets,
   snapshotDirtyFingerprints,
 } from './workspace.mjs';
-import { appendToolkitActivity, writeJsonAtomic } from './store.mjs';
+import { TERMINAL_STATUSES, appendToolkitActivity, writeJsonAtomic } from './store.mjs';
 import { buildRepoBrainPromptBlock, recordCycleLessonsInRepoBrain } from './repo_brain.mjs';
 
 export const CLAUDE_QUOTA_ERROR_RE =
@@ -128,13 +129,18 @@ export function markRouterClaudeQuotaExhausted({ config = {}, routerConfigPath =
   return { updated: true, alreadySet: false, path: targetPath };
 }
 
-export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides, uiTouched }) {
+export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides, uiTouched, goldMode = undefined }) {
   const criteria = cycle.acceptanceCriteria?.length
     ? `\n\nAcceptance criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
     : '';
   const guidesText = guides.length ? guides.join(', ') : 'no specific language guide beyond AVISOS.md';
   const boundedStat = clipSection(diffStat || '(no diffStat)', 4_000, 'diffStat truncated');
   const boundedPlan = clipSection(`${cycle.plan || ''}${criteria}`, 15_000, 'plan truncated');
+  const normGold = normalizeGoldQualityMode(goldMode ?? cycle?.goldQualityMode ?? 'gold');
+  const craftStep =
+    normGold === 'gold'
+      ? `4. Craft, SOTA & Optimization Bar: ask "Would the user have to ask to redo this?" — flag naive MVP shortcuts, avoidable hot-path bottlenecks, unnecessary allocations, silent quality degradation, or unverified worst-case motion/edges as findings. Note that \`shortcut:\` / \`ponytail:\` comments do NOT excuse low-craft shortcuts without proven hardware/API limits.\n`
+      : `4. Pragmatic Correctness & Regression Check: focus strictly on real bugs, spec gaps, crashes, resource leaks, or security/data-loss issues — do NOT raise speculative SOTA or style findings on fast prototypes.\n`;
   return (
     `/analise — post-session pre-evaluation worktree review (ponytail-review).\n` +
       `Repository: ${cycle.repo} | Branch: ${branch || 'unknown'} | Mode: worktree (post-session pre-evaluation) | UI touched: ${uiTouched ? 'yes' : 'no'}\n` +
@@ -145,7 +151,7 @@ export function buildAnalisePrompt({ cycle, branch, patchPath, diffStat, guides,
       `1. Read ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/AVISOS.md first, then the guides for touched languages (${guidesText} in ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/). If ~/.claude/pacotes/guias-revisao/ exists on this machine, read it as a supplement.\n` +
       `2. Follow the ponytail-review skill (~/.gemini/config/plugins/ponytail/skills/ponytail-review/SKILL.md; fallback if missing: ~/.gemini/config/plugins/agy-toolkit/skills/analise/references/ponytail-review.md) over the saved patch and connected code (read surrounding files, callers, and tests — not only the +/- diff lines).\n` +
       `3. Strictly read-only mode: do NOT modify files or git state, do NOT run builds/tests, do NOT spawn subagents or invoke /analise. Every finding requires file:line (or file::function), severity (Must/Should/Nice), and a concrete failure case — no personal preference or vague concerns.\n` +
-      `4. Craft, SOTA & Optimization Bar: ask "Would the user have to ask to redo this?" — flag naive MVP shortcuts, avoidable hot-path bottlenecks, unnecessary allocations, silent quality degradation, or unverified worst-case motion/edges as findings. Note that \`shortcut:\` / \`ponytail:\` comments do NOT excuse low-craft shortcuts without proven hardware/API limits.\n` +
+      craftStep +
       `5. Output:\n` +
       `   - If 0 findings across both parts: respond only with \`APPROVED — 0 findings\` + 1 line stating what was checked.\n` +
       `   - Otherwise, return the sections "Spec Compliance", "Code Quality" (Must/Should/Nice with file:line), and "Not Evaluated".`
@@ -233,7 +239,16 @@ export function buildModelDirectiveBlock(modelId, cycle = {}) {
 /**
  * Compact implicit Max-Quality & Optimization contract injected into implementation and fix prompts.
  */
-export function buildMaxQualityDirectiveBlock() {
+export function buildMaxQualityDirectiveBlock({ mode = 'gold' } = {}) {
+  const norm = !mode ? 'gold' : normalizeGoldQualityMode(mode);
+  if (norm === 'prototype') return '';
+  if (norm === 'balanced') {
+    return (
+      `\n\nBalanced Engineering Quality Mode (Clean Code & Pragmatic Efficiency):\n` +
+      `- Deliver clean, well-structured, maintainable code that satisfies all acceptance criteria and edge cases without requiring speculative SOTA re-architecture.\n` +
+      `- Avoid obvious O(n^2) traps, resource leaks, or unhandled error paths, and verify changes with targeted tests.`
+    );
+  }
   return (
     `\n\nMax-Quality & Optimization Contract (Anti-MVP — implicit default):\n` +
     `- SOTA vs. naive check: before editing non-trivial features, algorithms, graphics, audio, UI, or hot paths, compare the naive approach against the best feasible SOTA approach within real CPU/GPU/memory/latency budgets.\n` +
@@ -242,17 +257,20 @@ export function buildMaxQualityDirectiveBlock() {
   );
 }
 
-export function buildVerificationLoopBlock(cycle = {}) {
-  const profile =
-    cycle?.verificationProfile ||
-    resolveVerificationProfile({
-      verificationProfile: cycle?.requestedVerificationProfile || 'auto',
-      repo: cycle?.repo || '',
-      repoName: cycle?.repoName || '',
-      title: cycle?.title || '',
-      plan: cycle?.plan || '',
-      acceptanceCriteria: cycle?.acceptanceCriteria || [],
-    });
+export function buildVerificationLoopBlock(cycle = {}, { enableVisualQaLoop = true } = {}) {
+  const requested = String(cycle?.requestedVerificationProfile || 'auto').trim().toLowerCase();
+  const forceHeadless = enableVisualQaLoop === false && (!requested || requested === 'auto');
+  const profile = forceHeadless
+    ? 'headless_core'
+    : cycle?.verificationProfile ||
+      resolveVerificationProfile({
+        verificationProfile: cycle?.requestedVerificationProfile || 'auto',
+        repo: cycle?.repo || '',
+        repoName: cycle?.repoName || '',
+        title: cycle?.title || '',
+        plan: cycle?.plan || '',
+        acceptanceCriteria: cycle?.acceptanceCriteria || [],
+      });
   const targetsLine =
     Array.isArray(cycle?.visualTargets) && cycle.visualTargets.length
       ? `\n- Mandatory Visual Targets / Scenes to Capture & Verify: ${cycle.visualTargets.join('; ')}.`
@@ -1015,12 +1033,17 @@ export function evaluateRoundVerification({
   };
 }
 
-function buildInSessionAnaliseBlock() {
+function buildInSessionAnaliseBlock({ goldMode = 'gold' } = {}) {
+  const normGold = normalizeGoldQualityMode(goldMode);
+  const craftClause =
+    normGold === 'gold'
+      ? `Craft, SOTA & Optimization Bar check: ask "Would the user have to ask to redo this?" and flag naive MVP shortcuts, avoidable hot-path bottlenecks, unnecessary allocations, silent quality degradation, or unverified worst-case motion/edges without excusing \`shortcut:\`/\`ponytail:\` comments lacking proven hardware/API limits`
+      : `pragmatic correctness & regression check (flag only real bugs, spec gaps, crashes, resource leaks, or security/data-loss issues — do not raise speculative SOTA or style findings on fast prototypes)`;
   return (
     `\n\nMandatory In-Session /analise Subagent Gate (Single-Session Policy — Same Model & Effort):\n` +
     `After implementing and running initial build/tests, whenever files were modified or created in the repository, before finishing this master session:\n` +
     `1. Materialize the clean diff (\`git diff HEAD\` plus relevant untracked new files, excluding lockfiles/\`target\`/\`build\`/\`dist\`/\`node_modules\`) to \`<Artifact Directory Path>/scratch/analise-diff.patch\`.\n` +
-    `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + Craft, SOTA & Optimization Bar check: ask "Would the user have to ask to redo this?" and flag naive MVP shortcuts, avoidable hot-path bottlenecks, unnecessary allocations, silent quality degradation, or unverified worst-case motion/edges without excusing \`shortcut:\`/\`ponytail:\` comments lacking proven hardware/API limits + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
+    `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + ${craftClause} + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
     `3. Receive the subagent findings back inside THIS master session: if it returns \`APPROVED — 0 findings\`, proceed to the final summary; otherwise inspect and fix ALL confirmed findings directly in this master session (single anti-loop pass — do NOT re-run \`/analise\` on the fix) and re-run builds/tests synchronously after the last edit.\n` +
     `4. Include in the final summary a \`/analise:\` line/section with \`APPROVED — 0 findings\` or 1 line per finding (\`fixed\`, \`false_positive (<reason>)\`, \`not_fixed (<reason>)\`).`
   );
@@ -1093,16 +1116,28 @@ function buildWorkerReportingInstruction(focus) {
   return `- Machine-to-machine reporting rule (Orchestrator <-> Worker): this session reports directly to Carbon/Orchestrator (NOT directly to the end user), so override interactive user-chat mode and reply strictly in precise technical English listing: (a) all modified/created files, (b) ${focus}, (c) anything not fixed/out-of-scope and items needing a separate follow-up session, plus \`Verification:\` and \`/analise:\` sections so Carbon can audit rigorously and translate into a humanized report for the user.`;
 }
 
-export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '', dataDir = null } = {}) {
+export function buildImplementPrompt(
+  cycle,
+  {
+    autoAnalise = true,
+    goldMode = undefined,
+    enableRepoBrain = true,
+    enablePreFlightPack = true,
+    enableVisualQaLoop = true,
+    modelId = '',
+    dataDir = null,
+  } = {},
+) {
   const effectiveModel = modelId || cycle.executorModel || 'auto';
+  const effectiveGoldMode = normalizeGoldQualityMode(goldMode ?? cycle?.goldQualityMode ?? 'gold');
   const criteria = cycle.acceptanceCriteria.length
     ? `\n\nAcceptance Criteria:\n${cycle.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`
     : '';
   const tail =
     buildModelDirectiveBlock(effectiveModel, cycle) +
-    buildMaxQualityDirectiveBlock() +
-    buildVerificationLoopBlock(cycle) +
-    (autoAnalise ? buildInSessionAnaliseBlock() : '');
+    buildMaxQualityDirectiveBlock({ mode: effectiveGoldMode }) +
+    buildVerificationLoopBlock(cycle, { enableVisualQaLoop }) +
+    (autoAnalise ? buildInSessionAnaliseBlock({ goldMode: effectiveGoldMode }) : '');
   const prefix =
     `You are executing an implementation plan authored by Carbon (architect/reviewer) in repository "${cycle.repoName}" (${cycle.repo}).\n` +
     `Task: ${cycle.title}\n\n` +
@@ -1116,12 +1151,14 @@ export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '', 
     `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
     `- Do NOT push to remote.\n` +
     buildWorkerReportingInstruction('what was implemented, exact root causes fixed, and test results');
-  const repoBrainPack = buildRepoBrainPromptBlock({
-    repo: cycle.repo,
-    dataDir,
-    maxChars: 1800,
-    persist: Boolean(dataDir),
-  });
+  const repoBrainPack = enableRepoBrain
+    ? buildRepoBrainPromptBlock({
+        repo: cycle.repo,
+        dataDir,
+        maxChars: 1800,
+        persist: Boolean(dataDir),
+      })
+    : '';
   const repoBrainBlock = repoBrainPack
     ? `\n\nRepo Brain Snapshot (cached architecture, build/test commands & learned pitfalls):\n${repoBrainPack}`
     : '';
@@ -1138,12 +1175,14 @@ export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '', 
         128,
     ),
   );
-  const preflightPack = buildPreFlightContextPack({
-    repo: cycle.repo,
-    plan: cycle.plan,
-    contextFiles: cycle.contextFiles || [],
-    maxChars: availForPack,
-  });
+  const preflightPack = enablePreFlightPack
+    ? buildPreFlightContextPack({
+        repo: cycle.repo,
+        plan: cycle.plan,
+        contextFiles: cycle.contextFiles || [],
+        maxChars: availForPack,
+      })
+    : '';
   const preflightBlock = preflightPack
     ? `\n\nPre-Flight Repository Context (auto-indexed outlines — jump directly to target line ranges without redundant whole-file reads):\n${preflightPack}`
     : '';
@@ -1155,14 +1194,28 @@ export function buildImplementPrompt(cycle, { autoAnalise = true, modelId = '', 
   return clipPrompt(`${prefix}${boundedPlan}${mid}${tail}${repoBrainBlock}${preflightBlock}`);
 }
 
-export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, modelId = '', dataDir = null } = {}) {
+export function buildFixPrompt(
+  cycle,
+  review,
+  isResume,
+  {
+    autoAnalise = true,
+    goldMode = undefined,
+    enableRepoBrain = true,
+    enablePreFlightPack = true,
+    enableVisualQaLoop = true,
+    modelId = '',
+    dataDir = null,
+  } = {},
+) {
   const effectiveModel = modelId || cycle.executorModel || 'auto';
+  const effectiveGoldMode = normalizeGoldQualityMode(goldMode ?? cycle?.goldQualityMode ?? 'gold');
   const latestRound = cycle.rounds[cycle.rounds.length - 1];
   const tail =
     buildModelDirectiveBlock(effectiveModel, cycle) +
-    buildMaxQualityDirectiveBlock() +
-    buildVerificationLoopBlock(cycle) +
-    (autoAnalise ? buildInSessionAnaliseBlock() : '');
+    buildMaxQualityDirectiveBlock({ mode: effectiveGoldMode }) +
+    buildVerificationLoopBlock(cycle, { enableVisualQaLoop }) +
+    (autoAnalise ? buildInSessionAnaliseBlock({ goldMode: effectiveGoldMode }) : '');
   const header = isResume
     ? `Carbon reviewed your previous round (#${cycle.iteration}) and requested fixes.`
     : `You are continuing task "${cycle.title}" in repository "${cycle.repoName}" (${cycle.repo}). Carbon reviewed round #${cycle.iteration} and requested fixes.`;
@@ -1184,7 +1237,7 @@ export function buildFixPrompt(cycle, review, isResume, { autoAnalise = true, mo
   if (!isResume) {
     const remaining = MAX_PROMPT_CHARS - header.length - reviewBlock.length - instructions.length - tail.length - 160;
     if (remaining > 120) {
-      const brainBudget = remaining > 500 ? Math.min(1800, Math.floor(remaining * 0.35)) : 0;
+      const brainBudget = enableRepoBrain && remaining > 500 ? Math.min(1800, Math.floor(remaining * 0.35)) : 0;
       const repoBrainPack =
         brainBudget >= 160
           ? buildRepoBrainPromptBlock({
@@ -1689,6 +1742,50 @@ export function readTranscriptProgress(brainDir, conversationId, cache = null) {
   }
 }
 
+export function collectCycleConversationIds(cycle, brainDir = null) {
+  if (!cycle || typeof cycle !== 'object') return [];
+  const seen = new Set();
+  const ids = [];
+  const parentIds = [];
+  const addId = (val, isParent = false) => {
+    if (!val) return;
+    const s = String(val).trim();
+    if (!s || s === '.' || s === '..' || s.includes('/') || s.includes('\\')) return;
+    if (!seen.has(s)) {
+      seen.add(s);
+      ids.push(s);
+    }
+    if (isParent && !parentIds.includes(s)) {
+      parentIds.push(s);
+    }
+  };
+
+  addId(cycle.conversationId, true);
+  if (Array.isArray(cycle.conversationIds)) {
+    for (const cid of cycle.conversationIds) addId(cid, true);
+  }
+  if (Array.isArray(cycle.rounds)) {
+    for (const r of cycle.rounds) {
+      if (!r || typeof r !== 'object') continue;
+      addId(r.conversationId, true);
+      addId(r.analise?.conversationId, true);
+      addId(r.analise?.subagentConversationId, true);
+      addId(r.analise?.fixConversationId, true);
+      addId(r.verification?.visualSubagentId, false);
+    }
+  }
+
+  if (brainDir) {
+    for (const parentConvId of parentIds) {
+      for (const desc of listSubagentDescriptors(brainDir, parentConvId)) {
+        addId(desc.subId, false);
+      }
+    }
+  }
+
+  return ids;
+}
+
 export class LoopExecutor extends EventEmitter {
   constructor({ store, config }) {
     super();
@@ -1731,6 +1828,7 @@ export class LoopExecutor extends EventEmitter {
 
   startControlWatcher(intervalMs = 1000) {
     if (this._controlTimer) return;
+    let lastSweepAt = 0;
     this._controlTimer = setInterval(() => {
       try {
         const cmds = this.store.drainControlCommands();
@@ -1739,6 +1837,18 @@ export class LoopExecutor extends EventEmitter {
         }
       } catch {
         // non-fatal
+      }
+      const now = Date.now();
+      if (now - lastSweepAt >= 30_000) {
+        lastSweepAt = now;
+        try {
+          const ld = resolveLiveCycleDefaults(this.config);
+          if (ld.autoCleanCompleted && (ld.autoCleanPolicy === '15m' || ld.autoCleanPolicy === 'keep3')) {
+            void this.autoCleanCompletedCycles({ nowMs: now }).catch(() => {});
+          }
+        } catch {
+          // non-fatal
+        }
       }
     }, intervalMs);
     this._controlTimer.unref?.();
@@ -1775,14 +1885,22 @@ export class LoopExecutor extends EventEmitter {
       title: cycle.title,
       plan: cycle.plan,
     }).mode;
-    cycle.verificationProfile = resolveVerificationProfile({
-      verificationProfile: cycle.requestedVerificationProfile || cycle.verificationProfile || 'auto',
+    const requestedProfile = String(cycle.requestedVerificationProfile || cycle.verificationProfile || 'auto')
+      .trim()
+      .toLowerCase();
+    const liveDefaults = resolveLiveCycleDefaults(this.config);
+    let resolvedProfile = resolveVerificationProfile({
+      verificationProfile: requestedProfile || 'auto',
       repo: cycle.repo,
       repoName: cycle.repoName,
       title: cycle.title,
       plan: cycle.plan,
       acceptanceCriteria: cycle.acceptanceCriteria,
     });
+    if (!liveDefaults.enableVisualQaLoop && (!requestedProfile || requestedProfile === 'auto') && resolvedProfile !== 'headless_core') {
+      resolvedProfile = 'headless_core';
+    }
+    cycle.verificationProfile = resolvedProfile;
     return cycle;
   }
 
@@ -1842,9 +1960,20 @@ export class LoopExecutor extends EventEmitter {
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
     this._ensureCycleModelAndProfiles(cycle);
+    const liveDefaults = resolveLiveCycleDefaults(this.config);
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
+    const goldMode = cycle.goldQualityMode || liveDefaults.goldQualityMode;
     const dataDir = this.store?.dataDir || null;
-    const promptBuilder = (modelId) => buildImplementPrompt(cycle, { autoAnalise, modelId, dataDir });
+    const promptBuilder = (modelId) =>
+      buildImplementPrompt(cycle, {
+        autoAnalise,
+        goldMode,
+        enableRepoBrain: liveDefaults.enableRepoBrain,
+        enablePreFlightPack: liveDefaults.enablePreFlightPack,
+        enableVisualQaLoop: liveDefaults.enableVisualQaLoop,
+        modelId,
+        dataDir,
+      });
     const prompt = promptBuilder(cycle.executorModel);
     return this._launchRound(cycle, {
       kind: 'implement',
@@ -1867,13 +1996,23 @@ export class LoopExecutor extends EventEmitter {
       return { started: false, reason: `Cycle is ${cycle.status}.` };
     }
     this._ensureCycleModelAndProfiles(cycle);
+    const liveDefaults = resolveLiveCycleDefaults(this.config);
     const useConversationApi = this.hasConversationService();
     const resume = !useConversationApi && Boolean(cycle.conversationId);
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
+    const goldMode = cycle.goldQualityMode || liveDefaults.goldQualityMode;
     const dataDir = this.store?.dataDir || null;
-    const promptBuilder = (modelId) => buildFixPrompt(cycle, review, resume, { autoAnalise, modelId, dataDir });
+    const promptOpts = {
+      autoAnalise,
+      goldMode,
+      enableRepoBrain: liveDefaults.enableRepoBrain,
+      enablePreFlightPack: liveDefaults.enablePreFlightPack,
+      enableVisualQaLoop: liveDefaults.enableVisualQaLoop,
+      dataDir,
+    };
+    const promptBuilder = (modelId) => buildFixPrompt(cycle, review, resume, { ...promptOpts, modelId });
     const fallbackPromptBuilder = resume
-      ? (modelId) => buildFixPrompt(cycle, review, false, { autoAnalise, modelId, dataDir })
+      ? (modelId) => buildFixPrompt(cycle, review, false, { ...promptOpts, modelId })
       : promptBuilder;
     const prompt = promptBuilder(cycle.executorModel);
     const fallbackPrompt = fallbackPromptBuilder(cycle.executorModel);
@@ -1980,7 +2119,7 @@ export class LoopExecutor extends EventEmitter {
     }
   }
 
-  async _callConversationApi(method, body) {
+  async _callConversationApi(method, body, { timeoutMs = 15_000 } = {}) {
     return this._callWithLsRetry(async () => {
       const res = await fetch(`http://${this.config.lsAddress}/product.v1.ConversationService/${method}`, {
         method: 'POST',
@@ -1990,7 +2129,7 @@ export class LoopExecutor extends EventEmitter {
           'x-antigravity-csrf-token': this.config.csrfToken,
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       const text = await res.text();
       if (!res.ok) {
@@ -3396,14 +3535,156 @@ export class LoopExecutor extends EventEmitter {
     };
   }
 
+  async deleteCycleConversations(cycles = []) {
+    const targetCycles = Array.isArray(cycles) ? cycles.filter(Boolean) : cycles ? [cycles] : [];
+    const protectedIds = new Set();
+    const brainDir = this.config?.brainDir || null;
+
+    for (const c of this.store?.state?.cycles || []) {
+      if (!c) continue;
+      if (!TERMINAL_STATUSES.has(c.status) || this.activeRuns.has(c.id)) {
+        for (const cid of collectCycleConversationIds(c, brainDir)) {
+          protectedIds.add(cid);
+        }
+      }
+    }
+    for (const run of this.activeRuns.values()) {
+      if (!run?.conversationId) continue;
+      const runCid = String(run.conversationId);
+      protectedIds.add(runCid);
+      if (brainDir) {
+        for (const desc of listSubagentDescriptors(brainDir, runCid)) {
+          protectedIds.add(desc.subId);
+        }
+      }
+    }
+
+    const candidates = new Map(); // cid -> { repos: Set<rKey>, cycleIds: Set<cycleId> }
+    for (const c of targetCycles) {
+      if (c?.id && this.activeRuns.has(c.id)) continue;
+      const rKey = c?.repo ? this._repoKey(c.repo) : '';
+      for (const cid of collectCycleConversationIds(c, brainDir)) {
+        if (protectedIds.has(cid)) continue;
+        let entry = candidates.get(cid);
+        if (!entry) {
+          entry = { repos: new Set(), cycleIds: new Set() };
+          candidates.set(cid, entry);
+        }
+        if (rKey) entry.repos.add(rKey);
+        if (c?.id) entry.cycleIds.add(c.id);
+      }
+    }
+
+    const clearLingeringFor = (cid, repos) => {
+      if (repos && repos.size > 0) {
+        for (const rKey of repos) this._clearLingering(rKey, cid);
+      } else {
+        for (const rKey of [...this.lingeringConversations.keys()]) {
+          this._clearLingering(rKey, cid);
+        }
+      }
+    };
+
+    if (!this.hasConversationService()) {
+      return { attempted: 0, deleted: 0, conversationIds: [], deletedByCycle: {} };
+    }
+
+    let attempted = 0;
+    let deleted = 0;
+    const deletedIds = [];
+    const deletedByCycle = {};
+    let lsUnreachable = false;
+
+    const queue = [...candidates.entries()];
+    let cursor = 0;
+    const workerCount = Math.min(4, queue.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < queue.length && !lsUnreachable) {
+          const [cid, entry] = queue[cursor++];
+          attempted += 1;
+          let confirmedGone = false;
+          try {
+            await this._callConversationApi('DeleteConversation', { conversationId: cid }, { timeoutMs: 5_000 });
+            confirmedGone = true;
+          } catch (err) {
+            const status = Number(err?.status) || 0;
+            if (status === 404) {
+              confirmedGone = true;
+            } else if (!status) {
+              lsUnreachable = true;
+            }
+          }
+          if (confirmedGone) {
+            deleted += 1;
+            deletedIds.push(cid);
+            for (const cycId of entry.cycleIds) {
+              deletedByCycle[cycId] = (deletedByCycle[cycId] || 0) + 1;
+            }
+            clearLingeringFor(cid, entry.repos);
+          }
+        }
+      }),
+    );
+
+    return { attempted, deleted, conversationIds: deletedIds, deletedByCycle };
+  }
+
+  async autoCleanCompletedCycles({ approvedCycleId = '', nowMs = Date.now() } = {}) {
+    const liveDefaults = resolveLiveCycleDefaults(this.config);
+    if (!liveDefaults.autoCleanCompleted || liveDefaults.autoCleanPolicy === 'manual') {
+      return { removed: 0, deletedConversations: 0 };
+    }
+    const pruneRes = this.store.pruneCompletedCycles({
+      policy: liveDefaults.autoCleanPolicy,
+      nowMs,
+      approvedCycleId,
+      excludeCycleIds: this.activeRuns,
+    });
+    const removedCycles = pruneRes.removedCycles || [];
+    let deletedConversations = 0;
+    if (removedCycles.length > 0) {
+      if (liveDefaults.deleteCompletedConversations !== false) {
+        const delRes = await this.deleteCycleConversations(removedCycles);
+        deletedConversations = delRes.deleted || 0;
+        if (deletedConversations > 0) {
+          this.store.markCleanedHistoryConversationsDeleted(delRes.deletedByCycle);
+        }
+      }
+      appendToolkitActivity({
+        action: 'carbon_auto_clean',
+        status: 'ok',
+        title: `Auto-clean (${liveDefaults.autoCleanPolicy}) · ${removedCycles.length} cycle(s)`,
+        detail: `Removed ${removedCycles.length} completed cycle(s), deleted ${deletedConversations} IDE conversation(s)`,
+        meta: {
+          policy: liveDefaults.autoCleanPolicy,
+          removed: pruneRes.removed,
+          deletedConversations,
+          cycleIds: removedCycles.map((c) => c.id),
+        },
+      });
+    }
+    return { removed: pruneRes.removed, remaining: pruneRes.remaining, deletedConversations };
+  }
+
   applyControl(cycleId, action) {
     const norm = String(action || '').trim().toLowerCase();
     if (norm === 'clear') {
-      const res = this.store.clearTerminalCycles();
+      const res = this.store.clearTerminalCycles({ reason: 'manual', excludeCycleIds: this.activeRuns });
       for (const cid of [...this.pausedCycles]) {
         if (!this.store.getCycle(cid)) this.pausedCycles.delete(cid);
       }
-      return { ok: true, action: 'clear', ...res };
+      const removedCycles = res.removedCycles || [];
+      if (removedCycles.length > 0 && resolveLiveCycleDefaults(this.config).deleteCompletedConversations !== false) {
+        void this.deleteCycleConversations(removedCycles)
+          .then((delRes) => {
+            if (delRes?.deleted > 0) {
+              this.store.markCleanedHistoryConversationsDeleted(delRes.deletedByCycle);
+            }
+          })
+          .catch(() => {});
+      }
+      return { ok: true, action: 'clear', removed: res.removed, remaining: res.remaining };
     }
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) return { ok: false, error: `Cycle not found: ${cycleId}` };

@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getActivityLogPath, getOrchestratorDataDir, stripBom } from './config.mjs';
+import { getActivityLogPath, getOrchestratorDataDir, normalizeAutoCleanPolicy, stripBom } from './config.mjs';
 import { redactSecrets } from './workspace.mjs';
 
 const MAX_CYCLES = 30;
+const MAX_CLEANED_HISTORY = 25;
 const MAX_LIVE_STEPS = 14;
 const LIVE_STEP_FLUSH_MS = 400;
 export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed']);
@@ -149,6 +150,11 @@ export class OrchestratorStore {
   }
 
   _normalizeState(raw) {
+    const rawTotal = Number(raw.cleanedTotal);
+    raw.cleanedTotal = Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.trunc(rawTotal) : 0;
+    raw.cleanedHistory = Array.isArray(raw.cleanedHistory)
+      ? raw.cleanedHistory.filter((e) => e && typeof e === 'object').slice(0, MAX_CLEANED_HISTORY)
+      : [];
     for (const c of raw.cycles) {
       if (!c || typeof c !== 'object') continue;
       const seen = new Set();
@@ -195,6 +201,8 @@ export class OrchestratorStore {
       version: 1,
       updatedAt: new Date().toISOString(),
       cycles: [],
+      cleanedTotal: 0,
+      cleanedHistory: [],
     };
   }
 
@@ -294,19 +302,142 @@ export class OrchestratorStore {
     return this.state.cycles.slice(0, n);
   }
 
-  clearTerminalCycles() {
-    const kept = [];
-    const removed = [];
-    for (const c of this.state.cycles) {
-      if (TERMINAL_STATUSES.has(c.status)) removed.push(c);
-      else kept.push(c);
-    }
-    this.state.cycles = kept;
+  _buildCleanedHistoryEntry(cycle, { nowIso = new Date().toISOString(), reason = 'auto' } = {}) {
+    const latestRound = Array.isArray(cycle?.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null;
+    return {
+      id: cycle.id,
+      title: cycle.title,
+      repoName: cycle.repoName,
+      executorModel: cycle.executorModel,
+      status: cycle.status,
+      iteration: cycle.iteration,
+      maxIterations: cycle.maxIterations,
+      completedAt: cycle.updatedAt || nowIso,
+      cleanedAt: nowIso,
+      reason: String(reason || 'auto'),
+      ideConversationsDeleted: false,
+      summary: redactSecrets(
+        String(latestRound?.review?.summary || cycle.carbonNotes || latestRound?.diffStat || ''),
+      ).slice(0, 220),
+    };
+  }
+
+  _recordCleanedCycles(removed, { nowIso = new Date().toISOString(), reason = 'auto' } = {}) {
+    if (!Array.isArray(removed) || removed.length === 0) return;
+    const entries = removed.map((c) => this._buildCleanedHistoryEntry(c, { nowIso, reason }));
+    this.state.cleanedTotal = (Number(this.state.cleanedTotal) || 0) + removed.length;
+    this.state.cleanedHistory = [...entries, ...(Array.isArray(this.state.cleanedHistory) ? this.state.cleanedHistory : [])].slice(
+      0,
+      MAX_CLEANED_HISTORY,
+    );
     for (const old of removed) {
       this._removeCycleArtifacts(old.id);
     }
+  }
+
+  clearTerminalCycles({ reason = 'manual', excludeCycleIds = null } = {}) {
+    const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
+    const kept = [];
+    const removed = [];
+    for (const c of this.state.cycles) {
+      if (TERMINAL_STATUSES.has(c.status) && !(excluded && excluded.has(c.id))) removed.push(c);
+      else kept.push(c);
+    }
+    this.state.cycles = kept;
+    if (removed.length > 0) {
+      this._recordCleanedCycles(removed, { nowIso: new Date().toISOString(), reason });
+    }
     this._persist();
-    return { removed: removed.length, remaining: kept.length };
+    return { removed: removed.length, remaining: kept.length, removedCycles: removed };
+  }
+
+  pruneCompletedCycles({ policy = 'immediate', nowMs = Date.now(), approvedCycleId = '', excludeCycleIds = null } = {}) {
+    const normPolicy = normalizeAutoCleanPolicy(policy);
+    if (normPolicy === 'manual') {
+      return { removed: 0, remaining: this.state.cycles.length, removedCycles: [] };
+    }
+
+    const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
+    let keepSet = null;
+    if (normPolicy === 'keep3') {
+      const terminals = [];
+      for (let idx = 0; idx < this.state.cycles.length; idx++) {
+        const c = this.state.cycles[idx];
+        if (!TERMINAL_STATUSES.has(c.status) || (excluded && excluded.has(c.id))) continue;
+        const ts = Date.parse(c.updatedAt || c.createdAt || '');
+        terminals.push({ id: c.id, ts: Number.isFinite(ts) ? ts : 0, idx });
+      }
+      terminals.sort((a, b) => b.ts - a.ts || a.idx - b.idx);
+      keepSet = new Set(terminals.slice(0, 3).map((t) => t.id));
+    }
+
+    const kept = [];
+    const removed = [];
+
+    for (const c of this.state.cycles) {
+      if (!TERMINAL_STATUSES.has(c.status) || (excluded && excluded.has(c.id))) {
+        kept.push(c);
+        continue;
+      }
+      let shouldRemove = false;
+      if (normPolicy === 'immediate') {
+        shouldRemove = c.status === 'approved' || (Boolean(approvedCycleId) && c.id === approvedCycleId);
+      } else if (normPolicy === '15m') {
+        const ts = Date.parse(c.updatedAt || c.createdAt || '');
+        const ageMs = Number.isFinite(ts) ? nowMs - ts : 0;
+        shouldRemove = ageMs >= 15 * 60 * 1000;
+      } else if (normPolicy === 'keep3') {
+        shouldRemove = !keepSet.has(c.id);
+      }
+
+      if (shouldRemove) removed.push(c);
+      else kept.push(c);
+    }
+
+    if (removed.length > 0) {
+      this.state.cycles = kept;
+      const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+      this._recordCleanedCycles(removed, {
+        nowIso: new Date(safeNowMs).toISOString(),
+        reason: `auto_${normPolicy}`,
+      });
+      this._persist();
+    }
+
+    return { removed: removed.length, remaining: this.state.cycles.length, removedCycles: removed };
+  }
+
+  markCleanedHistoryConversationsDeleted(cycleIdsOrCounts = [], count = 0) {
+    if (!Array.isArray(this.state.cleanedHistory)) return 0;
+    let perCycleCounts = null;
+    if (cycleIdsOrCounts instanceof Map) {
+      perCycleCounts = cycleIdsOrCounts;
+    } else if (cycleIdsOrCounts && typeof cycleIdsOrCounts === 'object' && !Array.isArray(cycleIdsOrCounts)) {
+      perCycleCounts = new Map(Object.entries(cycleIdsOrCounts));
+    } else {
+      const n = Math.max(0, Math.trunc(Number(count) || 0));
+      perCycleCounts = new Map(
+        (Array.isArray(cycleIdsOrCounts) ? cycleIdsOrCounts : [])
+          .map((id) => String(id || ''))
+          .filter(Boolean)
+          .map((id) => [id, n]),
+      );
+    }
+    if (perCycleCounts.size === 0) return 0;
+
+    let updated = 0;
+    for (const entry of this.state.cleanedHistory) {
+      if (!entry || !perCycleCounts.has(entry.id)) continue;
+      const deletedForCycle = Math.max(0, Math.trunc(Number(perCycleCounts.get(entry.id)) || 0));
+      if (deletedForCycle <= 0) continue;
+      entry.ideConversationsDeleted = true;
+      entry.deletedCount = deletedForCycle;
+      updated += 1;
+    }
+    if (updated > 0) {
+      this._persist();
+    }
+    return updated;
   }
 
   createCycle({
@@ -318,6 +449,7 @@ export class OrchestratorStore {
     maxIterations = 3,
     carbonNotes = '',
     autoAnalise,
+    goldQualityMode = undefined,
     verificationProfile = undefined,
     requestedVerificationProfile = undefined,
     promptProfile = 'strict_guided',
@@ -334,6 +466,7 @@ export class OrchestratorStore {
       repoName: path.basename(path.resolve(repo)),
       executorModel,
       ...(autoAnalise !== undefined ? { autoAnalise: Boolean(autoAnalise) } : {}),
+      ...(goldQualityMode !== undefined ? { goldQualityMode: String(goldQualityMode) } : {}),
       verificationProfile: String(verificationProfile || 'headless_core').trim(),
       requestedVerificationProfile: String(requestedVerificationProfile ?? verificationProfile ?? 'auto').trim(),
       promptProfile: String(promptProfile || 'strict_guided').trim(),

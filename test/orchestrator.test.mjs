@@ -40,6 +40,8 @@ import {
   isClaudeTranslationModel,
   isTranslationCycle,
   loadConfig,
+  normalizeAutoCleanPolicy,
+  normalizeGoldQualityMode,
   parsePathList,
   readLsBridge,
   resolveCycleExecutorModel,
@@ -63,6 +65,7 @@ import {
   buildModelDirectiveBlock,
   buildVerificationLoopBlock,
   collectConversationTelemetry,
+  collectCycleConversationIds,
   detectAnaliseGuides,
   evaluateRoundVerification,
   extractRepoEditPathsFromEvent,
@@ -1233,7 +1236,9 @@ test('7. ConversationService remote cancel on timeout/shutdown, anti-duplicate p
       executorModel: 'gemini-4-neon-high',
     });
     executor.startImplementation(cShut.id);
-    await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 60 && !store.getCycle(cShut.id)?.conversationId; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     const shutCid = store.getCycle(cShut.id).conversationId;
     assert.ok(shutCid);
     const shutPromise = executor.shutdown();
@@ -2847,6 +2852,14 @@ test('15. parent conversation waits for active child subagents before settledIdl
       autoAnalise: true,
       maxIterations: 4,
       autoEvidenceGate: false,
+      goldQuality: true,
+      goldQualityMode: 'gold',
+      enableRepoBrain: true,
+      enablePreFlightPack: true,
+      enableVisualQaLoop: true,
+      autoCleanCompleted: true,
+      autoCleanPolicy: 'immediate',
+      deleteCompletedConversations: true,
     });
 
     // _runPostSessionAnalise reads live config.json when cycle.autoAnalise is undefined
@@ -7117,6 +7130,596 @@ test('29. Incremental Repo Brain: indexing, cache hit, manifest invalidation, no
     assert.ok(clippedBlock.length <= 200);
   } finally {
     await exec.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('30. Dynamic Gold Quality modes, feature toggles, agy-toolkit.json fallback, and prompt shaping', async () => {
+  assert.equal(normalizeGoldQualityMode('gold'), 'gold');
+  assert.equal(normalizeGoldQualityMode('ouro'), 'gold');
+  assert.equal(normalizeGoldQualityMode('SOTA'), 'gold');
+  assert.equal(normalizeGoldQualityMode('max'), 'gold');
+  assert.equal(normalizeGoldQualityMode('balanced'), 'balanced');
+  assert.equal(normalizeGoldQualityMode('equilibrado'), 'balanced');
+  assert.equal(normalizeGoldQualityMode('standard'), 'balanced');
+  assert.equal(normalizeGoldQualityMode('prototype'), 'prototype');
+  assert.equal(normalizeGoldQualityMode('protótipo'), 'prototype');
+  assert.equal(normalizeGoldQualityMode('fast'), 'prototype');
+  assert.equal(normalizeGoldQualityMode('off'), 'prototype');
+  assert.equal(normalizeGoldQualityMode('gold', { goldQuality: false }), 'prototype');
+  assert.equal(normalizeGoldQualityMode('balanced', { goldQuality: false }), 'prototype');
+  assert.equal(normalizeGoldQualityMode(undefined), 'gold');
+
+  assert.equal(normalizeAutoCleanPolicy('immediate'), 'immediate');
+  assert.equal(normalizeAutoCleanPolicy('imediato'), 'immediate');
+  assert.equal(normalizeAutoCleanPolicy('on_approve'), 'immediate');
+  assert.equal(normalizeAutoCleanPolicy('15m'), '15m');
+  assert.equal(normalizeAutoCleanPolicy('15min'), '15m');
+  assert.equal(normalizeAutoCleanPolicy('delayed'), '15m');
+  assert.equal(normalizeAutoCleanPolicy('keep3'), 'keep3');
+  assert.equal(normalizeAutoCleanPolicy('last3'), 'keep3');
+  assert.equal(normalizeAutoCleanPolicy('manual'), 'manual');
+  assert.equal(normalizeAutoCleanPolicy('off'), 'manual');
+  assert.equal(normalizeAutoCleanPolicy('immediate', { autoCleanCompleted: false }), 'manual');
+  assert.equal(normalizeAutoCleanPolicy(undefined), 'immediate');
+
+  const tmp = makeTempDir('orch-gold-toggles-');
+  const repo = path.join(tmp, 'Prisma-Player');
+  const dataDir = path.join(tmp, 'data');
+  const cfgPath = path.join(tmp, 'carbon-config.json');
+  const tkDir = path.join(tmp, 'tk-config');
+  const tkPath = path.join(tkDir, 'agy-toolkit.json');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(tkDir, { recursive: true });
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'src.js'), 'export const uiScale = 1;\nexport function renderHud() { return uiScale; }\n', 'utf8');
+
+  const prevCfg = process.env.AGY_ORCHESTRATOR_CONFIG;
+  const prevTkDir = process.env.AGY_TOOLKIT_CONFIG_DIR;
+  const prevAutoClean = process.env.AGY_ORCHESTRATOR_AUTO_CLEAN;
+  delete process.env.AGY_ORCHESTRATOR_AUTO_CLEAN;
+  process.env.AGY_ORCHESTRATOR_CONFIG = cfgPath;
+  process.env.AGY_TOOLKIT_CONFIG_DIR = tkDir;
+
+  try {
+    // 1. Hermetic ignoreConfigFile=true defaults
+    fs.writeFileSync(tkPath, JSON.stringify({ goldQuality: false, goldQualityMode: 'prototype' }), 'utf8');
+    fs.writeFileSync(cfgPath, JSON.stringify({ goldQualityMode: 'balanced', autoCleanCompleted: true }), 'utf8');
+    const hermetic = loadConfig({ allowedRepos: [repo], ignoreConfigFile: true, ignoreLsBridge: true });
+    assert.equal(hermetic.goldQuality, true);
+    assert.equal(hermetic.goldQualityMode, 'gold');
+    assert.equal(hermetic.autoCleanCompleted, false);
+    assert.equal(hermetic.autoCleanPolicy, 'manual');
+    assert.equal(hermetic.enableRepoBrain, true);
+    assert.equal(hermetic.enablePreFlightPack, true);
+    assert.equal(hermetic.enableVisualQaLoop, true);
+    assert.equal(hermetic.deleteCompletedConversations, true);
+
+    // 2. Fallback from agy-toolkit.json when carbon-loop/config.json does not set goldQuality/goldQualityMode
+    fs.writeFileSync(cfgPath, JSON.stringify({}), 'utf8');
+    fs.writeFileSync(tkPath, JSON.stringify({ goldQuality: false }), 'utf8');
+    const fromTkOff = loadConfig({ allowedRepos: [repo], ignoreLsBridge: true });
+    assert.equal(fromTkOff.goldQuality, false);
+    assert.equal(fromTkOff.goldQualityMode, 'prototype');
+    assert.equal(fromTkOff.autoCleanCompleted, true);
+    assert.equal(fromTkOff.autoCleanPolicy, 'immediate');
+
+    fs.writeFileSync(tkPath, JSON.stringify({ goldQualityMode: 'equilibrado' }), 'utf8');
+    const liveFromTkBalanced = resolveLiveCycleDefaults(fromTkOff);
+    assert.equal(liveFromTkBalanced.goldQuality, true);
+    assert.equal(liveFromTkBalanced.goldQualityMode, 'balanced');
+
+    // 3. carbon-loop/config.json overrides agy-toolkit.json
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        goldQuality: true,
+        goldQualityMode: 'gold',
+        enableRepoBrain: false,
+        enablePreFlightPack: false,
+        enableVisualQaLoop: false,
+        autoCleanCompleted: true,
+        autoCleanPolicy: '15min',
+        deleteCompletedConversations: false,
+      }),
+      'utf8',
+    );
+    const liveOverridden = resolveLiveCycleDefaults(fromTkOff);
+    assert.equal(liveOverridden.goldQuality, true);
+    assert.equal(liveOverridden.goldQualityMode, 'gold');
+    assert.equal(liveOverridden.enableRepoBrain, false);
+    assert.equal(liveOverridden.enablePreFlightPack, false);
+    assert.equal(liveOverridden.enableVisualQaLoop, false);
+    assert.equal(liveOverridden.autoCleanCompleted, true);
+    assert.equal(liveOverridden.autoCleanPolicy, '15m');
+    assert.equal(liveOverridden.deleteCompletedConversations, false);
+
+    // 3b. Live-reload toggling false -> true (without paired mode/policy) must NOT stay stuck at prototype/manual
+    fs.writeFileSync(cfgPath, JSON.stringify({ goldQuality: false, autoCleanCompleted: false }), 'utf8');
+    fs.writeFileSync(tkPath, JSON.stringify({}), 'utf8');
+    const startedOffCfg = loadConfig({ allowedRepos: [repo], ignoreLsBridge: true });
+    assert.equal(startedOffCfg.goldQualityMode, 'prototype');
+    assert.equal(startedOffCfg.autoCleanPolicy, 'manual');
+
+    fs.writeFileSync(cfgPath, JSON.stringify({ goldQuality: true, autoCleanCompleted: true }), 'utf8');
+    const toggledBackOn = resolveLiveCycleDefaults(startedOffCfg);
+    assert.equal(toggledBackOn.goldQuality, true);
+    assert.equal(toggledBackOn.goldQualityMode, 'gold');
+    assert.equal(toggledBackOn.autoCleanCompleted, true);
+    assert.equal(toggledBackOn.autoCleanPolicy, 'immediate');
+
+    // Explicit overrides.goldQuality=true must override fileCfg.goldQualityMode='prototype'
+    fs.writeFileSync(cfgPath, JSON.stringify({ goldQualityMode: 'prototype' }), 'utf8');
+    const explicitGoldTrue = loadConfig({ allowedRepos: [repo], goldQuality: true, ignoreLsBridge: true });
+    assert.equal(explicitGoldTrue.goldQuality, true);
+    assert.equal(explicitGoldTrue.goldQualityMode, 'gold');
+
+    // Restore config.json for step 5 below
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        goldQuality: true,
+        goldQualityMode: 'gold',
+        enableRepoBrain: false,
+        enablePreFlightPack: false,
+        enableVisualQaLoop: false,
+        autoCleanCompleted: true,
+        autoCleanPolicy: '15min',
+        deleteCompletedConversations: false,
+      }),
+      'utf8',
+    );
+
+    // 4. Prompt directives across gold / balanced / prototype & toggles
+    assert.equal(buildMaxQualityDirectiveBlock({ mode: 'gold' }), buildMaxQualityDirectiveBlock());
+    const balancedBlock = buildMaxQualityDirectiveBlock({ mode: 'balanced' });
+    assert.match(balancedBlock, /Balanced Engineering Quality Mode/);
+    assert.doesNotMatch(balancedBlock, /Anti-MVP/);
+    assert.equal(buildMaxQualityDirectiveBlock({ mode: 'prototype' }), '');
+
+    const uiCycle = {
+      repo,
+      repoName: 'Prisma-Player',
+      title: 'Tweak HUD overlay in src.js',
+      plan: 'Adjust renderHud in src.js for crisp overlay.',
+      acceptanceCriteria: ['HUD renders cleanly'],
+      executorModel: 'gemini-4-hydrogen-high',
+      requestedVerificationProfile: 'auto',
+      verificationProfile: 'desktop_ui',
+      contextFiles: ['src.js'],
+      rounds: [{ iteration: 1, diffStat: ' src.js | 2 +-', verification: null }],
+    };
+
+    // Prime Repo Brain cache so enableRepoBrain toggle is observable
+    getRepoBrain(repo, { dataDir });
+
+    const goldPrompt = buildImplementPrompt(uiCycle, { autoAnalise: true, goldMode: 'gold', dataDir });
+    assert.match(goldPrompt, /Max-Quality & Optimization Contract/);
+    assert.match(goldPrompt, /Craft, SOTA & Optimization Bar/);
+    assert.match(goldPrompt, /Repo Brain Snapshot/);
+    assert.match(goldPrompt, /Pre-Flight Repository Context/);
+    assert.match(goldPrompt, /profile: desktop_ui/);
+
+    const protoPrompt = buildImplementPrompt(uiCycle, {
+      autoAnalise: true,
+      goldMode: 'prototype',
+      enableRepoBrain: false,
+      enablePreFlightPack: false,
+      enableVisualQaLoop: false,
+      dataDir,
+    });
+    assert.doesNotMatch(protoPrompt, /Max-Quality & Optimization Contract/);
+    assert.doesNotMatch(protoPrompt, /Balanced Engineering Quality Mode/);
+    assert.doesNotMatch(protoPrompt, /Craft, SOTA & Optimization Bar/);
+    assert.match(protoPrompt, /pragmatic correctness & regression check/);
+    assert.doesNotMatch(protoPrompt, /Repo Brain Snapshot/);
+    assert.doesNotMatch(protoPrompt, /Pre-Flight Repository Context/);
+    assert.match(protoPrompt, /profile: headless_core/);
+
+    const explicitVisualProto = buildImplementPrompt(
+      { ...uiCycle, requestedVerificationProfile: 'desktop_ui' },
+      { autoAnalise: false, goldMode: 'balanced', enableVisualQaLoop: false, dataDir },
+    );
+    assert.match(explicitVisualProto, /Balanced Engineering Quality Mode/);
+    assert.match(explicitVisualProto, /profile: desktop_ui/, 'Explicit non-auto verification_profile must not be downgraded');
+
+    const fixNoBrain = buildFixPrompt(
+      uiCycle,
+      { verdict: 'changes_requested', summary: 'Fix HUD', feedback: 'Fix renderHud' },
+      false,
+      { autoAnalise: true, goldMode: 'balanced', enableRepoBrain: false, enableVisualQaLoop: false, dataDir },
+    );
+    assert.match(fixNoBrain, /Balanced Engineering Quality Mode/);
+    assert.match(fixNoBrain, /pragmatic correctness & regression check/);
+    assert.doesNotMatch(fixNoBrain, /Repo Brain Snapshot/);
+    assert.match(fixNoBrain, /profile: headless_core/);
+
+    const analiseGold = buildAnalisePrompt({
+      cycle: uiCycle,
+      branch: 'main',
+      patchPath: path.join(tmp, 'a.patch'),
+      diffStat: ' src.js | 1 +',
+      guides: ['js-ts.md'],
+      uiTouched: false,
+      goldMode: 'gold',
+    });
+    const analiseProto = buildAnalisePrompt({
+      cycle: uiCycle,
+      branch: 'main',
+      patchPath: path.join(tmp, 'a.patch'),
+      diffStat: ' src.js | 1 +',
+      guides: ['js-ts.md'],
+      uiTouched: false,
+      goldMode: 'prototype',
+    });
+    assert.match(analiseGold, /Craft, SOTA & Optimization Bar/);
+    assert.doesNotMatch(analiseProto, /Craft, SOTA & Optimization Bar/);
+    assert.match(analiseProto, /Pragmatic Correctness & Regression Check/);
+
+    // 5. MCP orchestrator_guide + start_cycle integration with live defaults
+    const cfg = loadConfig({ allowedRepos: [repo], executionBackend: 'cli', ignoreLsBridge: true, noAuth: true });
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config: cfg });
+    const mcp = createMcpDispatcher({ config: cfg, store, executor });
+
+    const guide = (await mcp.callTool('orchestrator_guide', {})).structuredContent;
+    assert.equal(guide.gold_quality_mode_default, 'gold');
+    assert.equal(guide.auto_clean_policy_default, '15m');
+
+    const autoVisualDowngraded = (
+      await mcp.callTool('start_cycle', {
+        title: 'Update HUD overlay',
+        repo: 'Prisma-Player',
+        plan: 'Edit HUD layout',
+        auto_start: false,
+      })
+    ).structuredContent;
+    assert.equal(autoVisualDowngraded.verification_profile, 'headless_core');
+
+    const explicitVisualKept = (
+      await mcp.callTool('start_cycle', {
+        title: 'Update HUD overlay explicit',
+        repo: 'Prisma-Player',
+        plan: 'Edit HUD layout',
+        verification_profile: 'desktop_ui',
+        auto_start: false,
+      })
+    ).structuredContent;
+    assert.equal(explicitVisualKept.verification_profile, 'desktop_ui');
+
+    await executor.shutdown();
+  } finally {
+    if (prevCfg === undefined) delete process.env.AGY_ORCHESTRATOR_CONFIG;
+    else process.env.AGY_ORCHESTRATOR_CONFIG = prevCfg;
+    if (prevTkDir === undefined) delete process.env.AGY_TOOLKIT_CONFIG_DIR;
+    else process.env.AGY_TOOLKIT_CONFIG_DIR = prevTkDir;
+    if (prevAutoClean === undefined) delete process.env.AGY_ORCHESTRATOR_AUTO_CLEAN;
+    else process.env.AGY_ORCHESTRATOR_AUTO_CLEAN = prevAutoClean;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCycleConversationIds, and deleteCycleConversations / submit_review auto-clean', async () => {
+  const tmp = makeTempDir('orch-autoclean-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  const actLog = path.join(tmp, 'activity.jsonl');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  const prevAct = process.env.AGY_TOOLKIT_ACTIVITY_LOG;
+  process.env.AGY_TOOLKIT_ACTIVITY_LOG = actLog;
+
+  // Part A: Store pruning policies & cleanedHistory cap/redaction
+  const store = new OrchestratorStore(dataDir);
+  const makeCycle = (title, status, ageMinutes = 0, summary = 'Done') => {
+    const c = store.createCycle({ title, repo, plan: `Plan ${title}`, executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(c.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(c.id, 1, { status: 'completed', response: 'ok' });
+    if (status === 'approved' || status === 'stopped' || status === 'failed') {
+      if (status === 'approved') {
+        store.recordReview(c.id, { verdict: 'approved', summary });
+      } else {
+        store.setCycleStatus(c.id, status);
+      }
+    }
+    const target = store.getCycle(c.id);
+    if (ageMinutes > 0) {
+      target.updatedAt = new Date(Date.now() - ageMinutes * 60 * 1000).toISOString();
+      store._persist();
+    }
+    fs.writeFileSync(path.join(store.cyclesDir, `${c.id}-r1-analise.patch`), 'diff\n', 'utf8');
+    return store.getCycle(c.id);
+  };
+
+  try {
+    const nowMs = Date.now();
+    const cApproved = makeCycle('Approved 1', 'approved', 2, `Fix auth ${'a'.repeat(185)} ghp_1234567890abcdefghij1234567890`);
+    const cStoppedOld = makeCycle('Stopped old', 'stopped', 20);
+    const cFailedNew = makeCycle('Failed new', 'failed', 5);
+    const cActiveOld = makeCycle('Active old', 'awaiting_review', 60);
+
+    // manual removes nothing
+    const manualRes = store.pruneCompletedCycles({ policy: 'manual', nowMs });
+    assert.equal(manualRes.removed, 0);
+    assert.equal(store.state.cycles.length, 4);
+
+    // immediate removes only approved
+    const immRes = store.pruneCompletedCycles({ policy: 'immediate', nowMs, approvedCycleId: cApproved.id });
+    assert.equal(immRes.removed, 1);
+    assert.equal(immRes.removedCycles[0].id, cApproved.id);
+    assert.equal(store.getCycle(cApproved.id), null);
+    assert.ok(!fs.existsSync(path.join(store.cyclesDir, `${cApproved.id}.md`)));
+    assert.ok(!fs.existsSync(path.join(store.cyclesDir, `${cApproved.id}-r1-analise.patch`)));
+    assert.equal(store.state.cleanedTotal, 1);
+    assert.equal(store.state.cleanedHistory.length, 1);
+    assert.doesNotMatch(store.state.cleanedHistory[0].summary, /ghp_1234567890/);
+    assert.match(store.state.cleanedHistory[0].summary, /\[REDACTED\]/);
+
+    // 15m removes terminal >= 15m old (cStoppedOld), keeps terminal < 15m (cFailedNew) and non-terminal (cActiveOld)
+    const d15Res = store.pruneCompletedCycles({ policy: '15m', nowMs });
+    assert.equal(d15Res.removed, 1);
+    assert.equal(d15Res.removedCycles[0].id, cStoppedOld.id);
+    assert.ok(store.getCycle(cFailedNew.id));
+    assert.ok(store.getCycle(cActiveOld.id));
+
+    // keep3 keeps newest 3 terminal cycles by completion order (updatedAt), supporting policy aliases like 'last3'
+    const cCreatedFirstFinishedLast = makeCycle('Created first finished last', 'stopped', 0);
+    const t1 = makeCycle('Term 1', 'approved', 2);
+    const t2 = makeCycle('Term 2', 'stopped', 3);
+    const t3 = makeCycle('Term 3', 'failed', 4);
+    // Completion order newest -> oldest: cCreatedFirstFinishedLast (0m), t1 (2m), t2 (3m), t3 (4m), cFailedNew (5m)
+    const keep3Res = store.pruneCompletedCycles({ policy: 'last3', nowMs });
+    assert.equal(keep3Res.removed, 2);
+    assert.ok(keep3Res.removedCycles.some((c) => c.id === cFailedNew.id));
+    assert.ok(keep3Res.removedCycles.some((c) => c.id === t3.id));
+    assert.ok(store.getCycle(cCreatedFirstFinishedLast.id), 'keep3 must keep newest-completed cycle even if created earlier');
+    assert.ok(store.getCycle(t2.id));
+    assert.ok(store.getCycle(t1.id));
+    assert.ok(store.getCycle(cActiveOld.id));
+
+    // Verify cap of 25 entries in cleanedHistory and persistence across reload
+    for (let i = 0; i < 26; i++) {
+      const bulk = makeCycle(`Bulk ${i}`, 'approved', 0);
+      store.pruneCompletedCycles({ policy: 'immediate', nowMs, approvedCycleId: bulk.id });
+    }
+    assert.equal(store.state.cleanedHistory.length, 25);
+    assert.ok(store.state.cleanedTotal >= 29);
+
+    const reloadedStore = new OrchestratorStore(dataDir);
+    assert.equal(reloadedStore.state.cleanedHistory.length, 25);
+    assert.equal(reloadedStore.state.cleanedTotal, store.state.cleanedTotal);
+
+    // clearTerminalCycles returns removedCycles
+    const clearedRes = store.clearTerminalCycles();
+    assert.equal(clearedRes.removed, 2, 't1 (approved) was pruned by immediate; t2 (stopped) + t3 (failed) remain');
+    assert.equal(clearedRes.removedCycles.length, 2);
+    assert.equal(store.state.cycles.length, 1);
+    assert.equal(store.state.cycles[0].id, cActiveOld.id);
+
+    // Part B: collectCycleConversationIds + deleteCycleConversations + submit_review auto-clean on mock LS
+    const deletedRequests = [];
+    let liveParentPolls = 0;
+    const mockLs = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      if (req.url === '/product.v1.ConversationService/DeleteConversation') {
+        deletedRequests.push(body.conversationId);
+        if (body.conversationId === 'conv_missing_404') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not found' }));
+          return;
+        }
+        if (body.conversationId === 'conv_err_500') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'internal error' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        liveParentPolls = 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { id: 'conv_live_parent', state: { runState: 'RUN_STATE_RUNNING' } } }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        if (body.conversationId === 'conv_live_parent') {
+          liveParentPolls += 1;
+          const runState = liveParentPolls === 1 ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE';
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: body.conversationId, state: { runState, summary: 'Done' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: body.conversationId, state: { runState: 'RUN_STATE_IDLE', summary: 'Done' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockLs.listen(0, '127.0.0.1', r));
+    const lsPort = mockLs.address().port;
+
+    const liveDataDir = path.join(tmp, 'live-data');
+    const liveCfg = loadConfig({
+      allowedRepos: [repo],
+      host: '127.0.0.1',
+      port: 0,
+      noAuth: true,
+      executionBackend: 'conversation',
+      lsAddress: `127.0.0.1:${lsPort}`,
+      csrfToken: 'tok_clean',
+      brainDir,
+      autoAnalise: false,
+      autoEvidenceGate: false,
+      autoCleanCompleted: true,
+      autoCleanPolicy: 'immediate',
+      deleteCompletedConversations: true,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+      pollIntervalMs: 40,
+      idleTimeoutSec: 0.2,
+    });
+    const liveStore = new OrchestratorStore(liveDataDir);
+    const liveExecutor = new LoopExecutor({ store: liveStore, config: liveCfg });
+    const mcp = createMcpDispatcher({ config: liveCfg, store: liveStore, executor: liveExecutor });
+
+    try {
+      // Create brain subagent descriptors for conv_parent_a and conv_live_parent
+      const writeSubDesc = (parentId, subId) => {
+        const subDir = path.join(brainDir, parentId, '.system_generated', 'subagents');
+        fs.mkdirSync(subDir, { recursive: true });
+        fs.writeFileSync(path.join(subDir, `${subId}.json`), JSON.stringify({ conversationId: subId }), 'utf8');
+      };
+      writeSubDesc('conv_parent_a', 'conv_sub_from_fs');
+      writeSubDesc('conv_live_parent', 'conv_live_sub_fs');
+
+      const syntheticCycle = {
+        id: 'cyc_synthetic',
+        repo,
+        conversationId: 'conv_parent_a',
+        conversationIds: ['conv_parent_a', 'conv_missing_404', '.', '..'],
+        rounds: [
+          {
+            iteration: 1,
+            conversationId: 'conv_parent_a',
+            analise: {
+              conversationId: 'conv_analise_1',
+              subagentConversationId: 'conv_analise_sub_1',
+              fixConversationId: 'conv_analise_fix_1',
+            },
+            verification: { visualSubagentId: 'conv_vis_1' },
+          },
+        ],
+      };
+      const collected = collectCycleConversationIds(syntheticCycle, brainDir);
+      assert.deepEqual(collected, [
+        'conv_parent_a',
+        'conv_missing_404',
+        'conv_analise_1',
+        'conv_analise_sub_1',
+        'conv_analise_fix_1',
+        'conv_vis_1',
+        'conv_sub_from_fs',
+      ]);
+
+      // Create an active non-terminal cycle sharing 'conv_protected' + draining activeRun with child subagent
+      const activeCycle = liveStore.createCycle({
+        title: 'Active cycle',
+        repo,
+        plan: 'Keep running',
+        executorModel: 'gemini-4-hydrogen-high',
+      });
+      liveStore.beginRound(activeCycle.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+      liveStore.setConversationId(activeCycle.id, 'conv_protected', 1);
+
+      writeSubDesc('conv_draining_parent', 'conv_draining_sub');
+      liveExecutor.activeRuns.set('cyc_draining', { conversationId: 'conv_draining_parent' });
+
+      liveExecutor._markLingering(liveExecutor._repoKey(repo), 'conv_parent_a');
+      liveExecutor._markLingering(liveExecutor._repoKey(repo), 'conv_err_500');
+      const delRes = await liveExecutor.deleteCycleConversations([
+        {
+          ...syntheticCycle,
+          conversationIds: [...syntheticCycle.conversationIds, 'conv_protected', 'conv_draining_sub', 'conv_err_500'],
+        },
+        {
+          id: 'cyc_err_only',
+          repo,
+          conversationId: 'conv_err_500',
+          rounds: [],
+        },
+      ]);
+      assert.ok(!deletedRequests.includes('conv_protected'), 'Active cycle conversation must NEVER be deleted');
+      assert.ok(!deletedRequests.includes('conv_draining_sub'), 'Draining activeRun subagent must NEVER be deleted');
+      assert.ok(deletedRequests.includes('conv_parent_a'));
+      assert.ok(deletedRequests.includes('conv_missing_404'));
+      assert.ok(deletedRequests.includes('conv_analise_fix_1'));
+      assert.ok(deletedRequests.includes('conv_sub_from_fs'));
+      assert.ok(deletedRequests.includes('conv_vis_1'));
+      assert.equal(delRes.attempted, 8);
+      assert.equal(delRes.deleted, 7, '404 counts as deleted while 500 error is ignored gracefully');
+      assert.equal(delRes.deletedByCycle.cyc_synthetic, 7);
+      assert.equal(delRes.deletedByCycle.cyc_err_only, undefined);
+      const remainingLingering = liveExecutor.lingeringConversations.get(liveExecutor._repoKey(repo));
+      assert.ok(remainingLingering?.has('conv_err_500'), 'Failed 500 delete must NOT clear lingering lock');
+      assert.ok(!remainingLingering?.has('conv_parent_a'), 'Confirmed delete must clear lingering lock');
+      liveExecutor.activeRuns.delete('cyc_draining');
+      liveExecutor._clearLingering(liveExecutor._repoKey(repo), 'conv_err_500');
+
+      // Stop the synthetic active cycle so repo lock / list is clean, then test submit_review auto-clean end-to-end
+      liveExecutor.applyControl(activeCycle.id, 'stop');
+      liveExecutor.applyControl(activeCycle.id, 'clear');
+
+      deletedRequests.length = 0;
+      const started = (
+        await mcp.callTool('start_cycle', {
+          title: 'Auto-clean submit_review test',
+          repo: 'repo',
+          plan: 'Run and approve',
+          executor: 'hydrogen-high',
+        })
+      ).structuredContent;
+      const polled = (await mcp.callTool('poll_cycle', { cycle_id: started.cycle_id, wait_seconds: 10 })).structuredContent;
+      assert.equal(polled.status, 'awaiting_review');
+
+      const revOut = (
+        await mcp.callTool('submit_review', {
+          cycle_id: started.cycle_id,
+          verdict: 'approved',
+          summary: 'All clean',
+        })
+      ).structuredContent;
+
+      assert.equal(revOut.status, 'approved');
+      assert.equal(revOut.iteration, 1);
+      assert.equal(revOut.max_iterations, 3);
+      assert.equal(revOut.auto_cleaned, true);
+      assert.match(revOut.next_action, /Cycle approved and complete/);
+      assert.equal(liveStore.getCycle(started.cycle_id), null, 'Immediate auto-clean must prune approved cycle');
+      assert.ok(deletedRequests.includes('conv_live_parent'));
+      assert.ok(deletedRequests.includes('conv_live_sub_fs'));
+      const histEntry = liveStore.state.cleanedHistory.find((h) => h.id === started.cycle_id);
+      assert.ok(histEntry);
+      assert.equal(histEntry.ideConversationsDeleted, true);
+      assert.equal(histEntry.deletedCount, 2);
+      const actLines = fs.readFileSync(actLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.ok(actLines.some((e) => e.action === 'carbon_auto_clean'));
+
+      // applyControl('', 'clear') also triggers deleteCycleConversations when deleteCompletedConversations !== false
+      deletedRequests.length = 0;
+      const toClear = liveStore.createCycle({
+        title: 'Manual clear conv deletion',
+        repo,
+        plan: 'Clear me',
+        executorModel: 'gemini-4-hydrogen-high',
+      });
+      liveStore.beginRound(toClear.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+      liveStore.setConversationId(toClear.id, 'conv_manual_clear_1', 1);
+      liveStore.finishRound(toClear.id, 1, { status: 'stopped', error: 'Stopped' });
+      const ctrlRes = liveExecutor.applyControl('', 'clear');
+      assert.equal(ctrlRes.ok, true);
+      assert.equal(ctrlRes.removed, 1);
+      // Wait briefly for fire-and-forget deleteCycleConversations in applyControl('clear')
+      for (let i = 0; i < 20 && !deletedRequests.includes('conv_manual_clear_1'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(deletedRequests.includes('conv_manual_clear_1'));
+    } finally {
+      await liveExecutor.shutdown();
+      await new Promise((r) => mockLs.close(r));
+    }
+  } finally {
+    if (prevAct === undefined) delete process.env.AGY_TOOLKIT_ACTIVITY_LOG;
+    else process.env.AGY_TOOLKIT_ACTIVITY_LOG = prevAct;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

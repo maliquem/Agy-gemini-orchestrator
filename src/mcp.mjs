@@ -513,6 +513,8 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             executor_aliases: PARETO_EXECUTOR_ALIASES,
             auto_analise_default: liveDefaults.autoAnalise,
             auto_evidence_gate_default: liveDefaults.autoEvidenceGate,
+            gold_quality_mode_default: liveDefaults.goldQualityMode,
+            auto_clean_policy_default: liveDefaults.autoCleanPolicy,
             max_iterations_default: liveDefaults.maxIterations,
             allowed_repos: repos,
             recent_cycles: recent,
@@ -602,7 +604,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
 
           const autoAnalise = args.run_analise === undefined ? liveDefaults.autoAnalise : Boolean(args.run_analise);
           const requestedVerificationProfile = args.verification_profile || 'auto';
-          const verificationProfile = resolveVerificationProfile({
+          let verificationProfile = resolveVerificationProfile({
             verificationProfile: requestedVerificationProfile,
             repo,
             repoName: path.basename(repo),
@@ -610,6 +612,13 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             plan,
             acceptanceCriteria: args.acceptance_criteria,
           });
+          if (
+            !liveDefaults.enableVisualQaLoop &&
+            String(requestedVerificationProfile).trim().toLowerCase() === 'auto' &&
+            verificationProfile !== 'headless_core'
+          ) {
+            verificationProfile = 'headless_core';
+          }
           const promptProfile = resolvePromptProfile(executorModel, { title, plan }).mode;
           const enforceEvidenceGate =
             args.enforce_evidence_gate === undefined
@@ -733,7 +742,14 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             fixLaunch = executor.startFix(cycleId, latest.review);
           }
 
-          const finalCycle = store.getCycle(cycleId);
+          const finalCycle = { ...store.getCycle(cycleId) };
+          if (finalCycle.status === 'approved') {
+            try {
+              await executor.autoCleanCompletedCycles({ approvedCycleId: cycleId });
+            } catch {
+              // best-effort auto-clean
+            }
+          }
           return okJson({
             cycle_id: cycleId,
             status: finalCycle.status,
@@ -741,6 +757,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             max_iterations: finalCycle.maxIterations,
             fix_dispatched: Boolean(fixLaunch?.started),
             fix_reason: fixLaunch && !fixLaunch.started ? fixLaunch.reason : undefined,
+            auto_cleaned: finalCycle.status === 'approved' ? Boolean(!store.getCycle(cycleId)) : false,
             next_action: fixLaunch?.started
               ? 'Fix round dispatched to Neon/Helium. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.'
               : finalCycle.status === 'approved'

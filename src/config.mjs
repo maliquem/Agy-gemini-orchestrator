@@ -737,10 +737,99 @@ function resolveDynamicRepos({ fileCfg, homeDir, configRepoRoots, excludedRepos 
   );
 }
 
+export function normalizeGoldQualityMode(raw, { goldQuality = true } = {}) {
+  if (goldQuality === false) return 'prototype';
+  const s = String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (s === 'gold' || s === 'ouro' || s === 'sota' || s === 'max') return 'gold';
+  if (s === 'balanced' || s === 'equilibrado' || s === 'standard') return 'balanced';
+  if (s === 'prototype' || s === 'prototipo' || s === 'fast' || s === 'off') return 'prototype';
+  return 'gold';
+}
+
+export function normalizeAutoCleanPolicy(raw, { autoCleanCompleted = true } = {}) {
+  if (autoCleanCompleted === false) return 'manual';
+  const s = String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (s === 'immediate' || s === 'imediato' || s === 'on_approve') return 'immediate';
+  if (s === '15m' || s === '15min' || s === 'delayed') return '15m';
+  if (s === 'keep3' || s === 'last3') return 'keep3';
+  if (s === 'manual' || s === 'off') return 'manual';
+  return 'immediate';
+}
+
+export function getToolkitConfigPath(homeDir = os.homedir()) {
+  if (process.env.AGY_TOOLKIT_CONFIG_DIR) {
+    return path.join(path.resolve(process.env.AGY_TOOLKIT_CONFIG_DIR), 'agy-toolkit.json');
+  }
+  return path.join(path.resolve(homeDir || os.homedir()), '.gemini', 'config', 'agy-toolkit.json');
+}
+
+function readToolkitConfigFile(ignoreConfigFile = false, homeDir = os.homedir()) {
+  if (ignoreConfigFile === true) return {};
+  const cfgPath = getToolkitConfigPath(homeDir);
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8')));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // keep defaults if unreadable
+  }
+  return {};
+}
+
+function hasNonEmptyString(val) {
+  return val !== undefined && val !== null && String(val).trim() !== '';
+}
+
+function resolveGoldQualitySettings({ overrides = {}, fileCfg = {}, toolkitCfg = {}, ignoreConfigFile = false } = {}) {
+  const envBool = parseBoolOption(process.env.AGY_ORCHESTRATOR_GOLD_QUALITY);
+  const envMode = process.env.AGY_ORCHESTRATOR_GOLD_QUALITY_MODE;
+  const ovrBool = parseBoolOption(overrides.goldQuality);
+  const ovrMode = hasNonEmptyString(overrides.goldQualityMode) ? overrides.goldQualityMode : undefined;
+  const fileBool = parseBoolOption(fileCfg.goldQuality);
+  const fileMode = hasNonEmptyString(fileCfg.goldQualityMode) ? fileCfg.goldQualityMode : undefined;
+  const tkBool = ignoreConfigFile === true ? undefined : parseBoolOption(toolkitCfg.goldQuality);
+  const tkMode = ignoreConfigFile === true || !hasNonEmptyString(toolkitCfg.goldQualityMode) ? undefined : toolkitCfg.goldQualityMode;
+
+  const explicitGoldQuality = ovrBool !== undefined || envBool !== undefined;
+  const explicitGoldQualityMode = ovrMode !== undefined || hasNonEmptyString(envMode);
+
+  let goldQuality;
+  if (ovrBool !== undefined) goldQuality = ovrBool;
+  else if (envBool !== undefined) goldQuality = envBool;
+  else if (ovrMode !== undefined || hasNonEmptyString(envMode)) goldQuality = true;
+  else if (fileBool !== undefined) goldQuality = fileBool;
+  else if (fileMode !== undefined) goldQuality = true;
+  else if (tkBool !== undefined) goldQuality = tkBool;
+  else goldQuality = true;
+
+  let rawMode;
+  if (ovrMode !== undefined) rawMode = ovrMode;
+  else if (hasNonEmptyString(envMode)) rawMode = envMode;
+  else if (explicitGoldQuality) rawMode = undefined;
+  else if (fileMode !== undefined) rawMode = fileMode;
+  else if (fileBool === undefined && tkMode !== undefined) rawMode = tkMode;
+  else rawMode = undefined;
+
+  const goldQualityMode = normalizeGoldQualityMode(rawMode, { goldQuality });
+  return { goldQuality, goldQualityMode, explicitGoldQuality, explicitGoldQualityMode };
+}
+
 export function loadConfig(overrides = {}) {
   const homeDir = overrides.homeDir ? path.resolve(overrides.homeDir) : os.homedir();
   const repoRoots = parsePathList(overrides.repoRoots);
-  const fileCfg = readConfigFile(overrides.ignoreConfigFile === true);
+  const ignoreConfigFile = overrides.ignoreConfigFile === true;
+  const fileCfg = readConfigFile(ignoreConfigFile);
+  const toolkitCfg = readToolkitConfigFile(ignoreConfigFile, homeDir);
 
   const envRepos = parsePathList(process.env.AGY_ORCHESTRATOR_REPOS);
 
@@ -864,7 +953,62 @@ export function loadConfig(overrides = {}) {
     parseBoolOption(overrides.autoEvidenceGate) ??
     parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_EVIDENCE_GATE) ??
     parseBoolOption(fileCfg.autoEvidenceGate) ??
-    (overrides.ignoreConfigFile === true ? false : true);
+    (ignoreConfigFile ? false : true);
+  const {
+    goldQuality,
+    goldQualityMode,
+    explicitGoldQuality,
+    explicitGoldQualityMode,
+  } = resolveGoldQualitySettings({ overrides, fileCfg, toolkitCfg, ignoreConfigFile });
+  const explicitEnableRepoBrain =
+    parseBoolOption(overrides.enableRepoBrain) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_ENABLE_REPO_BRAIN) !== undefined;
+  const enableRepoBrain =
+    parseBoolOption(overrides.enableRepoBrain) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_ENABLE_REPO_BRAIN) ??
+    parseBoolOption(fileCfg.enableRepoBrain) ??
+    true;
+  const explicitEnablePreFlightPack =
+    parseBoolOption(overrides.enablePreFlightPack) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_ENABLE_PREFLIGHT_PACK) !== undefined;
+  const enablePreFlightPack =
+    parseBoolOption(overrides.enablePreFlightPack) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_ENABLE_PREFLIGHT_PACK) ??
+    parseBoolOption(fileCfg.enablePreFlightPack) ??
+    true;
+  const explicitEnableVisualQaLoop =
+    parseBoolOption(overrides.enableVisualQaLoop) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_ENABLE_VISUAL_QA) !== undefined;
+  const enableVisualQaLoop =
+    parseBoolOption(overrides.enableVisualQaLoop) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_ENABLE_VISUAL_QA) ??
+    parseBoolOption(fileCfg.enableVisualQaLoop) ??
+    true;
+  const explicitAutoCleanCompleted =
+    parseBoolOption(overrides.autoCleanCompleted) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_CLEAN) !== undefined;
+  const autoCleanCompleted =
+    parseBoolOption(overrides.autoCleanCompleted) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_AUTO_CLEAN) ??
+    parseBoolOption(fileCfg.autoCleanCompleted) ??
+    (ignoreConfigFile ? false : true);
+  const explicitAutoCleanPolicy =
+    hasNonEmptyString(overrides.autoCleanPolicy) ||
+    hasNonEmptyString(process.env.AGY_ORCHESTRATOR_AUTO_CLEAN_POLICY);
+  const autoCleanPolicy = normalizeAutoCleanPolicy(
+    overrides.autoCleanPolicy ??
+      process.env.AGY_ORCHESTRATOR_AUTO_CLEAN_POLICY ??
+      fileCfg.autoCleanPolicy,
+    { autoCleanCompleted },
+  );
+  const explicitDeleteCompletedConversations =
+    parseBoolOption(overrides.deleteCompletedConversations) !== undefined ||
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_DELETE_CONVERSATIONS) !== undefined;
+  const deleteCompletedConversations =
+    parseBoolOption(overrides.deleteCompletedConversations) ??
+    parseBoolOption(process.env.AGY_ORCHESTRATOR_DELETE_CONVERSATIONS) ??
+    parseBoolOption(fileCfg.deleteCompletedConversations) ??
+    true;
   const syncModelRouter =
     parseBoolOption(overrides.syncModelRouter) ??
     parseBoolOption(process.env.AGY_ORCHESTRATOR_SYNC_MODEL_ROUTER) ??
@@ -945,6 +1089,22 @@ export function loadConfig(overrides = {}) {
     autoAnalise,
     autoEvidenceGate,
     explicitAutoEvidenceGate,
+    goldQuality,
+    goldQualityMode,
+    explicitGoldQuality,
+    explicitGoldQualityMode,
+    enableRepoBrain,
+    explicitEnableRepoBrain,
+    enablePreFlightPack,
+    explicitEnablePreFlightPack,
+    enableVisualQaLoop,
+    explicitEnableVisualQaLoop,
+    autoCleanCompleted,
+    explicitAutoCleanCompleted,
+    autoCleanPolicy,
+    explicitAutoCleanPolicy,
+    deleteCompletedConversations,
+    explicitDeleteCompletedConversations,
     syncModelRouter,
     modelRouterConfigPath,
     ignoreConfigFile: overrides.ignoreConfigFile === true,
@@ -1000,17 +1160,70 @@ export function resolveLiveAllowedRepos(config = {}) {
 }
 
 export function resolveLiveCycleDefaults(config = {}) {
+  const ignoreConfigFile = config.ignoreConfigFile === true;
+  const fromLoadConfig = Object.prototype.hasOwnProperty.call(config, 'explicitGoldQuality');
   let defaultExecutor = config.defaultExecutor || 'auto';
   let autoAnalise = config.autoAnalise !== undefined ? Boolean(config.autoAnalise) : true;
   let maxIterations = Number.isInteger(config.maxIterations) ? config.maxIterations : 3;
   let autoEvidenceGate =
     config.autoEvidenceGate !== undefined
       ? Boolean(config.autoEvidenceGate)
-      : config.ignoreConfigFile === true
+      : ignoreConfigFile
         ? false
         : true;
+  let goldQuality =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitGoldQuality
+      ? true
+      : config.goldQuality !== undefined
+        ? Boolean(config.goldQuality)
+        : true;
+  let rawGoldMode =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitGoldQualityMode
+      ? undefined
+      : hasNonEmptyString(config.goldQualityMode)
+        ? config.goldQualityMode
+        : undefined;
+  let enableRepoBrain =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitEnableRepoBrain
+      ? true
+      : config.enableRepoBrain !== undefined
+        ? Boolean(config.enableRepoBrain)
+        : true;
+  let enablePreFlightPack =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitEnablePreFlightPack
+      ? true
+      : config.enablePreFlightPack !== undefined
+        ? Boolean(config.enablePreFlightPack)
+        : true;
+  let enableVisualQaLoop =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitEnableVisualQaLoop
+      ? true
+      : config.enableVisualQaLoop !== undefined
+        ? Boolean(config.enableVisualQaLoop)
+        : true;
+  let autoCleanCompleted =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitAutoCleanCompleted
+      ? true
+      : config.autoCleanCompleted !== undefined
+        ? Boolean(config.autoCleanCompleted)
+        : ignoreConfigFile
+          ? false
+          : true;
+  let rawAutoCleanPolicy =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitAutoCleanPolicy
+      ? undefined
+      : hasNonEmptyString(config.autoCleanPolicy)
+        ? config.autoCleanPolicy
+        : undefined;
+  let deleteCompletedConversations =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitDeleteCompletedConversations
+      ? true
+      : config.deleteCompletedConversations !== undefined
+        ? Boolean(config.deleteCompletedConversations)
+        : true;
 
-  const fileCfg = readConfigFile(config.ignoreConfigFile === true);
+  const fileCfg = readConfigFile(ignoreConfigFile);
+  const toolkitCfg = readToolkitConfigFile(ignoreConfigFile, config.homeDir || os.homedir());
 
   if (!config.explicitDefaultExecutor && fileCfg.defaultExecutor) {
     try {
@@ -1041,5 +1254,68 @@ export function resolveLiveCycleDefaults(config = {}) {
     }
   }
 
-  return { defaultExecutor, autoAnalise, maxIterations, autoEvidenceGate };
+  const fileGoldBool = parseBoolOption(fileCfg.goldQuality);
+  const fileGoldMode = hasNonEmptyString(fileCfg.goldQualityMode) ? fileCfg.goldQualityMode : undefined;
+  const tkGoldBool = parseBoolOption(toolkitCfg.goldQuality);
+  const tkGoldMode = hasNonEmptyString(toolkitCfg.goldQualityMode) ? toolkitCfg.goldQualityMode : undefined;
+
+  if (!config.explicitGoldQuality) {
+    if (fileGoldBool !== undefined) goldQuality = fileGoldBool;
+    else if (fileGoldMode !== undefined) goldQuality = true;
+    else if (tkGoldBool !== undefined) goldQuality = tkGoldBool;
+    else if (tkGoldMode !== undefined) goldQuality = true;
+  }
+
+  if (!config.explicitGoldQualityMode && !config.explicitGoldQuality) {
+    if (fileGoldMode !== undefined) rawGoldMode = fileGoldMode;
+    else if (fileGoldBool === undefined && tkGoldMode !== undefined) rawGoldMode = tkGoldMode;
+  }
+
+  const goldQualityMode = normalizeGoldQualityMode(rawGoldMode, { goldQuality });
+
+  if (!config.explicitEnableRepoBrain) {
+    const parsed = parseBoolOption(fileCfg.enableRepoBrain);
+    if (parsed !== undefined) enableRepoBrain = parsed;
+  }
+
+  if (!config.explicitEnablePreFlightPack) {
+    const parsed = parseBoolOption(fileCfg.enablePreFlightPack);
+    if (parsed !== undefined) enablePreFlightPack = parsed;
+  }
+
+  if (!config.explicitEnableVisualQaLoop) {
+    const parsed = parseBoolOption(fileCfg.enableVisualQaLoop);
+    if (parsed !== undefined) enableVisualQaLoop = parsed;
+  }
+
+  if (!config.explicitAutoCleanCompleted) {
+    const parsed = parseBoolOption(fileCfg.autoCleanCompleted);
+    if (parsed !== undefined) autoCleanCompleted = parsed;
+  }
+
+  if (!config.explicitAutoCleanPolicy && hasNonEmptyString(fileCfg.autoCleanPolicy)) {
+    rawAutoCleanPolicy = fileCfg.autoCleanPolicy;
+  }
+
+  const autoCleanPolicy = normalizeAutoCleanPolicy(rawAutoCleanPolicy, { autoCleanCompleted });
+
+  if (!config.explicitDeleteCompletedConversations) {
+    const parsed = parseBoolOption(fileCfg.deleteCompletedConversations);
+    if (parsed !== undefined) deleteCompletedConversations = parsed;
+  }
+
+  return {
+    defaultExecutor,
+    autoAnalise,
+    maxIterations,
+    autoEvidenceGate,
+    goldQuality,
+    goldQualityMode,
+    enableRepoBrain,
+    enablePreFlightPack,
+    enableVisualQaLoop,
+    autoCleanCompleted,
+    autoCleanPolicy,
+    deleteCompletedConversations,
+  };
 }
