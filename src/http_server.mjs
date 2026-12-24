@@ -271,12 +271,15 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
 
       const isGetOrHead = req.method === 'GET' || req.method === 'HEAD';
 
-      // Health check
+      // Health check (O(1) non-blocking: uses live-refreshed config.allowedRepos instead of scanning disk on every probe)
       if (isGetOrHead && (pathname === '/healthz' || pathname === '/health')) {
+        const repoCount = Array.isArray(config.allowedRepos)
+          ? config.allowedRepos.length
+          : resolveLiveAllowedRepos(config).length;
         return sendJson(res, 200, {
           ok: true,
           service: 'agy-gemini-orchestrator',
-          allowedRepos: resolveLiveAllowedRepos(config).length,
+          allowedRepos: repoCount,
           activeCycles: executor.activeRuns.size,
         });
       }
