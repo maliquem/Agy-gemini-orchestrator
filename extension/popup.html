@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AGY Carbon Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="AGY" class="brand-icon" width="22" height="22" />
+        <div class="brand-copy">
+          <div class="brand-title">AGY Carbon Bridge</div>
+          <div class="brand-sub" id="server-meta">Conectando ao loopback...</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="status-pill" id="conn-pill">
+          <span class="status-dot" id="conn-dot"></span>
+          <span id="conn-text">Offline</span>
+        </span>
+        <button type="button" class="icon-btn" id="btn-theme" title="Alternar tema Obsidian / Studio Light" aria-label="Alternar tema">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-sidepanel" title="Abrir no Painel Lateral" aria-label="Abrir Painel Lateral">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <path d="M15 3v18"></path>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-refresh" title="Atualizar status" aria-label="Atualizar">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <path d="M21 3v6h-6"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="alert-banner hidden" id="bridge-alert"></div>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="esteira" role="tab">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 12h6l3-7 4 14 3-7h2"></path>
+        </svg>
+        <span>Esteira</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="chats" role="tab">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+        </svg>
+        <span>Chats</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="gitdrive" role="tab">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="18" cy="18" r="3"></circle>
+          <circle cx="6" cy="6" r="3"></circle>
+          <path d="M13 6h3a2 2 0 0 1 2 2v7"></path>
+          <line x1="6" y1="9" x2="6" y2="21"></line>
+        </svg>
+        <span>Git &amp; Drive</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="diagnostico" role="tab">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+        </svg>
+        <span>Diagnóstico</span>
+      </button>
+    </nav>
+
+    <main class="panels">
+      <!-- TAB 1: ESTEIRA -->
+      <section class="panel active" id="tab-esteira">
+        <div class="card hero-card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">Conversa Gemini Ativa</div>
+              <div class="mono-id" id="active-chat-id">Nenhuma aba do Gemini</div>
+            </div>
+            <label class="switch-wrap" title="Ativar esteira contínua automática neste chat">
+              <input type="checkbox" id="toggle-continuous" />
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+              <span class="switch-label">Modo Contínuo</span>
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label class="field-label" for="select-bound-repo">Repositório vinculado</label>
+            <select id="select-bound-repo" class="select-input">
+              <option value="">— Selecionar repositório —</option>
+            </select>
+          </div>
+
+          <div class="toggles-grid">
+            <label class="chip-toggle"><input type="checkbox" id="chk-reconnect" /><span>Auto-Reconectar</span></label>
+            <label class="chip-toggle"><input type="checkbox" id="chk-testgate" /><span>Test Gate</span></label>
+            <label class="chip-toggle"><input type="checkbox" id="chk-commit" /><span>Commit</span></label>
+            <label class="chip-toggle"><input type="checkbox" id="chk-merge" /><span>Merge</span></label>
+            <label class="chip-toggle"><input type="checkbox" id="chk-push" /><span>Push</span></label>
+            <label class="chip-toggle"><input type="checkbox" id="chk-drive" /><span>Drive Backup</span></label>
+          </div>
+
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-run-pipeline">Executar Esteira Agora</button>
+            <button type="button" class="btn" id="btn-reconnect-now">Reconectar Carbon</button>
+          </div>
+          <div class="inline-feedback hidden" id="esteira-feedback"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Ciclos Ativos do Orchestrator</div>
+            <span class="badge tabular" id="active-cycles-count">0</span>
+          </div>
+          <div id="active-cycles-list" class="list-stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Ciclos Recentes</div>
+            <span class="badge tabular" id="recent-cycles-count">0</span>
+          </div>
+          <div id="recent-cycles-list" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: CHATS -->
+      <section class="panel" id="tab-chats">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Chats Gemini Vinculados</div>
+            <span class="badge tabular" id="saved-chats-count">0</span>
+          </div>
+          <div id="saved-chats-list" class="list-stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Configuração Avançada do Chat Ativo</div>
+          <div class="field-row">
+            <label class="field-label" for="input-chat-label">Apelido do chat</label>
+            <input type="text" id="input-chat-label" class="text-input" placeholder="Ex.: Roadmap BoF4 / VWF" />
+          </div>
+          <div class="field-row two-col">
+            <div>
+              <label class="field-label" for="input-chat-stall">Timeout stall (s)</label>
+              <input type="number" id="input-chat-stall" class="text-input tabular" min="10" max="600" value="35" />
+            </div>
+            <div>
+              <label class="field-label" for="input-chat-merge-branch">Branch de merge</label>
+              <input type="text" id="input-chat-merge-branch" class="text-input" placeholder="auto" value="auto" />
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="input-chat-template">Template customizado de avanço (opcional)</label>
+            <textarea id="input-chat-template" class="textarea-input" rows="2" placeholder="Use {completedPhase}, {nextPhase}, {pipelineSummary}"></textarea>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-save-chat-adv">Salvar Preferências do Chat</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: GIT & DRIVE -->
+      <section class="panel" id="tab-gitdrive">
+        <div class="card">
+          <div class="card-title">Execução Manual (Git &amp; Drive)</div>
+          <div class="field-row">
+            <label class="field-label" for="select-manual-repo">Repositório alvo</label>
+            <select id="select-manual-repo" class="select-input"></select>
+          </div>
+          <div class="field-row two-col">
+            <div>
+              <label class="field-label" for="input-phase-label">Rótulo da fase</label>
+              <input type="text" id="input-phase-label" class="text-input" value="Fase concluída" />
+            </div>
+            <div>
+              <label class="field-label" for="input-commit-msg">Commit (opcional)</label>
+              <input type="text" id="input-commit-msg" class="text-input" placeholder="chore(carbon): ..." />
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-manual-git">Executar Git Pipeline</button>
+            <button type="button" class="btn" id="btn-manual-drive">Backup Drive Agora</button>
+          </div>
+          <div class="inline-feedback hidden" id="manual-feedback"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Configuração Global do Companion (<code>/bridge/config</code>)</div>
+          <div class="field-row">
+            <label class="field-label" for="input-drive-root">Pasta destino Google Drive</label>
+            <input type="text" id="input-drive-root" class="text-input" placeholder="G:\Meu Drive\AGY-Carbon-Backups" />
+            <div class="chips-row" id="drive-candidates-row"></div>
+          </div>
+          <div class="field-row two-col">
+            <div>
+              <label class="field-label" for="input-default-branch">Branch merge padrão</label>
+              <input type="text" id="input-default-branch" class="text-input" value="auto" />
+            </div>
+            <div>
+              <label class="field-label" for="input-default-remote">Remote push padrão</label>
+              <input type="text" id="input-default-remote" class="text-input" value="origin" />
+            </div>
+          </div>
+          <div class="field-row two-col">
+            <div>
+              <label class="field-label" for="input-stall-sec">Stall timeout global (s)</label>
+              <input type="number" id="input-stall-sec" class="text-input tabular" min="10" max="600" value="35" />
+            </div>
+            <div>
+              <label class="field-label" for="input-schedule-min">Alarme Backup (min, 0=off)</label>
+              <input type="number" id="input-schedule-min" class="text-input tabular" min="0" max="1440" value="0" />
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="input-artifact-folders">Pastas monitoradas (vírgula)</label>
+            <input type="text" id="input-artifact-folders" class="text-input" />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="input-artifact-exts">Extensões de backup (vírgula)</label>
+            <input type="text" id="input-artifact-exts" class="text-input" />
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-save-bridge-cfg">Salvar Config no Servidor</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: DIAGNOSTICO -->
+      <section class="panel" id="tab-diagnostico">
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Saúde &amp; Códigos</div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-diag">Copiar Diagnóstico para Carbon</button>
+          </div>
+          <div class="codes-row" id="diag-codes-row"></div>
+          <div class="field-row two-col" style="margin-top:8px;">
+            <div>
+              <label class="field-label" for="input-bridge-url">URL Loopback Companion</label>
+              <input type="text" id="input-bridge-url" class="text-input" value="http://127.0.0.1:4877" />
+            </div>
+            <div class="align-end">
+              <button type="button" class="btn" id="btn-save-bridge-url">Salvar URL</button>
+            </div>
+          </div>
+          <div class="inline-feedback hidden" id="diag-feedback"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Auditoria de Seletores DOM (Gemini Web)</div>
+            <button type="button" class="btn btn-sm" id="btn-test-selectors">Testar Seletores</button>
+          </div>
+          <div class="selector-grid" id="selector-audit-grid"></div>
+          <details class="adv-details">
+            <summary class="field-label" style="cursor:pointer;">Customizar Seletores CSS (opcional)</summary>
+            <div class="field-row" style="margin-top:6px;">
+              <label class="field-label" for="input-sel-composer">Composer (1 por linha)</label>
+              <textarea id="input-sel-composer" class="textarea-input" rows="2" placeholder="div.ql-editor[contenteditable=&quot;true&quot;]"></textarea>
+            </div>
+            <div class="field-row" style="margin-top:6px;">
+              <label class="field-label" for="input-sel-send">Botão Enviar (1 por linha)</label>
+              <textarea id="input-sel-send" class="textarea-input" rows="2" placeholder="button.send-button"></textarea>
+            </div>
+            <div class="action-row" style="margin-top:6px;">
+              <button type="button" class="btn btn-sm" id="btn-save-selectors">Salvar Seletores</button>
+            </div>
+          </details>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">Log de Eventos</div>
+            <button type="button" class="btn btn-sm" id="btn-clear-logs">Limpar</button>
+          </div>
+          <div class="log-box" id="diag-logs-box"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="logic.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -518,21 +518,69 @@ function tryRealpath(p) {
   }
 }
 
-export function discoverAntigravityProjects(homeDir = os.homedir()) {
+function isPathInsideDir(targetKey, baseKey) {
+  if (!targetKey || !baseKey) return false;
+  if (targetKey === baseKey) return true;
+  const prefix = baseKey.endsWith(path.sep) ? baseKey : baseKey + path.sep;
+  return targetKey.startsWith(prefix);
+}
+
+function createTmpPathChecker(homeDir = os.homedir(), tmpDir = os.tmpdir()) {
+  const rawTmp = String(tmpDir ?? '').trim();
+  if (!rawTmp) {
+    return { homeInsideTmp: true, isInTmp: () => false, tmpKey: '', tmpRealKey: '' };
+  }
+  const tmpKey = normComparePath(rawTmp);
+  const tmpRealKey = normComparePath(tryRealpath(rawTmp));
+  const isInTmp = (p, knownRealKey = null) => {
+    const raw = String(p ?? '').trim();
+    if (!raw) return false;
+    const k = normComparePath(raw);
+    const rk = knownRealKey ?? normComparePath(tryRealpath(raw));
+    return (
+      isPathInsideDir(k, tmpKey) ||
+      isPathInsideDir(k, tmpRealKey) ||
+      isPathInsideDir(rk, tmpKey) ||
+      isPathInsideDir(rk, tmpRealKey)
+    );
+  };
+  const homeInsideTmp = isInTmp(homeDir);
+  return { homeInsideTmp, isInTmp, tmpKey, tmpRealKey };
+}
+
+function filterNonHomeTmpPaths(paths, homeDir = os.homedir(), tmpDir = os.tmpdir()) {
+  const list = Array.isArray(paths) ? paths : [];
+  if (list.length === 0) return [];
+  const { homeInsideTmp, isInTmp } = createTmpPathChecker(homeDir, tmpDir);
+  if (homeInsideTmp) return list;
+  return list.filter((p) => {
+    const raw = String(p ?? '').trim();
+    return Boolean(raw) && !isInTmp(raw);
+  });
+}
+
+export function discoverAntigravityProjects(homeDir = os.homedir(), tmpDir = os.tmpdir()) {
   const map = discoverAntigravityProjectMap(homeDir);
   const seen = new Set();
-  const out = [];
+  const entries = [];
   for (const x of map.values()) {
-    const k = normComparePath(tryRealpath(x.folderPath));
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(x.folderPath);
+    const resolved = path.resolve(x.folderPath);
+    const realKey = normComparePath(tryRealpath(resolved));
+    if (seen.has(realKey)) continue;
+    seen.add(realKey);
+    entries.push({
+      dir: x.folderPath,
+      resolved,
+      key: normComparePath(resolved),
+      realKey,
+    });
   }
   const homeKey = normComparePath(homeDir);
-  const entries = out.map((dir) => ({ dir, resolved: path.resolve(dir), key: normComparePath(dir) }));
+  const { homeInsideTmp, isInTmp } = createTmpPathChecker(homeDir, tmpDir);
   return entries
-    .filter(({ resolved, key }) => {
+    .filter(({ resolved, key, realKey }) => {
       if (normComparePath(path.parse(resolved).root) === key || key === homeKey) return false;
+      if (!homeInsideTmp && isInTmp(resolved, realKey)) return false;
       if (!fs.existsSync(path.join(resolved, '.git'))) {
         const prefix = key.endsWith(path.sep) ? key : key + path.sep;
         const isStrictAncestor = entries.some((other) => other.key !== key && other.key.startsWith(prefix));
@@ -611,7 +659,7 @@ export function discoverSiblingGitRepos(seedRepos = [], extraRoots = [], { homeD
   }
 
   const homeKey = normComparePath(homeDir);
-  const tmpKey = normComparePath(os.tmpdir());
+  const { homeInsideTmp, isInTmp, tmpKey, tmpRealKey } = createTmpPathChecker(homeDir);
   const seenSeeds = new Set();
   const parentCounts = new Map();
 
@@ -626,7 +674,15 @@ export function discoverSiblingGitRepos(seedRepos = [], extraRoots = [], { homeD
     const parent = path.dirname(resolvedSeed);
     const parentKey = normComparePath(parent);
     const fsRootKey = normComparePath(path.parse(parent).root);
-    if (parentKey === fsRootKey || parentKey === homeKey || parentKey === tmpKey) continue;
+    if (
+      parentKey === fsRootKey ||
+      parentKey === homeKey ||
+      parentKey === tmpKey ||
+      parentKey === tmpRealKey ||
+      (!homeInsideTmp && isInTmp(parent))
+    ) {
+      continue;
+    }
 
     const existing = parentCounts.get(parentKey);
     parentCounts.set(parentKey, { dir: parent, count: (existing?.count || 0) + 1 });
@@ -723,7 +779,10 @@ function readConfigFile(ignoreConfigFile = false) {
 }
 
 function resolveDynamicRepos({ fileCfg, homeDir, configRepoRoots, excludedRepos }) {
-  const configured = Array.isArray(fileCfg.allowedRepos) ? fileCfg.allowedRepos : [];
+  const configured = filterNonHomeTmpPaths(
+    Array.isArray(fileCfg.allowedRepos) ? fileCfg.allowedRepos : [],
+    homeDir,
+  );
   const agyProjects = discoverAntigravityProjects(homeDir);
   const extraRoots = [
     ...parsePathList(fileCfg.repoRoots),
@@ -855,7 +914,10 @@ export function loadConfig(overrides = {}) {
     fileCfg.allowedRepos.length > 0 &&
     parseBoolOption(fileCfg.dynamicDiscovery) === false
   ) {
-    allowedRepos = filterExcludedRepos(dedupeExistingPaths(fileCfg.allowedRepos), excludedRepos);
+    allowedRepos = filterExcludedRepos(
+      dedupeExistingPaths(filterNonHomeTmpPaths(fileCfg.allowedRepos, homeDir)),
+      excludedRepos,
+    );
   } else {
     allowedRepos = resolveDynamicRepos({ fileCfg, homeDir, configRepoRoots: repoRoots, excludedRepos });
   }
@@ -1138,17 +1200,20 @@ export function resolveLiveAllowedRepos(config = {}) {
     return filterExcludedRepos(dedupeExistingPaths(config.allowedRepos || []), excludedRepos);
   }
 
+  const homeDir = config.homeDir || os.homedir();
   if (
     Array.isArray(fileCfg.allowedRepos) &&
     fileCfg.allowedRepos.length > 0 &&
     parseBoolOption(fileCfg.dynamicDiscovery) === false
   ) {
-    const staticList = filterExcludedRepos(dedupeExistingPaths(fileCfg.allowedRepos), excludedRepos);
+    const staticList = filterExcludedRepos(
+      dedupeExistingPaths(filterNonHomeTmpPaths(fileCfg.allowedRepos, homeDir)),
+      excludedRepos,
+    );
     config.allowedRepos = staticList;
     return staticList;
   }
 
-  const homeDir = config.homeDir || os.homedir();
   const live = resolveDynamicRepos({
     fileCfg,
     homeDir,

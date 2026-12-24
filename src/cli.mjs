@@ -32,6 +32,7 @@ export function parseArgs(argv) {
     else if (a === '--agy-bin') opts.agyBin = needVal();
     else if (a === '--no-auth') opts.noAuth = true;
     else if (a === '--no-analise') opts.autoAnalise = false;
+    else if (a === '--force') opts.force = true;
     else if (a === '-h' || a === '--help') return { cmd: 'help', opts };
     else if (a.startsWith('-')) throw new Error(`Unknown flag: ${a}`);
     else throw new Error(`Unexpected argument: ${a}`);
@@ -44,6 +45,7 @@ function printHelp() {
 
 Commands:
   serve [options]    Start Streamable HTTP MCP + OAuth 2.1 server (default)
+  restart [options]  Safely stop a running server (unless cycles are executing) and start serve
   stdio              Run local MCP over stdio (for direct Antigravity inspection)
   status             Print current Carbon Loop cycles from shared state
   help               Show this help
@@ -67,23 +69,74 @@ Options:
   --backend <mode>       Execution backend: auto|conversation|cli (default: auto)
   --no-analise           Disable mandatory in-session /analise subagent (same model/effort) (default: enabled)
   --no-auth              Disable OAuth ONLY for local 127.0.0.1 testing
+  --force                Force restart even if a cycle is currently executing
 `);
 }
 
-function assertNoOtherRunningInstance(serverPath) {
-  if (!fs.existsSync(serverPath)) return;
+function readRunningServerInfo(serverPath) {
+  if (!fs.existsSync(serverPath)) return null;
   let existing;
   try {
     existing = JSON.parse(stripBom(fs.readFileSync(serverPath, 'utf8')));
   } catch {
-    return;
+    return null;
   }
-  const existingPid = Number(existing?.pid);
-  if (Number.isInteger(existingPid) && existingPid > 0 && existingPid !== process.pid && isPidAlive(existingPid)) {
+  const pid = Number(existing?.pid);
+  if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && isPidAlive(pid)) {
+    return { pid, existing };
+  }
+  return null;
+}
+
+function assertNoOtherRunningInstance(serverPath) {
+  const running = readRunningServerInfo(serverPath);
+  if (running) {
     throw new Error(
-      `AGY Gemini Orchestrator is already running (PID ${existingPid} on ${existing.host || '127.0.0.1'}:${existing.port ?? '?'}). Stop it before starting a new instance.`,
+      `AGY Gemini Orchestrator is already running (PID ${running.pid} on ${running.existing.host || '127.0.0.1'}:${running.existing.port ?? '?'}). Stop it before starting a new instance.`,
     );
   }
+}
+
+export async function runRestart(opts = {}, { serveFn = runServe } = {}) {
+  loadConfig(opts);
+  const store = new OrchestratorStore(getOrchestratorDataDir());
+  const executing = store.listCycles(30).filter((c) => c.status === 'executing');
+  if (executing.length > 0 && !opts.force) {
+    const names = executing.map((c) => `${c.id} (${c.repoName || c.title || 'active'})`).join(', ');
+    throw new Error(
+      `Refusing to restart while executing cycle(s) are active: ${names}. Wait for completion or pass --force only if intentional.`,
+    );
+  }
+
+  const running = readRunningServerInfo(store.serverPath);
+  if (running) {
+    const { pid } = running;
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (err) {
+      if (err?.code && err.code !== 'ESRCH') throw err;
+    }
+    const startMs = Date.now();
+    let hardKilled = false;
+    while (isPidAlive(pid)) {
+      const elapsed = Date.now() - startMs;
+      if (elapsed >= 4500) {
+        throw new Error(`Timed out waiting for existing orchestrator process (PID ${pid}) to stop.`);
+      }
+      if (!hardKilled && elapsed >= 2500) {
+        hardKilled = true;
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch (err) {
+          if (err?.code && err.code !== 'ESRCH') throw err;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  store.clearServerInfo();
+  return serveFn(opts);
 }
 
 async function runServe(opts) {
@@ -246,6 +299,11 @@ if (isMainModule()) {
     printHelp();
   } else if (cmd === 'serve') {
     runServe(opts).catch((err) => {
+      console.error(err?.message || err);
+      process.exit(1);
+    });
+  } else if (cmd === 'restart') {
+    runRestart(opts).catch((err) => {
       console.error(err?.message || err);
       process.exit(1);
     });

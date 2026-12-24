@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test, { after } from 'node:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 // Isolate tests from the host machine's real config.json, ls-bridge.json, and inherited env vars
 const TEST_ISOLATION_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-test-isolation-'));
@@ -38,6 +38,7 @@ import {
   fallbackClassifyCycle,
   getLsBridgePath,
   isClaudeTranslationModel,
+  isPidAlive,
   isTranslationCycle,
   loadConfig,
   normalizeAutoCleanPolicy,
@@ -112,7 +113,7 @@ import {
   recordCycleLessonsInRepoBrain,
   removeRepoBrainNote,
 } from '../src/repo_brain.mjs';
-import { parseArgs } from '../src/cli.mjs';
+import { parseArgs, runRestart } from '../src/cli.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -874,7 +875,10 @@ test('6. ConversationService backend opens Antigravity sessions with projectId, 
       executorModel: 'gemini-helium-high',
     });
     executor.startImplementation(slow.id);
-    await new Promise((r) => setTimeout(r, 120));
+    const slowDeadline = Date.now() + 5000;
+    while (!store.getCycle(slow.id)?.conversationId && Date.now() < slowDeadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
     const stopRes = executor.applyControl(slow.id, 'stop');
     assert.equal(stopRes.ok, true);
     const stopped = await executor.waitForCycle(slow.id, 3);
@@ -1185,6 +1189,10 @@ test('7. ConversationService remote cancel on timeout/shutdown, anti-duplicate p
     });
     const startQueueMs = Date.now();
     executor.startImplementation(cQueue.id);
+    const qDeadline = Date.now() + 5000;
+    while (!store.getCycle(cQueue.id)?.conversationId && Date.now() < qDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     // Wait 420ms (> idleTimeoutSec 250ms, < maxWallTimeoutSec 900ms), then complete cleanly
     await new Promise((r) => setTimeout(r, 420));
     const qCid = store.getCycle(cQueue.id).conversationId;
@@ -1316,7 +1324,7 @@ test('8. discoverAntigravityProjects filters non-Git ancestor folders, excludedR
     process.env.AGY_ORCHESTRATOR_CONFIG = cfgFile;
     process.env.AGY_ORCHESTRATOR_EXCLUDE_REPOS = monoRoot;
 
-    const cfgWithFile = loadConfig({ ignoreLsBridge: true });
+    const cfgWithFile = loadConfig({ homeDir: fakeHome, ignoreLsBridge: true });
     assert.deepEqual(
       cfgWithFile.allowedRepos.map((p) => p.toLowerCase()),
       [childGit.toLowerCase()],
@@ -7720,6 +7728,205 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
   } finally {
     if (prevAct === undefined) delete process.env.AGY_TOOLKIT_ACTIVITY_LOG;
     else process.env.AGY_TOOLKIT_ACTIVITY_LOG = prevAct;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('36. discoverAntigravityProjects skips tmpDir when homeDir is outside tmpDir, and listAllowedReposInfo handles git variants with 1 git call', async () => {
+  const tmp = makeTempDir('orch-repo-speed-');
+  try {
+    // 1. discoverAntigravityProjects excludes temp projects when homeDir is outside tmpDir
+    const fakeHome = path.join(tmp, 'home');
+    const fakeTmp = path.join(tmp, 'temp-root');
+    const projDir = path.join(fakeHome, '.gemini', 'config', 'projects');
+    const realRepo = path.join(tmp, 'real-repo');
+    const tempScrap = path.join(fakeTmp, 'tmp.scrap123');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(path.join(realRepo, '.git'), { recursive: true });
+    fs.mkdirSync(tempScrap, { recursive: true });
+
+    const toUri = (p) => new URL(`file:///${p.replace(/\\/g, '/').replace(/^\/?/, '')}`).href;
+    fs.writeFileSync(
+      path.join(projDir, 'real.json'),
+      JSON.stringify({ id: 'p_real', name: 'real', projectResources: { resources: [{ folderUri: toUri(realRepo) }] } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(projDir, 'scrap.json'),
+      JSON.stringify({ id: 'p_tmp', name: 'scrap', projectResources: { resources: [{ folderUri: toUri(tempScrap) }] } }),
+      'utf8',
+    );
+
+    const discovered = discoverAntigravityProjects(fakeHome, fakeTmp).map((p) => p.toLowerCase());
+    assert.deepEqual(discovered, [realRepo.toLowerCase()]);
+
+    // Empty tmpDir string must not fall back to process.cwd() and exclude real repos
+    const discoveredEmptyTmp = discoverAntigravityProjects(fakeHome, '').map((p) => p.toLowerCase());
+    assert.ok(discoveredEmptyTmp.includes(realRepo.toLowerCase()));
+
+    // 2. listAllowedReposInfo handles non-git, clean, dirty, detached HEAD, monorepo subdir, and missing dirs
+    const nonGit = path.join(tmp, 'plain-dir');
+    const cleanRepo = path.join(tmp, 'clean-repo');
+    const subPkg = path.join(cleanRepo, 'packages', 'subpkg');
+    const dirtyRepo = path.join(tmp, 'dirty-repo');
+    const detachedRepo = path.join(tmp, 'detached-repo');
+    const missingDir = path.join(tmp, 'does-not-exist');
+    fs.mkdirSync(nonGit, { recursive: true });
+    fs.mkdirSync(cleanRepo, { recursive: true });
+    fs.mkdirSync(dirtyRepo, { recursive: true });
+    fs.mkdirSync(detachedRepo, { recursive: true });
+    initGitRepo(cleanRepo);
+    fs.mkdirSync(subPkg, { recursive: true });
+    initGitRepo(dirtyRepo);
+    initGitRepo(detachedRepo);
+
+    fs.writeFileSync(path.join(dirtyRepo, 'untracked.txt'), 'dirty\n', 'utf8');
+    execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: detachedRepo, windowsHide: true });
+
+    const info = await listAllowedReposInfo([nonGit, cleanRepo, subPkg, dirtyRepo, detachedRepo, missingDir]);
+    assert.equal(info.length, 5);
+    assert.deepEqual(
+      info.map((r) => ({ name: r.name, isGit: r.isGit, dirtyCount: r.dirtyCount })),
+      [
+        { name: 'plain-dir', isGit: false, dirtyCount: 0 },
+        { name: 'clean-repo', isGit: true, dirtyCount: 1 },
+        { name: 'subpkg', isGit: true, dirtyCount: 1 },
+        { name: 'dirty-repo', isGit: true, dirtyCount: 2 },
+        { name: 'detached-repo', isGit: true, dirtyCount: 1 },
+      ],
+    );
+    assert.equal(info[0].branch, null);
+    assert.ok(info[1].branch);
+    assert.equal(info[2].branch, info[1].branch);
+    assert.equal(info[4].branch, 'HEAD');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('37. fileCfg.allowedRepos filters os.tmpdir() when homeDir is outside tmpDir, and CLI restart --force checks executing cycles', async () => {
+  const tmp = makeTempDir('orch-tmp-filter-');
+  const prevCfg = process.env.AGY_ORCHESTRATOR_CONFIG;
+  const prevData = process.env.AGY_ORCHESTRATOR_DATA_DIR;
+  try {
+    const tmpRepo = path.join(tmp, 'scratch-repo');
+    fs.mkdirSync(tmpRepo, { recursive: true });
+    initGitRepo(tmpRepo);
+
+    // Use a non-tmp homeDir (mock path outside os.tmpdir) alongside persisted tmpRepo in config.json
+    const nonTmpBase = path.parse(os.tmpdir()).root;
+    const fakeNonTmpHome = path.join(nonTmpBase, 'nonexistent-agy-home-test-' + process.pid);
+    const cfgPath = path.join(tmp, 'persisted-config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        allowedRepos: [tmpRepo],
+        dynamicDiscovery: false,
+      }),
+      'utf8',
+    );
+    process.env.AGY_ORCHESTRATOR_CONFIG = cfgPath;
+
+    // 1. Persisted os.tmpdir() repo is filtered out when dynamicDiscovery is false and homeDir is outside tmpDir
+    const staticCfg = loadConfig({ homeDir: fakeNonTmpHome });
+    assert.deepEqual(staticCfg.allowedRepos, []);
+    assert.deepEqual(resolveLiveAllowedRepos(staticCfg), []);
+
+    // 2. Dynamic discovery path also filters persisted os.tmpdir() seed
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        allowedRepos: [tmpRepo],
+        dynamicDiscovery: true,
+      }),
+      'utf8',
+    );
+    const dynCfg = loadConfig({ homeDir: fakeNonTmpHome });
+    assert.ok(!dynCfg.allowedRepos.some((p) => p.toLowerCase() === tmpRepo.toLowerCase()));
+
+    // 3. Explicit allowedRepos override remains hermetic and keeps os.tmpdir() repos
+    const explicitCfg = loadConfig({ allowedRepos: [tmpRepo], homeDir: fakeNonTmpHome });
+    assert.equal(explicitCfg.explicitAllowedRepos, true);
+    assert.equal(explicitCfg.allowedRepos.length, 1);
+
+    // 4. parseArgs supports restart --force
+    const parsedRestart = parseArgs(['node', 'cli.mjs', 'restart', '--force', '--port', '4911']);
+    assert.equal(parsedRestart.cmd, 'restart');
+    assert.equal(parsedRestart.opts.force, true);
+    assert.equal(parsedRestart.opts.port, 4911);
+
+    // 5. runRestart refuses when executing cycles exist unless --force is passed
+    const dataDir = path.join(tmp, 'restart-data');
+    process.env.AGY_ORCHESTRATOR_DATA_DIR = dataDir;
+    const store = new OrchestratorStore(dataDir);
+    const cyc = store.createCycle({ title: 'Active work', repo: tmpRepo, plan: 'Work', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(cyc.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+
+    await assert.rejects(
+      () => runRestart({ port: 0 }, { serveFn: async () => 'served' }),
+      /Refusing to restart while executing cycle/,
+    );
+
+    let servedOpts = null;
+    const forced = await runRestart(
+      { force: true, port: 4911 },
+      {
+        serveFn: async (o) => {
+          servedOpts = o;
+          return 'served';
+        },
+      },
+    );
+    assert.equal(forced, 'served');
+    assert.equal(servedOpts.force, true);
+    assert.equal(servedOpts.port, 4911);
+
+    // 6. runRestart validates config before killing a live PID, then cleanly stops live PID and clears server.json
+    const dummyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    try {
+      assert.ok(dummyChild.pid > 0 && isPidAlive(dummyChild.pid));
+      writeJsonAtomic(store.serverPath, {
+        pid: dummyChild.pid,
+        host: '127.0.0.1',
+        port: 4911,
+      });
+
+      // Invalid port fails fast before touching the live PID
+      await assert.rejects(
+        () => runRestart({ force: true, port: 99999 }, { serveFn: async () => 'served' }),
+        /Invalid port/,
+      );
+      assert.equal(isPidAlive(dummyChild.pid), true);
+      assert.equal(fs.existsSync(store.serverPath), true);
+
+      let restartServed = false;
+      await runRestart(
+        { force: true, port: 4911 },
+        {
+          serveFn: async () => {
+            restartServed = true;
+            return 'served';
+          },
+        },
+      );
+      assert.equal(restartServed, true);
+      assert.equal(isPidAlive(dummyChild.pid), false);
+      assert.equal(fs.existsSync(store.serverPath), false);
+    } finally {
+      try {
+        dummyChild.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+    }
+  } finally {
+    if (prevCfg === undefined) delete process.env.AGY_ORCHESTRATOR_CONFIG;
+    else process.env.AGY_ORCHESTRATOR_CONFIG = prevCfg;
+    if (prevData === undefined) delete process.env.AGY_ORCHESTRATOR_DATA_DIR;
+    else process.env.AGY_ORCHESTRATOR_DATA_DIR = prevData;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

@@ -77,3 +77,22 @@ Na inicialização, o servidor exibe o endpoint MCP e o **Pairing Code** (`XXXX-
 ```powershell
 npm test
 ```
+
+## AGY Carbon Bridge (Extensão Chrome + Esteira Contínua)
+
+Extensão MV3 para conectar o Carbon no Gemini Web diretamente ao companion local do Orchestrator (`http://127.0.0.1:4877`).
+
+1. **Reinicie o servidor local uma vez** para ativar os endpoints `/bridge/*` na porta `4877` (use `restart` para parar uma instância antiga com segurança, ou `--force` se houver ciclos em execução):
+   ```powershell
+   node .\src\cli.mjs restart
+   ```
+2. **Carregue a extensão no Chrome:** abra `chrome://extensions`, ative o **Modo do desenvolvedor**, clique em **Carregar sem compactação** e selecione a pasta `c:\src\Agy-gemini-orchestrator\extension`.
+3. **Abas do Gemini já abertas:** ao instalar ou reiniciar, a extensão anexa `logic.js` e `content.js` automaticamente e marca as abas `https://gemini.google.com/*` como `autoDiscardable: false` para não dormirem durante longas rodadas.
+
+### Controles principais
+
+- **Modo Contínuo:** quando o Carbon conclui uma fase e pergunta se pode avançar, dispara a esteira configurada e envia automaticamente o prompt para iniciar a próxima fase até o plano atingir 100% (`ALL_PHASES_COMPLETE`).
+- **Auto-Reconectar:** detecta quedas de stream/banners de erro no Gemini Web ou ciclos parados em `awaiting_review` e envia um prompt de retomada com backoff exponencial e circuit breaker.
+- **Commit / Merge / Push:** executa o pipeline Git no repositório vinculado (respeitando o **Test Gate** e impedindo commit de arquivos secretos como `.env` ou `credentials.json`).
+- **Drive Backup:** copia de forma incremental para o Google Drive arquivos e pastas ignorados pelo Git (texturas, patches `.xdelta`/`.bps`, dumps e pacotes `.zip`/`.7z`/`.pak`).
+- **Copiar Diagnóstico para Carbon:** gera um relatório Markdown + JSON com os códigos de saúde (`OK_HEALTHY`, `ERR_*`), auditoria dos seletores do Gemini e logs recentes para colar direto no chat.

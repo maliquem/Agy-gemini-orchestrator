@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { resolveLiveAllowedRepos } from './config.mjs';
+import { handleBridgeRequest, isLoopbackRemote } from './browser_bridge.mjs';
 import { OAuth2Server } from './oauth.mjs';
 import { createMcpDispatcher, SUPPORTED_PROTOCOL_VERSIONS } from './mcp.mjs';
 
@@ -48,11 +49,6 @@ function readBody(req, timeoutMs = BODY_TIMEOUT_MS) {
       }
     });
   });
-}
-
-function isLoopbackRemote(addr) {
-  const a = String(addr || '').trim();
-  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
 
 function sendJson(res, status, data, extraHeaders = {}, headOnly = res.req?.method === 'HEAD') {
@@ -197,6 +193,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
       const statusCode = res.statusCode;
       const aborted = abortedClose || diag.aborted;
       const isHealth = reqPath === '/health' || reqPath === '/healthz';
+      const isBridgeStatus = reqPath === '/bridge/status';
 
       const events = [];
       if (statusCode === 401) {
@@ -254,7 +251,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
       }
 
       if (!process.env.NODE_TEST_CONTEXT && events.length === 0) {
-        const suppress = (isHealth || isKeepaliveReq) && statusCode === 200 && durationMs <= slowMcpMs;
+        const suppress = (isHealth || isBridgeStatus || isKeepaliveReq) && statusCode === 200 && durationMs <= slowMcpMs;
         if (!suppress) {
           console.log('[HTTP]', req.method, reqPath, '->', statusCode, `(${durationMs}ms)`);
         }
@@ -282,6 +279,11 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           allowedRepos: repoCount,
           activeCycles: executor.activeRuns.size,
         });
+      }
+
+      // Loopback Companion API (/bridge/*) — strict loopback + anti-proxy + chrome-extension Origin/PNA
+      if (pathname.startsWith('/bridge/')) {
+        return await handleBridgeRequest(req, res, { pathname, searchParams: url.searchParams, config, store, executor, readBody, sendJson });
       }
 
       // OAuth 2.1 Discovery (RFC 9728 root + path-suffixed /mcp, RFC 8414, OpenID Connect) & Registration

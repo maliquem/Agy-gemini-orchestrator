@@ -156,29 +156,79 @@ async function runGit(repoRoot, args, opts = {}) {
   }
 }
 
+function hasGitMarker(startDir) {
+  let cur = startDir;
+  while (true) {
+    if (fs.existsSync(path.join(cur, '.git'))) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+function parsePorcelainV2BranchStatus(stdout) {
+  let branch = null;
+  let dirtyCount = 0;
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (!line) continue;
+    if (line.startsWith('# branch.head ')) {
+      const head = line.slice(14).trim();
+      if (head === '(detached)') branch = 'HEAD';
+      else if (head && head !== '(unknown)') branch = head;
+    } else if (!line.startsWith('# ')) {
+      dirtyCount += 1;
+    }
+  }
+  return { branch, dirtyCount };
+}
+
+async function inspectAllowedRepoInfo(repoPath) {
+  if (!fs.existsSync(repoPath)) return null;
+  let real;
+  try {
+    real = fs.realpathSync(repoPath);
+  } catch {
+    return null;
+  }
+  const name = path.basename(real);
+  if (!hasGitMarker(real)) {
+    return { name, path: real, isGit: false, branch: null, dirtyCount: 0 };
+  }
+  const statusOut = await runGit(real, ['status', '--porcelain=v2', '--branch'], { timeoutMs: 8_000 });
+  if (statusOut !== null) {
+    const { branch, dirtyCount } = parsePorcelainV2BranchStatus(statusOut);
+    return {
+      name,
+      path: real,
+      isGit: branch !== null,
+      branch,
+      dirtyCount,
+    };
+  }
+  // Fallback for repos with broken submodules where `git status` fails but HEAD is still valid
+  const branchRaw = await runGit(real, ['rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs: 2_500 });
+  const branch = branchRaw?.trim() || null;
+  return {
+    name,
+    path: real,
+    isGit: branch !== null,
+    branch,
+    dirtyCount: 0,
+  };
+}
+
 export async function listAllowedReposInfo(allowedRepos) {
-  const entries = await Promise.all(
-    allowedRepos.map(async (r) => {
-      if (!fs.existsSync(r)) return null;
-      let real;
-      try {
-        real = fs.realpathSync(r);
-      } catch {
-        return null;
+  const list = Array.isArray(allowedRepos) ? allowedRepos : [];
+  if (list.length === 0) return [];
+  const concurrency = Math.min(6, list.length);
+  const entries = new Array(list.length);
+  let nextIdx = 0;
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (nextIdx < list.length) {
+        const idx = nextIdx++;
+        entries[idx] = await inspectAllowedRepoInfo(list[idx]);
       }
-      const [branchRaw, status] = await Promise.all([
-        runGit(real, ['rev-parse', '--abbrev-ref', 'HEAD']),
-        runGit(real, ['status', '--porcelain']),
-      ]);
-      const branch = branchRaw?.trim() || null;
-      const dirtyCount = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
-      return {
-        name: path.basename(real),
-        path: real,
-        isGit: branch !== null,
-        branch,
-        dirtyCount,
-      };
     }),
   );
   return entries.filter(Boolean);
