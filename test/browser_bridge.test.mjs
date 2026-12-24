@@ -237,11 +237,24 @@ test('2. POST /bridge/git-pipeline enforces cycle/test gates, secret unstaging, 
     assert.equal(blockedGate.status, 412);
     assert.equal(blockedGate.json.code, 'TEST_GATE_FAILED');
 
-    // Bypassing test gate commits feature.js (unstaging .env & credentials.json), merges to main, and pushes to bare remote
+    // Unapproved awaiting_review cycle with failed enforced verification blocks test gate -> 412
+    store.beginRound(c1.id, { kind: 'implement', prompt: 'p2', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(c1.id, 2, {
+      status: 'completed',
+      verification: { enforced: true, passed: false, missingEvidence: ['testsAfterLastEdit'] },
+    });
+    const blockedUnapproved = await postGit({ repo: 'project', requireCleanTests: true });
+    assert.equal(blockedUnapproved.status, 412);
+    assert.equal(blockedUnapproved.json.code, 'TEST_GATE_FAILED');
+
+    // Carbon-approved cycle passes test gate even when its latest round recorded verification.passed === false
+    store.recordReview(c1.id, { verdict: 'approved', summary: 'Reviewed and approved' });
+
+    // Approved cycle with requireCleanTests: true commits feature.js (unstaging .env & credentials.json), merges to main, and pushes to bare remote
     const okRun = await postGit({
       repo: 'project',
       phaseLabel: 'Fase 1',
-      requireCleanTests: false,
+      requireCleanTests: true,
       doCommit: true,
       doMerge: true,
       mergeTargetBranch: 'auto',
@@ -527,10 +540,41 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
   assert.equal(tripped.shouldRecover, false);
   assert.equal(tripped.circuitBreakerOpen, true);
 
-  // Prompt builders & diagnostic report codes
+  // Prompt builders & diagnostic report codes (Sybill-safe natural pt-BR)
+  const forbiddenBridgeRe = /poll_cycle|submit_review|start_cycle|list_cycles/i;
+  const forbiddenOverrideRe = /sem parar para pedir confirma/i;
+
   const recPrompt = Logic.buildRecoveryPrompt({ reason: 'awaiting_review_stalled', cycle: { id: 'cyc_1', title: 'Task' } });
   assert.ok(recPrompt.includes('cyc_1'));
-  assert.ok(recPrompt.includes('poll_cycle'));
+  assert.ok(recPrompt.includes('Task'));
+  assert.ok(!recPrompt.includes('[AGY Carbon Bridge]'));
+  assert.ok(!forbiddenBridgeRe.test(recPrompt));
+  assert.ok(!forbiddenOverrideRe.test(recPrompt));
+
+  const recPromptNoLabel = Logic.buildRecoveryPrompt({ reason: 'awaiting_review_stalled', cycle: { id: 'cyc_2' } });
+  assert.ok(recPromptNoLabel.includes('o ciclo cyc_2,'));
+  assert.ok(!recPromptNoLabel.includes('('));
+  assert.ok(!recPromptNoLabel.includes('[AGY Carbon Bridge]'));
+  assert.ok(!forbiddenBridgeRe.test(recPromptNoLabel));
+
+  const recPromptNoCycle = Logic.buildRecoveryPrompt({ reason: 'awaiting_review_stalled' });
+  assert.ok(recPromptNoCycle.includes('o último ciclo em andamento'));
+  assert.ok(!recPromptNoCycle.includes('[AGY Carbon Bridge]'));
+  assert.ok(!forbiddenBridgeRe.test(recPromptNoCycle));
+
+  const streamDropPrompt = Logic.buildRecoveryPrompt({ reason: 'stream_drop_stalled', cycle: { id: 'cyc_3', repoName: 'repo' } });
+  assert.ok(streamDropPrompt.includes('cyc_3'));
+  assert.ok(streamDropPrompt.includes('repo'));
+  assert.ok(streamDropPrompt.includes('A conexão oscilou aqui.'));
+  assert.ok(!streamDropPrompt.includes('[AGY Carbon Bridge]'));
+  assert.ok(!forbiddenBridgeRe.test(streamDropPrompt));
+  assert.ok(!forbiddenOverrideRe.test(streamDropPrompt));
+
+  const streamDropNoCycle = Logic.buildRecoveryPrompt({ reason: 'stream_drop_stalled' });
+  assert.ok(streamDropNoCycle.includes('o último ciclo em andamento'));
+  assert.ok(streamDropNoCycle.includes('A conexão oscilou aqui.'));
+  assert.ok(!streamDropNoCycle.includes('[AGY Carbon Bridge]'));
+  assert.ok(!forbiddenBridgeRe.test(streamDropNoCycle));
 
   const nextPrompt = Logic.buildNextPhasePrompt({
     completedPhase: '1',
@@ -541,6 +585,16 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
   assert.ok(nextPrompt.includes('Fase 1'));
   assert.ok(nextPrompt.includes('Fase 2'));
   assert.ok(nextPrompt.includes('3 arquivo(s)'));
+  assert.ok(!nextPrompt.includes('[AGY Carbon Bridge]'));
+  assert.ok(!forbiddenBridgeRe.test(nextPrompt));
+  assert.ok(!forbiddenOverrideRe.test(nextPrompt));
+
+  const customNextPrompt = Logic.buildNextPhasePrompt({
+    completedPhase: '1',
+    nextPhase: '2',
+    customTemplate: 'Done {completedPhase} -> {nextPhase} [{pipelineSummary}]',
+  });
+  assert.equal(customNextPrompt, 'Done 1 -> 2 [ok]');
 
   const diagOffline = Logic.formatDiagnosticReport({
     bridgeReachable: false,
@@ -1452,6 +1506,7 @@ test('9. background.js handles unbound-repo/drive auto-handoff skips, catch-up R
     assert.equal(tabMessages.filter((m) => m.msg.type === 'INJECT_AND_SEND').length, 2);
     assert.ok(storageData.agy_bridge_store_v1.logs.some((l) => l.code === 'WARN_DRIVE_SKIPPED_NO_DEST'));
   } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
   }
@@ -1691,6 +1746,965 @@ test('10. background.js auto-handoff on unbound chat does not infer another tab 
     assert.equal(gitAttempts, 2);
     assert.equal(tabMessages.filter((m) => m.msg.type === 'INJECT_AND_SEND').length, 2);
   } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('11. Logic.buildGeminiChatUrl and Logic.shouldKeepChatOpen validate IDs, preserve /u/<n>/ paths, and gate reopen eligibility', () => {
+  assert.equal(Logic.DEFAULT_BACKGROUND_POLICY.autoReopenClosedChats, true);
+  assert.equal(Logic.DEFAULT_BACKGROUND_POLICY.microWakeHiddenTabs, true);
+  assert.equal(Logic.DEFAULT_BACKGROUND_POLICY.useWorkerWindow, false);
+  assert.equal(Logic.DEFAULT_BACKGROUND_POLICY.workerWindowId, null);
+
+  assert.equal(Logic.buildGeminiChatUrl(''), null);
+  assert.equal(Logic.buildGeminiChatUrl('draft'), null);
+  assert.equal(Logic.buildGeminiChatUrl('new'), null);
+  assert.equal(Logic.buildGeminiChatUrl('abc'), null);
+  assert.equal(Logic.buildGeminiChatUrl('bad/id'), null);
+
+  assert.equal(
+    Logic.buildGeminiChatUrl('9a8f21b4c011e7d2', 'https://gemini.google.com/u/1/app/9a8f21b4c011e7d2?hl=pt-BR'),
+    'https://gemini.google.com/u/1/app/9a8f21b4c011e7d2?hl=pt-BR',
+  );
+  assert.equal(
+    Logic.buildGeminiChatUrl('chat4567', 'https://gemini.google.com/u/2/gem/gem123/chat4567'),
+    'https://gemini.google.com/u/2/gem/gem123/chat4567',
+  );
+  // Mismatched or non-Gemini or non-HTTPS savedLastUrl falls back to canonical /app/<chatId>
+  assert.equal(
+    Logic.buildGeminiChatUrl('9a8f21b4c011e7d2', 'https://evil.example/app/9a8f21b4c011e7d2'),
+    'https://gemini.google.com/app/9a8f21b4c011e7d2',
+  );
+  assert.equal(
+    Logic.buildGeminiChatUrl('9a8f21b4c011e7d2', 'http://gemini.google.com/u/1/app/9a8f21b4c011e7d2'),
+    'https://gemini.google.com/app/9a8f21b4c011e7d2',
+  );
+  assert.equal(
+    Logic.buildGeminiChatUrl('9a8f21b4c011e7d2', 'https://gemini.google.com/u/1/app/other_id'),
+    'https://gemini.google.com/app/9a8f21b4c011e7d2',
+  );
+
+  // shouldKeepChatOpen
+  assert.equal(Logic.shouldKeepChatOpen({ chatId: 'draft', chatConfig: { continuousMode: true } }), false);
+  assert.equal(Logic.shouldKeepChatOpen({ chatId: '9a8f21b4c011e7d2', chatConfig: { continuousMode: true } }), true);
+  assert.equal(
+    Logic.shouldKeepChatOpen({
+      chatId: '9a8f21b4c011e7d2',
+      chatConfig: { continuousMode: false, autoReconnect: true, boundRepo: 'C:\\src\\RepoA' },
+      bridgeStatus: { activeCycles: [{ id: 'c1', repoPath: 'C:\\src\\RepoA', status: 'executing' }] },
+    }),
+    true,
+  );
+  assert.equal(
+    Logic.shouldKeepChatOpen({
+      chatId: '9a8f21b4c011e7d2',
+      chatConfig: { continuousMode: false, autoReconnect: true, boundRepo: 'C:\\src\\RepoA' },
+      bridgeStatus: { activeCycles: [] },
+    }),
+    false,
+  );
+  assert.equal(
+    Logic.shouldKeepChatOpen({
+      chatId: '9a8f21b4c011e7d2',
+      chatConfig: { continuousMode: false, autoReconnect: true, boundRepo: '' },
+      bridgeStatus: { activeCycles: [{ id: 'c1', repoPath: 'C:\\src\\RepoA', status: 'executing' }] },
+    }),
+    false,
+  );
+});
+
+test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous STEP_* RPCs, and agy-keepalive port lifecycle', () => {
+  const contentSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'content.js'), 'utf8');
+
+  const NodeConst = {
+    ELEMENT_NODE: 1,
+    TEXT_NODE: 3,
+    DOCUMENT_POSITION_DISCONNECTED: 1,
+    DOCUMENT_POSITION_PRECEDING: 2,
+    DOCUMENT_POSITION_FOLLOWING: 4,
+    DOCUMENT_POSITION_CONTAINS: 8,
+    DOCUMENT_POSITION_CONTAINED_BY: 16,
+  };
+
+  function makeText(val) {
+    return { nodeType: 3, nodeValue: val, textContent: val };
+  }
+  function makeDomEl({
+    tagName = 'DIV',
+    id = '',
+    attrs = {},
+    hidden = false,
+    childNodes = [],
+    rect = { width: 0, height: 0 },
+    style = { display: 'block', visibility: 'visible' },
+    order = 0,
+  } = {}) {
+    const el = {
+      nodeType: 1,
+      id,
+      tagName: tagName.toUpperCase(),
+      attrs: { ...attrs },
+      hidden,
+      innerText: '',
+      _textContent: '',
+      childNodes: [...childNodes],
+      isConnected: true,
+      _order: order,
+      _outerTurn: null,
+      _style: style,
+      _dispatched: [],
+      classList: {
+        _set: new Set(['ql-blank']),
+        remove(c) {
+          this._set.delete(c);
+        },
+        contains(c) {
+          return this._set.has(c);
+        },
+      },
+      get textContent() {
+        if (this.childNodes.length > 0) {
+          return this.childNodes.map((c) => c.textContent ?? c.nodeValue ?? '').join('');
+        }
+        return this._textContent;
+      },
+      set textContent(v) {
+        this._textContent = String(v || '');
+        this.childNodes = [];
+      },
+      appendChild(child) {
+        this.childNodes.push(child);
+        return child;
+      },
+      focus() {},
+      click() {
+        // simulate send clearing composer & triggering stop button
+        if (typeof this._onClick === 'function') this._onClick();
+      },
+      dispatchEvent(ev) {
+        this._dispatched.push(ev);
+        return true;
+      },
+      getAttribute(k) {
+        return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
+      },
+      getBoundingClientRect() {
+        return rect;
+      },
+      closest(sel) {
+        if (sel.includes('agy-carbon-bridge-host')) return this.id === 'agy-carbon-bridge-host' ? this : null;
+        if (sel.includes('model-response')) return this._outerTurn || (this.tagName === 'MODEL-RESPONSE' ? this : null);
+        if (sel.includes('rich-textarea')) return this._richTa || null;
+        return null;
+      },
+      contains(other) {
+        return this === other || other?._outerTurn === this;
+      },
+      querySelector() {
+        return null;
+      },
+      compareDocumentPosition(other) {
+        if (!other || !other.isConnected) return NodeConst.DOCUMENT_POSITION_DISCONNECTED;
+        if (this === other) return 0;
+        return other._order > this._order ? NodeConst.DOCUMENT_POSITION_FOLLOWING : NodeConst.DOCUMENT_POSITION_PRECEDING;
+      },
+      remove() {
+        this.isConnected = false;
+      },
+    };
+    return el;
+  }
+
+  const richTa = makeDomEl({ tagName: 'RICH-TEXTAREA', order: 99 });
+  const composerEl = makeDomEl({
+    tagName: 'DIV',
+    attrs: { contenteditable: 'true', role: 'textbox' },
+    rect: { width: 0, height: 0 },
+    order: 100,
+  });
+  composerEl._richTa = richTa;
+
+  let stopVisible = false;
+  let stopParentHidden = false;
+  const stopWrapper = makeDomEl({ tagName: 'DIV', order: 102 });
+  const stopEl = makeDomEl({ tagName: 'BUTTON', attrs: { 'aria-label': 'Stop' }, rect: { width: 0, height: 0 }, order: 102 });
+  stopEl.parentElement = stopWrapper;
+  const sendEl = makeDomEl({ tagName: 'BUTTON', attrs: { 'aria-label': 'Enviar' }, rect: { width: 0, height: 0 }, order: 101 });
+  sendEl._onClick = () => {
+    composerEl.textContent = '';
+    stopVisible = true;
+  };
+
+  let chipMounted = false;
+  let userTurnAfterModel = false;
+  const followUpChip = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { class: 'follow-up-chip' },
+    childNodes: [makeText('Avançar para a Fase 2')],
+    order: 12,
+  });
+  const laterUserQuery = makeDomEl({ tagName: 'USER-QUERY', order: 15 });
+
+  const modelResp = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 10 });
+  const msgEl = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    rect: { width: 0, height: 0 },
+    order: 11,
+    childNodes: [
+      makeDomEl({ tagName: 'P', childNodes: [makeText('Fase 1'), makeDomEl({ tagName: 'BR' }), makeText('concluída.   ')] }),
+      makeDomEl({ tagName: 'SCRIPT', childNodes: [makeText('ignored script')] }),
+      makeDomEl({ tagName: 'DIV', attrs: { 'aria-hidden': 'true' }, childNodes: [makeText('ignored aria-hidden')] }),
+      makeDomEl({
+        tagName: 'TABLE',
+        childNodes: [
+          makeDomEl({
+            tagName: 'TR',
+            childNodes: [
+              makeDomEl({ tagName: 'TD', childNodes: [makeText('Status')] }),
+              makeDomEl({ tagName: 'TD', childNodes: [makeText('OK')] }),
+            ],
+          }),
+        ],
+      }),
+      makeDomEl({ tagName: 'P', childNodes: [makeText('Quer ir para a Fase 2?')] }),
+    ],
+  });
+  msgEl._outerTurn = modelResp;
+
+  let runtimeListeners = [];
+  let portDisconnected = false;
+  let portMessages = [];
+  const fakePort = {
+    name: 'agy-keepalive',
+    onDisconnect: { addListener() {} },
+    postMessage(m) {
+      portMessages.push(m);
+    },
+    disconnect() {
+      portDisconnected = true;
+    },
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
+
+  let composerPresent = true;
+  let docListeners = {};
+  const sandbox = {
+    AgyBridgeLogic: Logic,
+    Node: NodeConst,
+    Event: FakeEvent,
+    InputEvent: FakeEvent,
+    KeyboardEvent: FakeEvent,
+    getComputedStyle: (el) => {
+      if (el === stopWrapper && stopParentHidden) return { display: 'none', visibility: 'visible' };
+      return el?._style || { display: 'block', visibility: 'visible' };
+    },
+    location: { href: 'https://gemini.google.com/u/1/app/hiddenchat123' },
+    Date: { now: () => 50_000 },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    document: {
+      hidden: true,
+      hasFocus: () => false,
+      documentElement: {},
+      body: null,
+      createElement: (tag) => makeDomEl({ tagName: tag }),
+      getElementById: () => null,
+      querySelectorAll(sel) {
+        if (sel.includes('user-query')) return userTurnAfterModel ? [modelResp, laterUserQuery] : [modelResp];
+        if (sel === 'model-response message-content') return [msgEl];
+        if (sel.includes('follow-up-chip')) return chipMounted ? [followUpChip] : [];
+        if (sel === 'div[contenteditable="true"][role="textbox"]') return composerPresent ? [composerEl] : [];
+        if (sel === 'button[aria-label*="Enviar" i]') return [sendEl];
+        if (sel === 'button[aria-label*="Stop" i]') return stopVisible ? [stopEl] : [];
+        return [];
+      },
+      addEventListener(ev, fn) {
+        (docListeners[ev] ||= []).push(fn);
+      },
+      removeEventListener() {},
+    },
+    chrome: {
+      runtime: {
+        id: 'ext-v2',
+        connect(opts) {
+          assert.equal(opts.name, 'agy-keepalive');
+          return fakePort;
+        },
+        onMessage: {
+          addListener(fn) {
+            runtimeListeners.push(fn);
+          },
+          removeListener(fn) {
+            runtimeListeners = runtimeListeners.filter((f) => f !== fn);
+          },
+        },
+        sendMessage() {
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(contentSrc, ctx);
+
+  const listener = runtimeListeners[0];
+  let snapReply = null;
+  const isAsyncPull = listener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => {
+    snapReply = r;
+  });
+  assert.equal(isAsyncPull, false);
+  assert.equal(snapReply.ok, true);
+  assert.equal(snapReply.hidden, true);
+  assert.equal(snapReply.chatId, 'hiddenchat123');
+  assert.equal(snapReply.assistantText, 'Fase 1\nconcluída.\n\nStatus OK\n\nQuer ir para a Fase 2?');
+  assert.ok(snapReply.turnHash);
+
+  // Late-mounting follow-up chip must be picked up even when msgEl.textContent is unchanged
+  chipMounted = true;
+  let chipSnap = null;
+  listener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => {
+    chipSnap = r;
+  });
+  assert.ok(chipSnap.assistantText.includes('Avançar para a Fase 2'));
+  assert.notEqual(chipSnap.turnHash, snapReply.turnHash);
+  chipMounted = false;
+
+  // Ancestor display:none on stop button must be treated as hidden even when document.hidden === true
+  stopVisible = true;
+  stopParentHidden = true;
+  let hiddenStopSnap = null;
+  listener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => {
+    hiddenStopSnap = r;
+  });
+  assert.equal(hiddenStopSnap.isStreaming, false);
+  stopVisible = false;
+  stopParentHidden = false;
+
+  // Appended <user-query> after <model-response> must invalidate cached pull and return empty assistantText
+  userTurnAfterModel = true;
+  let userTurnSnap = null;
+  listener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => {
+    userTurnSnap = r;
+  });
+  assert.equal(userTurnSnap.assistantText, '');
+  assert.equal(userTurnSnap.turnHash, '');
+  userTurnAfterModel = false;
+
+  // Synchronous STEP_INSERT_PROMPT -> STEP_SUBMIT_PROMPT -> STEP_VERIFY_PROMPT with hidden=true & rect=0x0
+  let insReply = null;
+  assert.equal(
+    listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2' }, {}, (r) => {
+      insReply = r;
+    }),
+    false,
+  );
+  assert.equal(insReply.ok, true);
+  assert.equal(insReply.inserted, true);
+  assert.equal(composerEl.classList.contains('ql-blank'), false);
+  assert.equal(composerEl.childNodes.length, 2);
+  assert.ok(composerEl._dispatched.some((e) => e.type === 'beforeinput'));
+  assert.ok(composerEl._dispatched.some((e) => e.type === 'input'));
+  assert.ok(composerEl._dispatched.some((e) => e.type === 'change'));
+  assert.ok(richTa._dispatched.some((e) => e.type === 'input'));
+
+  let subReply = null;
+  assert.equal(
+    listener({ type: 'STEP_SUBMIT_PROMPT' }, {}, (r) => {
+      subReply = r;
+    }),
+    false,
+  );
+  assert.equal(subReply.ok, true);
+  assert.equal(subReply.clickedButton, true);
+  assert.equal(subReply.immediateVerified, true);
+  // Click path must NOT also fire synthetic Enter keydown on composer
+  assert.equal(composerEl._dispatched.some((e) => e.type === 'keydown'), false);
+
+  let verReply = null;
+  assert.equal(
+    listener({ type: 'STEP_VERIFY_PROMPT' }, {}, (r) => {
+      verReply = r;
+    }),
+    false,
+  );
+  assert.equal(verReply.ok, true);
+  assert.equal(verReply.verified, true);
+
+  // Synthetic untrusted input event (isTrusted: false) must NOT trip userTypingActive
+  for (const fn of docListeners.input || []) {
+    fn({ isTrusted: false, target: composerEl });
+  }
+  let postSyntheticSnap = null;
+  listener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => {
+    postSyntheticSnap = r;
+  });
+  assert.equal(postSyntheticSnap.userTypingActive, false);
+
+  // Unmounted/null composer must NOT falsely report verified=true when not streaming
+  stopVisible = false;
+  composerPresent = false;
+  let missingCompVer = null;
+  listener({ type: 'STEP_VERIFY_PROMPT' }, {}, (r) => {
+    missingCompVer = r;
+  });
+  assert.equal(missingCompVer.ok, false);
+  assert.equal(missingCompVer.verified, false);
+
+  sandbox.__AGY_CARBON_BRIDGE_TEARDOWN__();
+  assert.equal(portDisconnected, true);
+});
+
+test('13. background.js 2-stage injectPromptIntoTab uses unfocused Micro-Wake (focused: false) on minimized/inactive tab and restores previous active tab', async () => {
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
+      chats: {
+        chat_wake1234: {
+          continuousMode: true,
+          boundRepo: '',
+          doCommit: false,
+          doMerge: false,
+          doPush: false,
+          doDriveBackup: false,
+        },
+      },
+      logs: [],
+    },
+  };
+
+  let winState = 'minimized';
+  let winFocused = false;
+  const windowUpdates = [];
+  const tabUpdates = [];
+  const stepCalls = [];
+  let bgMessageListener = null;
+
+  const tabsState = [
+    { id: 10, url: 'https://example.com', active: true, windowId: 7 },
+    { id: 20, url: 'https://gemini.google.com/u/1/app/chat_wake1234', active: false, windowId: 7 },
+  ];
+
+  globalThis.chrome = {
+    runtime: {
+      id: 'bg-test-13',
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: {
+        addListener(fn) {
+          bgMessageListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = storageData[k];
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storageData, obj);
+        },
+      },
+    },
+    alarms: {
+      async get() {
+        return null;
+      },
+      async create() {},
+      async clear() {},
+      onAlarm: { addListener() {} },
+    },
+    windows: {
+      async get(id) {
+        return { id, state: winState, focused: winFocused };
+      },
+      async update(id, opts) {
+        windowUpdates.push({ id, opts });
+        if (opts.state) winState = opts.state;
+        if (opts.focused !== undefined) winFocused = opts.focused;
+        return { id, state: winState, focused: winFocused };
+      },
+    },
+    tabs: {
+      async get(id) {
+        return tabsState.find((t) => t.id === id) || null;
+      },
+      async query(q) {
+        if (q?.windowId === 7 && q?.active) return tabsState.filter((t) => t.windowId === 7 && t.active);
+        return tabsState.filter((t) => t.url.includes('gemini.google.com'));
+      },
+      async update(id, opts) {
+        tabUpdates.push({ id, opts });
+        if (opts.active === true) {
+          for (const t of tabsState) {
+            if (t.windowId === 7) t.active = t.id === id;
+          }
+        }
+        return tabsState.find((t) => t.id === id) || null;
+      },
+      async sendMessage(tabId, msg) {
+        if (tabId !== 20) return { ok: false };
+        stepCalls.push(msg.type);
+        const tab = tabsState.find((t) => t.id === 20);
+        const isWoken = winState === 'normal' && Boolean(tab?.active);
+        if (msg.type === 'STEP_INSERT_PROMPT') return { ok: true, inserted: true };
+        if (msg.type === 'STEP_SUBMIT_PROMPT') return { ok: true, clickedButton: true, immediateVerified: false };
+        if (msg.type === 'STEP_VERIFY_PROMPT') {
+          return isWoken ? { ok: true, sent: true, verified: true } : { ok: false, sent: false, verified: false, reason: 'send_unverified' };
+        }
+        return { ok: true };
+      },
+    },
+    action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+    notifications: { async create() {} },
+    scripting: { async executeScript() {} },
+  };
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return { ok: true, repos: [], activeCycles: [], recentCycles: [], driveCandidates: [], bridgeConfig: { stallTimeoutSec: 35 } };
+    },
+  });
+
+  try {
+    await import(`../extension/background.js?test13=${Date.now()}`);
+    const callBg = (msg, sender = { tab: tabsState[1] }) =>
+      new Promise((resolve) => {
+        bgMessageListener(msg, sender, resolve);
+      });
+
+    const handoffText = 'Fase 1 concluída!\n\nQuer ir para a Fase 2?';
+    const turnHash = Logic.fnv1aHash(`chat_wake1234:${handoffText}`);
+    const res = await callBg({
+      type: 'TURN_SETTLED',
+      chatId: 'chat_wake1234',
+      url: tabsState[1].url,
+      text: handoffText,
+      turnHash,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.classification.kind, 'PHASE_HANDOFF');
+    // Window was unminimized with focused: false (never stole focus!)
+    assert.ok(windowUpdates.some((u) => u.id === 7 && u.opts.state === 'normal' && u.opts.focused === false));
+    assert.equal(windowUpdates.some((u) => u.opts.focused === true), false);
+    // Tab 20 was temporarily activated, then Tab 10 was restored as active!
+    assert.ok(tabUpdates.some((u) => u.id === 20 && u.opts.active === true));
+    assert.ok(tabUpdates.some((u) => u.id === 10 && u.opts.active === true));
+    assert.equal(tabsState[0].active, true);
+    assert.equal(tabsState[1].active, false);
+    assert.ok(storageData.agy_bridge_store_v1.logs.some((l) => l.code === 'MICRO_WAKE_SENT'));
+    assert.equal(storageData.agy_bridge_store_v1.chats.chat_wake1234.lastUrl, 'https://gemini.google.com/u/1/app/chat_wake1234');
+  } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('14. background.js SW active poller auto-reopens closed chats preserving /u/1/ URL and settles PHASE_HANDOFF via PULL_TAB_SNAPSHOT without content push', async () => {
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
+      chats: {
+        closed_chat_01: {
+          continuousMode: true,
+          autoReconnect: true,
+          boundRepo: '',
+          doCommit: false,
+          doMerge: false,
+          doPush: false,
+          doDriveBackup: false,
+          lastUrl: 'https://gemini.google.com/u/1/app/closed_chat_01',
+          label: 'Closed Multi-Account Chat',
+        },
+        open_pull_chat: {
+          continuousMode: true,
+          autoReconnect: true,
+          boundRepo: '',
+          doCommit: false,
+          doMerge: false,
+          doPush: false,
+          doDriveBackup: false,
+          lastUrl: 'https://gemini.google.com/u/1/app/open_pull_chat',
+        },
+      },
+      logs: [],
+    },
+  };
+
+  const openTabs = [
+    { id: 33, url: 'https://gemini.google.com/u/1/app/open_pull_chat', active: false, windowId: 1 },
+  ];
+  const createdTabs = [];
+  const stepDispatches = [];
+  let alarmListener = null;
+
+  const handoffText = 'Fase 4 concluída.\n\nPodemos avançar para a Fase 5?';
+  const expectedHash = Logic.fnv1aHash(`open_pull_chat:${handoffText}`);
+
+  globalThis.chrome = {
+    runtime: {
+      id: 'bg-test-14',
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: { addListener() {} },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = storageData[k];
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storageData, obj);
+        },
+      },
+    },
+    alarms: {
+      async get() {
+        return null;
+      },
+      async create() {},
+      async clear() {},
+      onAlarm: {
+        addListener(fn) {
+          alarmListener = fn;
+        },
+      },
+    },
+    tabs: {
+      async query() {
+        return openTabs;
+      },
+      async create(opts) {
+        const tab = { id: 100 + createdTabs.length, ...opts };
+        createdTabs.push(tab);
+        openTabs.push(tab);
+        return tab;
+      },
+      async update() {},
+      async sendMessage(tabId, msg) {
+        if (tabId === 33 && msg.type === 'PULL_TAB_SNAPSHOT') {
+          return {
+            ok: true,
+            chatId: 'open_pull_chat',
+            url: openTabs[0].url,
+            hidden: true,
+            isStreaming: false,
+            userTypingActive: false,
+            selectorAudit: { composer: { found: true, empty: true }, sendButton: { found: false, idleHidden: true } },
+            disconnectSignal: { detected: false },
+            assistantText: handoffText,
+            turnHash: expectedHash,
+          };
+        }
+        if (tabId === 33 && msg.type === 'STEP_INSERT_PROMPT') {
+          stepDispatches.push(msg);
+          return { ok: true, inserted: true };
+        }
+        if (tabId === 33 && msg.type === 'STEP_SUBMIT_PROMPT') {
+          return { ok: true, clickedButton: true, immediateVerified: true };
+        }
+        return { ok: true };
+      },
+    },
+    action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+    notifications: { async create() {} },
+    scripting: { async executeScript() {} },
+  };
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return { ok: true, repos: [], activeCycles: [], recentCycles: [], driveCandidates: [], bridgeConfig: { stallTimeoutSec: 35 } };
+    },
+  });
+
+  try {
+    await import(`../extension/background.js?test14=${Date.now()}`);
+    assert.equal(typeof alarmListener, 'function');
+
+    // First poll: auto-reopens closed_chat_01 preserving /u/1/app/closed_chat_01 and observes open_pull_chat hash
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(createdTabs.length, 1);
+    assert.equal(createdTabs[0].url, 'https://gemini.google.com/u/1/app/closed_chat_01');
+    assert.equal(createdTabs[0].active, false);
+    assert.equal(createdTabs[0].pinned, true);
+    assert.ok(storageData.agy_bridge_store_v1.logs.some((l) => l.code === 'CHAT_AUTO_REOPENED' && l.chatId === 'closed_chat_01'));
+    assert.equal(stepDispatches.length, 0);
+
+    // Wait >= 2400ms for SW-side quiescence, then trigger poll again -> settles & dispatches PHASE_HANDOFF!
+    await new Promise((r) => setTimeout(r, 2500));
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(stepDispatches.length, 1);
+    assert.ok(stepDispatches[0].prompt.includes('Fase 4'));
+    assert.ok(stepDispatches[0].prompt.includes('Fase 5'));
+    assert.equal(storageData.agy_bridge_runtime_v1.open_pull_chat.lastAutoDispatchedTurnHash, expectedHash);
+  } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('15. background.js handles POPUP_SAVE_BG_POLICY, POPUP_MOVE_TO_WORKER_WINDOW, POPUP_REOPEN_CLOSED_NOW, POPUP_OPEN_SAVED_CHAT, pendingUrl, null chatId hygiene, and windows.onRemoved', async () => {
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
+      chats: {
+        cont_open_01: {
+          continuousMode: true,
+          autoReconnect: true,
+          lastUrl: 'https://gemini.google.com/u/1/app/cont_open_01',
+        },
+        cont_closed_02: {
+          continuousMode: true,
+          autoReconnect: true,
+          lastUrl: 'https://gemini.google.com/u/2/app/cont_closed_02',
+        },
+        paused_chat_03: {
+          continuousMode: false,
+          autoReconnect: false,
+          lastUrl: 'https://gemini.google.com/app/paused_chat_03',
+        },
+      },
+      logs: [],
+    },
+  };
+
+  let nextWinId = 500;
+  let nextTabId = 200;
+  const windowsMap = new Map([[1, { id: 1, state: 'normal', focused: true }]]);
+  const openTabs = [
+    { id: 101, url: '', pendingUrl: 'https://gemini.google.com/u/1/app/cont_open_01', active: false, windowId: 1 },
+  ];
+  const createdWindows = [];
+  const movedTabs = [];
+  const createdTabs = [];
+  const updatedTabs = [];
+  let bgMessageListener = null;
+  let windowRemovedListener = null;
+  let alarmListener = null;
+  let fetchCount = 0;
+
+  globalThis.chrome = {
+    runtime: {
+      id: 'bg-test-15',
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: {
+        addListener(fn) {
+          bgMessageListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = storageData[k];
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storageData, obj);
+        },
+      },
+    },
+    alarms: {
+      async get() {
+        return null;
+      },
+      async create() {},
+      async clear() {},
+      onAlarm: {
+        addListener(fn) {
+          alarmListener = fn;
+        },
+      },
+    },
+    windows: {
+      onRemoved: {
+        addListener(fn) {
+          windowRemovedListener = fn;
+        },
+      },
+      async get(id) {
+        const w = windowsMap.get(id);
+        if (!w) throw new Error('window not found');
+        return w;
+      },
+      async create(opts) {
+        const id = nextWinId++;
+        const win = { id, state: 'normal', focused: Boolean(opts.focused), tabs: [] };
+        windowsMap.set(id, win);
+        if (opts.url) {
+          const t = { id: nextTabId++, url: '', pendingUrl: opts.url, active: true, windowId: id };
+          openTabs.push(t);
+          win.tabs.push(t);
+        } else if (opts.tabId) {
+          const existing = openTabs.find((t) => t.id === opts.tabId);
+          if (existing) {
+            existing.windowId = id;
+            win.tabs.push(existing);
+          }
+        }
+        createdWindows.push({ id, opts });
+        return win;
+      },
+      async update(id, opts) {
+        const w = windowsMap.get(id);
+        if (w) Object.assign(w, opts);
+        return w || null;
+      },
+    },
+    tabs: {
+      async get(id) {
+        return openTabs.find((t) => t.id === id) || null;
+      },
+      async query(q) {
+        if (q?.active && q?.currentWindow) return openTabs.slice(0, 1);
+        return openTabs;
+      },
+      async create(opts) {
+        const t = { id: nextTabId++, url: '', pendingUrl: opts.url, active: Boolean(opts.active), windowId: opts.windowId || 1 };
+        openTabs.push(t);
+        createdTabs.push(t);
+        return t;
+      },
+      async move(tabId, opts) {
+        const t = openTabs.find((x) => x.id === tabId);
+        if (t && opts?.windowId != null) t.windowId = opts.windowId;
+        movedTabs.push({ tabId, opts });
+        return t || null;
+      },
+      async update(id, opts) {
+        updatedTabs.push({ id, opts });
+        return openTabs.find((t) => t.id === id) || null;
+      },
+      async sendMessage() {
+        return { ok: false };
+      },
+    },
+    action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+    notifications: { async create() {} },
+    scripting: { async executeScript() {} },
+  };
+
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, repos: [], activeCycles: [], recentCycles: [], driveCandidates: [], bridgeConfig: { stallTimeoutSec: 35 } };
+      },
+    };
+  };
+
+  try {
+    await import(`../extension/background.js?test15=${Date.now()}`);
+    const callBg = (msg, sender = {}) =>
+      new Promise((resolve) => {
+        bgMessageListener(msg, sender, resolve);
+      });
+
+    // 1. Null chatId heartbeat on root Gemini URL must NOT create a bogus "null" runtime entry
+    await callBg(
+      { type: 'CONTENT_HEARTBEAT', chatId: null, url: 'https://gemini.google.com/', isStreaming: false, userTypingActive: false },
+      { tab: { id: 99, url: 'https://gemini.google.com/' } },
+    );
+    assert.equal(Object.hasOwn(storageData.agy_bridge_runtime_v1 || {}, 'null'), false);
+
+    // 2. pendingUrl open-tab detection surfaces cont_open_01 in openChatIds
+    const snap1 = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 101 });
+    assert.deepEqual(snap1.openChatIds, ['cont_open_01']);
+
+    // 3. POPUP_SAVE_BG_POLICY updates backgroundPolicy flags
+    const savedPolicySnap = await callBg({
+      type: 'POPUP_SAVE_BG_POLICY',
+      policy: { autoReopenClosedChats: false, microWakeHiddenTabs: false },
+      activeTabId: 101,
+    });
+    assert.equal(savedPolicySnap.store.backgroundPolicy.autoReopenClosedChats, false);
+    assert.equal(savedPolicySnap.store.backgroundPolicy.microWakeHiddenTabs, false);
+
+    // 4. POPUP_MOVE_TO_WORKER_WINDOW creates unfocused worker window, opens closed continuous chat, and moves open continuous tab
+    const workerRes = await callBg({ type: 'POPUP_MOVE_TO_WORKER_WINDOW', activeChatId: 'cont_open_01', activeTabId: 101 });
+    assert.equal(workerRes.ok, true);
+    assert.equal(workerRes.windowId, 500);
+    assert.equal(workerRes.openedCount, 1);
+    assert.equal(workerRes.movedCount, 1);
+    assert.equal(createdWindows[0].opts.focused, false);
+    assert.equal(createdWindows[0].opts.url, 'https://gemini.google.com/u/2/app/cont_closed_02');
+    assert.equal(movedTabs[0].opts.windowId, 500);
+    assert.equal(storageData.agy_bridge_store_v1.backgroundPolicy.useWorkerWindow, true);
+    assert.equal(storageData.agy_bridge_store_v1.backgroundPolicy.workerWindowId, 500);
+
+    // 5. POPUP_OPEN_SAVED_CHAT creates a tab for paused_chat_03, and POPUP_REOPEN_CLOSED_NOW skips paused chat
+    const reopenRes = await callBg({ type: 'POPUP_REOPEN_CLOSED_NOW', activeTabId: 101 });
+    assert.equal(reopenRes.ok, true);
+    assert.equal(reopenRes.reopenedCount, 0);
+
+    const openPausedRes = await callBg({ type: 'POPUP_OPEN_SAVED_CHAT', chatId: 'paused_chat_03', activeTabId: 101 });
+    assert.equal(openPausedRes.ok, true);
+    assert.ok(createdTabs.some((t) => t.pendingUrl === 'https://gemini.google.com/app/paused_chat_03' && t.active === true));
+
+    // 6. windows.onRemoved resets workerWindowId to null
+    windowsMap.delete(500);
+    windowRemovedListener(500);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(storageData.agy_bridge_store_v1.backgroundPolicy.workerWindowId, null);
+
+    // 7. Idle poll with only paused chats and 0 open tabs must NOT hit loopback /bridge/status
+    storageData.agy_bridge_store_v1.chats = { paused_chat_03: storageData.agy_bridge_store_v1.chats.paused_chat_03 };
+    openTabs.length = 0;
+    fetchCount = 0;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(fetchCount, 0);
+  } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
   }

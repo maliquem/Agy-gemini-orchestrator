@@ -541,6 +541,9 @@ function checkTestGate(repoRoot, store) {
       message: `Latest Orchestrator cycle (${latest.id}) ended with status "failed".`,
     };
   }
+  if (latest.status === 'approved') {
+    return { ok: true, cycle: latest };
+  }
   if (latestRound?.verification?.enforced && latestRound?.verification?.passed === false) {
     return {
       ok: false,

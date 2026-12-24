@@ -52,6 +52,13 @@
     ],
   });
 
+  const DEFAULT_BACKGROUND_POLICY = Object.freeze({
+    autoReopenClosedChats: true,
+    microWakeHiddenTabs: true,
+    useWorkerWindow: false,
+    workerWindowId: null,
+  });
+
   const DEFAULT_CHAT_CONFIG = Object.freeze({
     continuousMode: false,
     autoReconnect: false,
@@ -116,6 +123,42 @@
       return 'draft';
     }
     return null;
+  }
+
+  function buildGeminiChatUrl(chatId, savedLastUrl = '') {
+    const id = String(chatId || '').trim();
+    if (!id || id === 'draft' || id === 'new' || !/^[a-zA-Z0-9_-]{4,128}$/.test(id)) {
+      return null;
+    }
+    const rawSaved = String(savedLastUrl || '').trim();
+    if (rawSaved) {
+      try {
+        const parsed = new URL(rawSaved);
+        if (
+          parsed.protocol === 'https:' &&
+          /^([a-z0-9-]+\.)*gemini\.google\.com$/i.test(parsed.hostname) &&
+          extractGeminiChatId(parsed.href) === id
+        ) {
+          return parsed.href;
+        }
+      } catch {
+        // ignore invalid savedLastUrl and fall back to canonical /app/<chatId>
+      }
+    }
+    return `https://gemini.google.com/app/${encodeURIComponent(id)}`;
+  }
+
+  function shouldKeepChatOpen({ chatId, chatConfig, bridgeStatus = null } = {}) {
+    if (!buildGeminiChatUrl(chatId)) return false;
+    if (chatConfig?.continuousMode) return true;
+    if (
+      Boolean(chatConfig?.autoReconnect) &&
+      Boolean(String(chatConfig?.boundRepo || '').trim()) &&
+      Boolean(findRelevantCycle(bridgeStatus, chatConfig, { allowUnboundSingle: false }))
+    ) {
+      return true;
+    }
+    return false;
   }
 
   const PHASE_UNIT_SRC =
@@ -391,19 +434,15 @@
   }
 
   function buildRecoveryPrompt({ reason, cycle } = {}) {
-    const cycleRef = cycle?.id
-      ? `o ciclo \`${cycle.id}\` (${cycle.title || cycle.repoName || 'ativo'})`
-      : 'o ciclo ativo via `list_cycles`';
-    if (reason === 'awaiting_review_stalled') {
-      return (
-        `[AGY Carbon Bridge] ${cycleRef} já está em \`awaiting_review\`. ` +
-        `Chame \`poll_cycle\`${cycle?.id ? ` (cycle_id: "${cycle.id}")` : ''}, faça a revisão com \`submit_review\` e continue o loop autônomo até concluir 100% do plano.`
-      );
+    let cycleRef = 'o último ciclo em andamento';
+    if (cycle?.id) {
+      const label = cycle.title || cycle.repoName || '';
+      cycleRef = label ? `o ciclo ${cycle.id} (${label})` : `o ciclo ${cycle.id}`;
     }
-    return (
-      `[AGY Carbon Bridge] A conexão/stream no Gemini Web oscilou (${reason || 'reconnect'}). ` +
-      `Retome imediatamente chamando \`poll_cycle\` para ${cycleRef} e continue o loop autônomo até concluir 100% do plano.`
-    );
+    if (reason === 'awaiting_review_stalled') {
+      return `Pode verificar, aprovar e aplicar os próximos passos para ${cycleRef}, que já terminou a execução, e continuar o plano.`;
+    }
+    return `A conexão oscilou aqui. Pode verificar o andamento de ${cycleRef} e continuar aplicando o plano.`;
   }
 
   function buildNextPhasePrompt({ completedPhase, nextPhase, gitResult, backupResult, customTemplate } = {}) {
@@ -437,11 +476,8 @@
         .replace(/\{pipelineSummary\}/g, notes.join(' | ') || 'ok');
     }
 
-    const summaryPrefix = notes.length > 0 ? `${notes.join(' · ')}. ` : '';
-    return (
-      `[AGY Carbon Bridge] ${doneLabel} confirmada (${summaryPrefix || 'pronta'}). ` +
-      `Prossiga agora mesmo para ${nextLabel} mantendo o loop autônomo contínuo (start_cycle → poll_cycle → submit_review) sem parar para pedir confirmação.`
-    );
+    const summaryDetail = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
+    return `${doneLabel} pronta${summaryDetail}. Pode aplicar e seguir agora com ${nextLabel}.`;
   }
 
   function collectDiagnosticCodes({ bridgeReachable, bridgeNeedsRestart, selectorAudit, tabRuntime, recentLogs, chatId = null } = {}) {
@@ -592,10 +628,13 @@
   return {
     DEFAULT_BRIDGE_URL,
     DEFAULT_SELECTORS,
+    DEFAULT_BACKGROUND_POLICY,
     DEFAULT_CHAT_CONFIG,
     normalizeTextForMatch,
     fnv1aHash,
     extractGeminiChatId,
+    buildGeminiChatUrl,
+    shouldKeepChatOpen,
     classifyAssistantTurn,
     detectDisconnectSignal,
     computeRecoveryBackoffMs,

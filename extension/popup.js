@@ -13,6 +13,7 @@ function createStandalonePreviewSnapshot() {
     store: {
       bridgeUrl: 'http://127.0.0.1:4877',
       theme: 'dark',
+      backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
       chats: {
         '9a8f21b4c011e7d2': {
           continuousMode: true,
@@ -113,6 +114,7 @@ function createStandalonePreviewSnapshot() {
     },
     activeTabId: 101,
     activeChatId: '9a8f21b4c011e7d2',
+    openChatIds: ['9a8f21b4c011e7d2'],
     activeChatConfig: {
       continuousMode: true,
       autoReconnect: true,
@@ -231,8 +233,9 @@ function renderCyclesList(containerEl, countEl, items, { isActiveList = false } 
   }
 }
 
-function renderSavedChats(store, activeChatId) {
+function renderSavedChats(store, activeChatId, openChatIds = []) {
   const entries = Object.entries(store?.chats || {});
+  const openSet = new Set(Array.isArray(openChatIds) ? openChatIds : []);
   $('saved-chats-count').textContent = String(entries.length);
   const container = $('saved-chats-list');
   container.innerHTML = '';
@@ -244,6 +247,7 @@ function renderSavedChats(store, activeChatId) {
     return;
   }
   for (const [cid, cfg] of entries) {
+    const isOpen = openSet.has(cid);
     const row = document.createElement('div');
     row.className = 'list-item';
 
@@ -258,9 +262,35 @@ function renderSavedChats(store, activeChatId) {
     sub.textContent = `${cid} · ${repoName} · ${cfg.doCommit ? 'Commit' : ''}${cfg.doMerge ? '+Merge' : ''}${cfg.doPush ? '+Push' : ''}${cfg.doDriveBackup ? '+Drive' : ''}`;
     main.append(title, sub);
 
+    const actions = document.createElement('div');
+    actions.className = 'list-item-actions';
+
+    const openBadge = document.createElement('span');
+    openBadge.className = `badge ${isOpen ? 'ok' : 'warn'}`;
+    openBadge.textContent = isOpen ? 'Aberta' : 'Fechada';
+
     const badge = document.createElement('span');
     badge.className = `badge ${cfg.continuousMode ? 'blue' : ''}`;
     badge.textContent = cfg.continuousMode ? 'ON' : 'OFF';
+
+    actions.append(openBadge, badge);
+
+    if (!isOpen) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn btn-sm';
+      openBtn.textContent = 'Abrir';
+      openBtn.addEventListener('click', async () => {
+        const res = await sendBg({
+          type: 'POPUP_OPEN_SAVED_CHAT',
+          chatId: cid,
+          activeTabId: uiState.snapshot?.activeTabId,
+        });
+        if (res?.snapshot) uiState.snapshot = res.snapshot;
+        renderSnapshot();
+      });
+      actions.append(openBtn);
+    }
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
@@ -270,8 +300,9 @@ function renderSavedChats(store, activeChatId) {
       uiState.snapshot = await sendBg({ type: 'POPUP_DELETE_CHAT', chatId: cid, activeTabId: uiState.snapshot?.activeTabId });
       renderSnapshot();
     });
+    actions.append(delBtn);
 
-    row.append(main, badge, delBtn);
+    row.append(main, actions);
     container.appendChild(row);
   }
 }
@@ -358,7 +389,11 @@ function renderSnapshot() {
   renderCyclesList($('recent-cycles-list'), $('recent-cycles-count'), snap.bridgeStatus?.recentCycles || []);
 
   // Chats tab
-  renderSavedChats(snap.store, chatId);
+  const bgPolicy = { ...Logic.DEFAULT_BACKGROUND_POLICY, ...(snap.store?.backgroundPolicy || {}) };
+  $('chk-bg-reopen').checked = bgPolicy.autoReopenClosedChats !== false;
+  $('chk-bg-microwake').checked = bgPolicy.microWakeHiddenTabs !== false;
+  $('chk-bg-workerwin').checked = Boolean(bgPolicy.useWorkerWindow);
+  renderSavedChats(snap.store, chatId, snap.openChatIds || []);
   $('input-chat-label').value = cfg.label || '';
   $('input-chat-stall').value = String(Math.round((Number(cfg.stallTimeoutMs) || 35000) / 1000));
   $('input-chat-merge-branch').value = cfg.mergeTargetBranch || 'auto';
@@ -545,6 +580,69 @@ function wireEvents() {
       mergeTargetBranch: $('input-chat-merge-branch').value.trim() || 'auto',
       customPromptTemplate: $('input-chat-template').value,
     });
+  });
+
+  const saveBgPolicy = async (patch) => {
+    if (!hasChromeExtension) {
+      uiState.snapshot.store.backgroundPolicy = {
+        ...Logic.DEFAULT_BACKGROUND_POLICY,
+        ...(uiState.snapshot.store.backgroundPolicy || {}),
+        ...patch,
+      };
+      renderSnapshot();
+      return;
+    }
+    uiState.snapshot = await sendBg({
+      type: 'POPUP_SAVE_BG_POLICY',
+      policy: patch,
+      activeTabId: uiState.snapshot?.activeTabId,
+    });
+    renderSnapshot();
+  };
+
+  $('chk-bg-reopen').addEventListener('change', (e) => saveBgPolicy({ autoReopenClosedChats: e.target.checked }));
+  $('chk-bg-microwake').addEventListener('change', (e) => saveBgPolicy({ microWakeHiddenTabs: e.target.checked }));
+  $('chk-bg-workerwin').addEventListener('change', (e) => saveBgPolicy({ useWorkerWindow: e.target.checked }));
+
+  $('btn-open-worker-win').addEventListener('click', async () => {
+    setFeedback('bg-policy-feedback', 'Movendo chats contínuos para a Janela Worker...', false);
+    const res = await sendBg({
+      type: 'POPUP_MOVE_TO_WORKER_WINDOW',
+      activeChatId: uiState.snapshot?.activeChatId,
+      activeTabId: uiState.snapshot?.activeTabId,
+    });
+    if (res?.snapshot) uiState.snapshot = res.snapshot;
+    renderSnapshot();
+    if (!hasChromeExtension) {
+      setFeedback('bg-policy-feedback', 'Preview: Janela Worker configurada.', false);
+      return;
+    }
+    setFeedback(
+      'bg-policy-feedback',
+      res?.ok
+        ? `Janela Worker ativa (${res.movedCount || 0} movida(s), ${res.openedCount || 0} reaberta(s)).`
+        : res?.message || 'Não foi possível criar a Janela Worker.',
+      !res?.ok,
+    );
+  });
+
+  $('btn-reopen-closed-now').addEventListener('click', async () => {
+    setFeedback('bg-policy-feedback', 'Verificando chats fechados...', false);
+    const res = await sendBg({
+      type: 'POPUP_REOPEN_CLOSED_NOW',
+      activeTabId: uiState.snapshot?.activeTabId,
+    });
+    if (res?.snapshot) uiState.snapshot = res.snapshot;
+    renderSnapshot();
+    if (!hasChromeExtension) {
+      setFeedback('bg-policy-feedback', 'Preview: 1 chat fechado verificado.', false);
+      return;
+    }
+    setFeedback(
+      'bg-policy-feedback',
+      res?.ok ? `${res.reopenedCount || 0} chat(s) reaberto(s) em 2º plano.` : res?.message || 'Erro ao reabrir chats.',
+      !res?.ok,
+    );
   });
 
   $('btn-manual-git').addEventListener('click', async () => {

@@ -435,6 +435,17 @@ body {
   flex-shrink: 0;
 }
 
+.chip-toggle-wide {
+  grid-column: span 2;
+}
+
+.list-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
 .action-row {
   display: flex;
   gap: 6px;

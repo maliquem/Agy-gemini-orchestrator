@@ -133,6 +133,22 @@
       <section class="panel" id="tab-chats">
         <div class="card">
           <div class="card-head">
+            <div class="card-title">Execução em 2º Plano 24/7</div>
+          </div>
+          <div class="toggles-grid">
+            <label class="chip-toggle"><input type="checkbox" id="chk-bg-reopen" /><span>Reabrir Fechados</span></label>
+            <label class="chip-toggle"><input type="checkbox" id="chk-bg-microwake" /><span>Micro-Wake (Sem Foco)</span></label>
+            <label class="chip-toggle chip-toggle-wide"><input type="checkbox" id="chk-bg-workerwin" /><span>Usar Janela Worker Dedicada</span></label>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-open-worker-win">Mover Contínuos p/ Janela Worker</button>
+            <button type="button" class="btn" id="btn-reopen-closed-now">Reabrir Agora</button>
+          </div>
+          <div class="inline-feedback hidden" id="bg-policy-feedback"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <div class="card-title">Chats Gemini Vinculados</div>
             <span class="badge tabular" id="saved-chats-count">0</span>
           </div>

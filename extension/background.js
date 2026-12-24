@@ -8,10 +8,19 @@ const MAX_RUNTIMES = 50;
 const PENDING_NEXT_PHASE_TTL_MS = 5 * 60_000;
 const POLL_ALARM_NAME = 'agy_bridge_poll';
 const BACKUP_ALARM_NAME = 'agy_drive_backup_schedule';
+const SW_POLL_INTERVAL_MS = 4000;
+const SW_QUIESCENCE_MS = 2400;
+const REOPEN_COOLDOWN_MS = 45_000;
+const STEP_AFTER_INSERT_MS = 220;
+const STEP_AFTER_SUBMIT_MS = 700;
+const MICRO_WAKE_SETTLE_MS = 320;
+const MICRO_WAKE_AFTER_INSERT_MS = 150;
+const MICRO_WAKE_AFTER_SUBMIT_MS = 450;
 
 const DEFAULT_STORE = {
   bridgeUrl: Logic.DEFAULT_BRIDGE_URL,
   theme: 'dark',
+  backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
   chats: {},
   customSelectors: {
     composer: '',
@@ -26,11 +35,35 @@ const DEFAULT_STORE = {
 
 let storeChain = Promise.resolve();
 let runtimeChain = Promise.resolve();
+let microWakeChain = Promise.resolve();
+let reopenChain = Promise.resolve();
 const activePipelines = new Set();
 const activeRecoveries = new Set();
 const activePendingDispatches = new Set();
+const inFlightTurnLocks = new Set();
+const reopenCooldownMap = new Map();
+const swTurnObservation = new Map();
+const keepAlivePorts = new Set();
+const injectedTabOnce = new Set();
+const pinnedAutoDiscardableTabs = new Set();
 const inFlightHealth = new Map();
 const resolvedBridgeBases = new Map();
+let isPollingMonitoredTabs = false;
+let lastSwPollAt = 0;
+
+function maybeMarkTabNonDiscardable(tabOrId) {
+  const tabId = typeof tabOrId === 'number' ? tabOrId : tabOrId?.id;
+  const autoDiscardable = typeof tabOrId === 'object' ? tabOrId?.autoDiscardable : undefined;
+  if (!tabId || autoDiscardable === false || pinnedAutoDiscardableTabs.has(tabId)) return;
+  pinnedAutoDiscardableTabs.add(tabId);
+  chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {
+    pinnedAutoDiscardableTabs.delete(tabId);
+  });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function withStoreLock(fn) {
   const next = storeChain.then(fn, fn);
@@ -44,6 +77,26 @@ function withRuntimeLock(fn) {
   return next;
 }
 
+function withMicroWakeLock(fn) {
+  const next = microWakeChain.then(fn, fn);
+  microWakeChain = next.catch(() => {});
+  return next;
+}
+
+function withReopenLock(fn) {
+  const next = reopenChain.then(fn, fn);
+  reopenChain = next.catch(() => {});
+  return next;
+}
+
+function getTabUrl(tab) {
+  return tab?.url || tab?.pendingUrl || '';
+}
+
+function getTabChatId(tab) {
+  return Logic.extractGeminiChatId(getTabUrl(tab));
+}
+
 function resolveMessageChatId(msg, sender) {
   return Logic.extractGeminiChatId(sender?.tab?.url || msg?.url || '') || msg?.chatId || null;
 }
@@ -55,10 +108,42 @@ async function readStore() {
   return {
     bridgeUrl: Logic.sanitizeBridgeUrl(raw.bridgeUrl) || Logic.DEFAULT_BRIDGE_URL,
     theme: raw.theme === 'light' ? 'light' : 'dark',
+    backgroundPolicy: {
+      ...Logic.DEFAULT_BACKGROUND_POLICY,
+      ...(raw.backgroundPolicy && typeof raw.backgroundPolicy === 'object' ? raw.backgroundPolicy : {}),
+    },
     chats: raw.chats && typeof raw.chats === 'object' ? raw.chats : {},
     customSelectors: { ...DEFAULT_STORE.customSelectors, ...(raw.customSelectors || {}) },
     logs: Array.isArray(raw.logs) ? raw.logs.slice(-MAX_LOGS) : [],
   };
+}
+
+async function maybePersistChatLastUrl(chatId, rawUrl) {
+  if (!chatId || !rawUrl) return;
+  let normalizedUrl = '';
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    if (
+      parsed.protocol === 'https:' &&
+      /^([a-z0-9-]+\.)*gemini\.google\.com$/i.test(parsed.hostname) &&
+      Logic.extractGeminiChatId(parsed.href) === chatId
+    ) {
+      normalizedUrl = parsed.href;
+    }
+  } catch {
+    return;
+  }
+  if (!normalizedUrl) return;
+  await withStoreLock(async () => {
+    const store = await readStore();
+    if (!store.chats || !Object.hasOwn(store.chats, chatId)) return;
+    if (store.chats[chatId]?.lastUrl === normalizedUrl) return;
+    store.chats[chatId] = {
+      ...store.chats[chatId],
+      lastUrl: normalizedUrl,
+    };
+    await writeStore(store);
+  });
 }
 
 async function writeStore(store) {
@@ -288,7 +373,7 @@ async function syncTabsForChat(chatId, store, bridgeStatus, runtime) {
     const customSelectors = parseCustomSelectors(store.customSelectors);
     for (const tab of tabs) {
       if (!tab.id) continue;
-      if (Logic.extractGeminiChatId(tab.url || '') !== chatId) continue;
+      if (getTabChatId(tab) !== chatId) continue;
       chrome.tabs
         .sendMessage(tab.id, {
           type: 'STATE_SYNC',
@@ -319,7 +404,7 @@ async function triggerContinuousCatchUp(chatId) {
     const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
     for (const tab of tabs) {
       if (!tab.id) continue;
-      if (Logic.extractGeminiChatId(tab.url || '') !== chatId) continue;
+      if (getTabChatId(tab) !== chatId) continue;
       chrome.tabs.sendMessage(tab.id, { type: 'RECHECK_LATEST_TURN' }).catch(() => {});
     }
   } catch {
@@ -370,11 +455,11 @@ async function ensureWatchdogAndOpenTabs({ injectContent = false } = {}) {
     const store = injectContent ? await readStore() : null;
     for (const tab of tabs) {
       if (!tab?.id) continue;
-      chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+      maybeMarkTabNonDiscardable(tab);
       if (injectContent && chrome.scripting?.executeScript) {
         try {
           await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['logic.js', 'content.js'] });
-          const cid = Logic.extractGeminiChatId(tab.url || '');
+          const cid = getTabChatId(tab);
           if (cid && store && getChatConfigFromStore(store, cid).continuousMode) {
             setTimeout(() => {
               Promise.resolve(chrome.tabs.sendMessage(tab.id, { type: 'RECHECK_LATEST_TURN' })).catch(() => {});
@@ -537,17 +622,174 @@ async function executeGitAndDriveForChat({
   return { ok: true, gitResult, backupResult };
 }
 
-async function injectPromptIntoTab(tabId, prompt, reason, { force = false } = {}) {
+async function runUnfocusedMicroWake(tabId, prompt, store) {
+  return withMicroWakeLock(async () => {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab) return { ok: false, sent: false, reason: 'send_unverified' };
+    const win = tab.windowId != null ? await chrome.windows.get(tab.windowId).catch(() => null) : null;
+    const wasMinimized = win?.state === 'minimized';
+    const wasInactive = !tab.active;
+    if (!wasMinimized && !wasInactive) {
+      return { ok: false, sent: false, reason: 'send_unverified' };
+    }
+
+    const [prevActive] =
+      wasInactive && tab.windowId != null
+        ? await chrome.tabs.query({ windowId: tab.windowId, active: true }).catch(() => [])
+        : [];
+
+    try {
+      if (wasMinimized && win?.id != null && typeof chrome.windows?.update === 'function') {
+        await chrome.windows.update(win.id, { state: 'normal', focused: false });
+      }
+      if (wasInactive && typeof chrome.tabs?.update === 'function') {
+        await chrome.tabs.update(tabId, { active: true });
+      }
+
+      await sleep(MICRO_WAKE_SETTLE_MS);
+      let wakeVer = await chrome.tabs.sendMessage(tabId, { type: 'STEP_VERIFY_PROMPT' });
+      if (!wakeVer?.verified) {
+        const wakeIns = await chrome.tabs.sendMessage(tabId, {
+          type: 'STEP_INSERT_PROMPT',
+          prompt,
+          force: true,
+        });
+        if (!wakeIns?.ok) {
+          return {
+            ok: false,
+            sent: false,
+            stage: 'micro_wake',
+            reason: wakeIns?.reason || 'insert_failed',
+          };
+        }
+        await sleep(MICRO_WAKE_AFTER_INSERT_MS);
+        await chrome.tabs.sendMessage(tabId, { type: 'STEP_SUBMIT_PROMPT' });
+        await sleep(MICRO_WAKE_AFTER_SUBMIT_MS);
+        wakeVer = await chrome.tabs.sendMessage(tabId, { type: 'STEP_VERIFY_PROMPT' });
+      }
+
+      const verified = Boolean(wakeVer?.verified);
+      if (verified) {
+        await appendLog({
+          level: 'info',
+          code: 'MICRO_WAKE_SENT',
+          chatId: getTabChatId(tab) || '',
+          message: 'Envio concluído em 2º plano via Micro-Wake sem roubar foco',
+        });
+      }
+      return {
+        ok: verified,
+        sent: verified,
+        verified,
+        stage: 'micro_wake',
+        ...(verified ? {} : { reason: 'send_unverified' }),
+      };
+    } finally {
+      const inWorkerWin = Boolean(
+        store.backgroundPolicy?.useWorkerWindow &&
+          store.backgroundPolicy?.workerWindowId != null &&
+          win?.id === store.backgroundPolicy.workerWindowId,
+      );
+      if (
+        wasInactive &&
+        prevActive?.id &&
+        prevActive.id !== tabId &&
+        !inWorkerWin &&
+        typeof chrome.tabs?.update === 'function'
+      ) {
+        await chrome.tabs.update(prevActive.id, { active: true }).catch(() => {});
+      }
+    }
+  });
+}
+
+async function injectPromptIntoTab(tabId, prompt, reason, { force = false, allowMicroWake = true } = {}) {
   try {
-    const res = await chrome.tabs.sendMessage(tabId, {
-      type: 'INJECT_AND_SEND',
+    const ins = await chrome.tabs.sendMessage(tabId, {
+      type: 'STEP_INSERT_PROMPT',
       prompt,
-      reason,
       force,
     });
-    return res || { ok: false, reason: 'no_response' };
+    if (
+      !ins ||
+      (ins.ok === false && /unknown message type/i.test(String(ins.message || ''))) ||
+      (ins.ok === true && typeof ins.inserted !== 'boolean')
+    ) {
+      const legacyRes = await chrome.tabs.sendMessage(tabId, {
+        type: 'INJECT_AND_SEND',
+        prompt,
+        reason,
+        force,
+      });
+      return legacyRes || { ok: false, sent: false, reason: 'no_response' };
+    }
+
+    if (!ins.ok) {
+      return { ok: false, sent: false, reason: ins.reason || 'insert_failed' };
+    }
+
+    await sleep(STEP_AFTER_INSERT_MS);
+    const sub = await chrome.tabs.sendMessage(tabId, { type: 'STEP_SUBMIT_PROMPT' });
+    if (sub?.immediateVerified) {
+      return { ok: true, sent: true, verified: true, stage: 'silent_immediate' };
+    }
+
+    await sleep(STEP_AFTER_SUBMIT_MS);
+    const ver = await chrome.tabs.sendMessage(tabId, { type: 'STEP_VERIFY_PROMPT' });
+    if (ver?.verified) {
+      return { ok: true, sent: true, verified: true, stage: 'silent' };
+    }
+
+    const store = await readStore();
+    if (
+      allowMicroWake === false ||
+      store.backgroundPolicy?.microWakeHiddenTabs === false ||
+      typeof chrome.tabs?.get !== 'function' ||
+      typeof chrome.windows?.get !== 'function'
+    ) {
+      return { ok: false, sent: false, reason: ver?.reason || 'send_unverified' };
+    }
+
+    return await runUnfocusedMicroWake(tabId, prompt, store);
   } catch (err) {
-    return { ok: false, reason: err?.message || 'tab_unreachable' };
+    return { ok: false, sent: false, reason: err?.message || 'tab_unreachable' };
+  }
+}
+
+function createDefaultRuntime(chatId) {
+  return {
+    chatId,
+    isStreaming: false,
+    userTypingActive: false,
+    lastTurnHash: '',
+    lastAutoDispatchedTurnHash: '',
+    lastTurnClassification: null,
+    disconnectSignal: null,
+    consecutiveAutoRecoveries: 0,
+    lastAutoRecoveryAt: 0,
+    lastRecoveredCycleStamp: '',
+    lastStreamEndAt: 0,
+    lastTurnSettledAt: 0,
+    trackedCycleId: null,
+    selectorAudit: null,
+    lastPipelineErrorCode: '',
+    lastPipelineSummary: '',
+    pendingNextPhasePrompt: null,
+  };
+}
+
+function pruneRuntimes(runtimes, keepChatId) {
+  const keys = Object.keys(runtimes);
+  if (keys.length <= MAX_RUNTIMES) return;
+  keys.sort((a, b) => {
+    const ra = runtimes[a] || {};
+    const rb = runtimes[b] || {};
+    const ta = Math.max(ra.lastTurnSettledAt || 0, ra.lastStreamEndAt || 0, ra.lastAutoRecoveryAt || 0);
+    const tb = Math.max(rb.lastTurnSettledAt || 0, rb.lastStreamEndAt || 0, rb.lastAutoRecoveryAt || 0);
+    return ta - tb;
+  });
+  for (const oldKey of keys.slice(0, keys.length - MAX_RUNTIMES)) {
+    if (oldKey !== keepChatId) delete runtimes[oldKey];
   }
 }
 
@@ -556,40 +798,10 @@ async function updateTabRuntime(chatId, updater) {
   return withRuntimeLock(async () => {
     const runtimes = await readRuntimes();
     const existing = Object.hasOwn(runtimes, chatId) ? runtimes[chatId] : null;
-    const prev = existing || {
-      chatId,
-      isStreaming: false,
-      userTypingActive: false,
-      lastTurnHash: '',
-      lastAutoDispatchedTurnHash: '',
-      lastTurnClassification: null,
-      disconnectSignal: null,
-      consecutiveAutoRecoveries: 0,
-      lastAutoRecoveryAt: 0,
-      lastRecoveredCycleStamp: '',
-      lastStreamEndAt: 0,
-      lastTurnSettledAt: 0,
-      trackedCycleId: null,
-      selectorAudit: null,
-      lastPipelineErrorCode: '',
-      lastPipelineSummary: '',
-      pendingNextPhasePrompt: null,
-    };
+    const prev = existing || createDefaultRuntime(chatId);
     const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
     runtimes[chatId] = next;
-    const keys = Object.keys(runtimes);
-    if (keys.length > MAX_RUNTIMES) {
-      keys.sort((a, b) => {
-        const ra = runtimes[a] || {};
-        const rb = runtimes[b] || {};
-        const ta = Math.max(ra.lastTurnSettledAt || 0, ra.lastStreamEndAt || 0, ra.lastAutoRecoveryAt || 0);
-        const tb = Math.max(rb.lastTurnSettledAt || 0, rb.lastStreamEndAt || 0, rb.lastAutoRecoveryAt || 0);
-        return ta - tb;
-      });
-      for (const oldKey of keys.slice(0, keys.length - MAX_RUNTIMES)) {
-        if (oldKey !== chatId) delete runtimes[oldKey];
-      }
-    }
+    pruneRuntimes(runtimes, chatId);
     await writeRuntimes(runtimes);
     return next;
   });
@@ -657,7 +869,16 @@ async function buildPopupSnapshot(requestedTabId = null) {
     activeTab = null;
   }
 
-  const activeChatId = activeTab?.url ? Logic.extractGeminiChatId(activeTab.url) : null;
+  const geminiTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => []);
+  const openChatIds = [
+    ...new Set(
+      geminiTabs
+        .map((t) => getTabChatId(t))
+        .filter((id) => id && id !== 'draft'),
+    ),
+  ];
+
+  const activeChatId = activeTab ? getTabChatId(activeTab) : null;
   const activeChatConfig = getChatConfigFromStore(store, activeChatId);
   const activeTabRuntime = activeChatId && Object.hasOwn(runtimes, activeChatId) ? runtimes[activeChatId] : null;
 
@@ -693,10 +914,494 @@ async function buildPopupSnapshot(requestedTabId = null) {
     activeTabId: activeTab?.id || null,
     activeTabUrl: activeTab?.url || '',
     activeChatId,
+    openChatIds,
     activeChatConfig,
     activeTabRuntime,
     diagnosticReport,
   };
+}
+
+async function resolveLiveWorkerWindowId(store) {
+  const policy = store?.backgroundPolicy;
+  if (!policy?.useWorkerWindow || policy.workerWindowId == null || typeof chrome.windows?.get !== 'function') {
+    return null;
+  }
+  try {
+    const win = await chrome.windows.get(policy.workerWindowId);
+    return win?.id != null ? win.id : null;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureMonitoredChatsOpen(store, health, openTabs, { bypassCooldown = false } = {}) {
+  return withReopenLock(async () => {
+    const latestStore = await readStore();
+    if (!bypassCooldown && latestStore.backgroundPolicy?.autoReopenClosedChats === false) {
+      return 0;
+    }
+    const canCreateTab = typeof chrome.tabs?.create === 'function';
+    const canCreateWin = typeof chrome.windows?.create === 'function';
+    if (!canCreateTab && !canCreateWin) return 0;
+
+    const latestTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => openTabs || []);
+    const openChatIds = new Set(
+      (latestTabs || [])
+        .map((t) => getTabChatId(t))
+        .filter((id) => id && id !== 'draft'),
+    );
+    let workerWindowId = await resolveLiveWorkerWindowId(latestStore);
+    let createdWorkerWinId = null;
+    let reopenedCount = 0;
+
+    for (const [cid, cfg] of Object.entries(latestStore.chats || {})) {
+      if (openChatIds.has(cid)) continue;
+      if (!Logic.shouldKeepChatOpen({ chatId: cid, chatConfig: cfg, bridgeStatus: health?.bridgeStatus || null })) {
+        continue;
+      }
+      const lastReopenAt = reopenCooldownMap.get(cid) || 0;
+      if (!bypassCooldown && Date.now() - lastReopenAt < REOPEN_COOLDOWN_MS) {
+        continue;
+      }
+      const url = Logic.buildGeminiChatUrl(cid, cfg?.lastUrl || '');
+      if (!url) continue;
+
+      reopenCooldownMap.set(cid, Date.now());
+      if (latestStore.backgroundPolicy?.useWorkerWindow && workerWindowId == null && canCreateWin) {
+        const win = await chrome.windows
+          .create({ url, type: 'normal', width: 980, height: 760, focused: false })
+          .catch(() => null);
+        if (win?.id != null) {
+          workerWindowId = win.id;
+          createdWorkerWinId = win.id;
+          reopenedCount += 1;
+          openChatIds.add(cid);
+          const createdTabId = win?.tabs?.[0]?.id;
+          if (createdTabId) maybeMarkTabNonDiscardable(createdTabId);
+          await appendLog({
+            level: 'info',
+            code: 'CHAT_AUTO_REOPENED',
+            chatId: cid,
+            message: `Chat monitorado reaberto na Janela Worker (${cfg?.label || cid})`,
+          });
+          continue;
+        }
+      }
+
+      if (!canCreateTab) continue;
+      const createOpts =
+        workerWindowId != null
+          ? { windowId: workerWindowId, url, active: false }
+          : { url, active: false, pinned: true };
+      const created = await chrome.tabs.create(createOpts).catch(() => null);
+      if (!created) continue;
+
+      reopenedCount += 1;
+      openChatIds.add(cid);
+      if (created.id) maybeMarkTabNonDiscardable(created);
+      await appendLog({
+        level: 'info',
+        code: 'CHAT_AUTO_REOPENED',
+        chatId: cid,
+        message: `Chat monitorado reaberto automaticamente (${cfg?.label || cid})`,
+      });
+    }
+
+    if (createdWorkerWinId != null) {
+      await withStoreLock(async () => {
+        const s = await readStore();
+        s.backgroundPolicy = {
+          ...Logic.DEFAULT_BACKGROUND_POLICY,
+          ...(s.backgroundPolicy || {}),
+          workerWindowId: createdWorkerWinId,
+        };
+        return writeStore(s);
+      });
+    }
+    return reopenedCount;
+  });
+}
+
+async function applyTabStateToRuntime({ chatId, tabId, isStreaming, userTypingActive, selectorAudit, disconnectSignal, store, health }) {
+  if (!chatId) return null;
+  return withRuntimeLock(async () => {
+    const runtimes = await readRuntimes();
+    const existing = Object.hasOwn(runtimes, chatId) ? runtimes[chatId] : null;
+    const prev = existing || createDefaultRuntime(chatId);
+    const wasStreaming = Boolean(prev.isStreaming);
+    const nowStreaming = Boolean(isStreaming);
+    const streamEnded = wasStreaming && !nowStreaming;
+    const trackedCycle =
+      health.bridgeReachable && health.bridgeStatus
+        ? Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, chatId))
+        : null;
+    const nextTrackedCycleId = health.bridgeReachable && health.bridgeStatus ? (trackedCycle?.id || null) : prev.trackedCycleId;
+    const nextDisconnect = disconnectSignal?.detected ? disconnectSignal : null;
+    const nextSelectorAudit = selectorAudit || prev.selectorAudit;
+
+    if (
+      existing &&
+      !streamEnded &&
+      prev.tabId === tabId &&
+      Boolean(prev.isStreaming) === nowStreaming &&
+      Boolean(prev.userTypingActive) === Boolean(userTypingActive) &&
+      prev.trackedCycleId === nextTrackedCycleId &&
+      JSON.stringify(prev.disconnectSignal || null) === JSON.stringify(nextDisconnect) &&
+      JSON.stringify(prev.selectorAudit || null) === JSON.stringify(nextSelectorAudit || null)
+    ) {
+      return prev;
+    }
+
+    const next = {
+      ...prev,
+      tabId,
+      isStreaming: nowStreaming,
+      userTypingActive: Boolean(userTypingActive),
+      selectorAudit: nextSelectorAudit,
+      disconnectSignal: nextDisconnect,
+      lastStreamEndAt: streamEnded ? Date.now() : prev.lastStreamEndAt,
+      trackedCycleId: nextTrackedCycleId,
+    };
+    runtimes[chatId] = next;
+    pruneRuntimes(runtimes, chatId);
+    await writeRuntimes(runtimes);
+    return next;
+  });
+}
+
+async function maybeRetryPendingNextPhase({ chatId, tabId, rt, isStreaming, userTypingActive }) {
+  if (
+    !chatId ||
+    !tabId ||
+    !rt?.pendingNextPhasePrompt ||
+    isStreaming ||
+    userTypingActive ||
+    activePendingDispatches.has(chatId)
+  ) {
+    return rt;
+  }
+  const pending = rt.pendingNextPhasePrompt;
+  const isExpired = Date.now() - (pending.createdAt || 0) > PENDING_NEXT_PHASE_TTL_MS;
+  const isStaleTurn = Boolean(pending.turnHash && rt.lastTurnHash && pending.turnHash !== rt.lastTurnHash);
+  if (isExpired || isStaleTurn) {
+    return updateTabRuntime(chatId, (prev) => ({
+      ...prev,
+      pendingNextPhasePrompt: null,
+      lastAutoDispatchedTurnHash:
+        isExpired && pending.turnHash ? pending.turnHash : prev.lastAutoDispatchedTurnHash,
+    }));
+  }
+  activePendingDispatches.add(chatId);
+  try {
+    const retried = await injectPromptIntoTab(tabId, pending.prompt, 'phase_handoff_retry');
+    if (retried?.ok && retried?.sent) {
+      const nextRt = await updateTabRuntime(chatId, (prev) => ({
+        ...prev,
+        pendingNextPhasePrompt: null,
+        lastAutoDispatchedTurnHash: pending.turnHash || prev.lastTurnHash || prev.lastAutoDispatchedTurnHash || '',
+      }));
+      await appendLog({
+        level: 'info',
+        code: 'NEXT_PHASE_DISPATCHED',
+        chatId,
+        message: `Avanço automático reenviado (${pending.phaseLabel || 'Fase'} -> Fase ${pending.nextPhase || 'próxima'})`,
+      });
+      return nextRt;
+    }
+    return rt;
+  } finally {
+    activePendingDispatches.delete(chatId);
+  }
+}
+
+async function processSettledTurn({ chatId, tabId, url = '', text, turnHash, forceRecheck = false, selectorAudit = null }) {
+  if (!chatId || !turnHash) {
+    return { ok: false, reason: !chatId ? 'missing_chat_id' : 'missing_turn_hash' };
+  }
+  const lockKey = `${chatId}:${turnHash}`;
+  if (inFlightTurnLocks.has(lockKey)) {
+    return { ok: true, deduplicated: true, inFlight: true };
+  }
+  inFlightTurnLocks.add(lockKey);
+  try {
+    const store = await readStore();
+    if (url && store.chats && Object.hasOwn(store.chats, chatId) && store.chats[chatId]?.lastUrl !== url) {
+      await maybePersistChatLastUrl(chatId, url);
+    }
+
+    const classification = Logic.classifyAssistantTurn(text || '');
+    let deduplicated = false;
+    let rt = await updateTabRuntime(chatId, (prev) => {
+      const alreadyAutoDispatched = Boolean(
+        (prev.lastAutoDispatchedTurnHash && prev.lastAutoDispatchedTurnHash === turnHash) ||
+          (prev.pendingNextPhasePrompt?.turnHash && prev.pendingNextPhasePrompt.turnHash === turnHash),
+      );
+      if (prev.lastTurnHash === turnHash && !(forceRecheck && !alreadyAutoDispatched)) {
+        deduplicated = true;
+        return prev;
+      }
+      return {
+        ...prev,
+        tabId,
+        isStreaming: false,
+        lastTurnHash: turnHash,
+        lastTurnClassification: classification,
+        lastTurnSettledAt: Date.now(),
+        disconnectSignal: null,
+        consecutiveAutoRecoveries: 0,
+        lastRecoveredCycleStamp: prev.lastRecoveredCycleStamp || '',
+        selectorAudit: selectorAudit || prev.selectorAudit,
+      };
+    });
+    if (deduplicated) {
+      return { ok: true, deduplicated: true };
+    }
+
+    const latestStore = await readStore();
+    const chatConfig = getChatConfigFromStore(latestStore, chatId);
+    const health = await queryBridgeHealth(latestStore.bridgeUrl, { light: true });
+
+    if (chatConfig.continuousMode && (classification.kind === 'PHASE_HANDOFF' || classification.kind === 'ALL_COMPLETE')) {
+      if (activePipelines.has(chatId)) {
+        return { ok: true, busy: true, classification };
+      }
+      activePipelines.add(chatId);
+      try {
+        const phaseLabel =
+          classification.kind === 'ALL_COMPLETE'
+            ? 'Plano completo'
+            : classification.completedPhase
+              ? `Fase ${classification.completedPhase} concluída`
+              : 'Fase concluída';
+        const pipeRes = await executeGitAndDriveForChat({
+          store: latestStore,
+          chatId,
+          chatConfig,
+          phaseLabel,
+          isAutoHandoff: true,
+        });
+
+        rt = await updateTabRuntime(chatId, (prev) => ({
+          ...prev,
+          lastPipelineErrorCode: pipeRes.ok ? '' : pipeRes.errorCode || 'ERR_GIT_COMMIT',
+          lastPipelineSummary: pipeRes.ok ? phaseLabel : pipeRes.message || 'Erro na esteira',
+        }));
+
+        await updateBadge({
+          bridgeReachable: health.bridgeReachable,
+          bridgeNeedsRestart: health.bridgeNeedsRestart,
+          activeChatConfig: chatConfig,
+          lastErrorCode: rt?.lastPipelineErrorCode || '',
+        });
+
+        if (!pipeRes.ok) {
+          notifyUser(
+            'AGY Carbon Bridge — Esteira Pausada',
+            `${pipeRes.errorCode ? `${pipeRes.errorCode}: ` : ''}${pipeRes.message || 'Falha na esteira contínua.'}`,
+          );
+          await syncTabsForChat(chatId, latestStore, health.bridgeStatus, rt);
+          return { ok: false, classification, pipeline: pipeRes };
+        }
+
+        if (classification.kind === 'PHASE_HANDOFF' && tabId) {
+          const prompt = Logic.buildNextPhasePrompt({
+            completedPhase: classification.completedPhase,
+            nextPhase: classification.nextPhase,
+            gitResult: pipeRes.gitResult,
+            backupResult: pipeRes.backupResult,
+            customTemplate: chatConfig.customPromptTemplate,
+          });
+          const injected = await injectPromptIntoTab(tabId, prompt, 'phase_handoff');
+          if (injected.ok) {
+            rt = await updateTabRuntime(chatId, (prev) => ({
+              ...prev,
+              pendingNextPhasePrompt: null,
+              lastAutoDispatchedTurnHash: turnHash,
+            }));
+          } else {
+            rt = await updateTabRuntime(chatId, (prev) => ({
+              ...prev,
+              pendingNextPhasePrompt: {
+                prompt,
+                phaseLabel,
+                nextPhase: classification.nextPhase || null,
+                turnHash,
+                createdAt: Date.now(),
+              },
+            }));
+            notifyUser(
+              'AGY Carbon Bridge — Avanço Aguardando Composer',
+              `Não foi possível enviar a próxima fase automaticamente (${injected.reason || 'busy'}). Tentaremos novamente no próximo ciclo ocioso.`,
+            );
+          }
+          await appendLog({
+            level: injected.ok ? 'info' : 'warn',
+            code: injected.ok ? 'NEXT_PHASE_DISPATCHED' : 'NEXT_PHASE_INJECT_DEFERRED',
+            chatId,
+            message: injected.ok
+              ? `Avanço automático enviado (${phaseLabel} -> Fase ${classification.nextPhase || 'próxima'})`
+              : `Avanço aguardando composer (${injected.reason || 'busy'})`,
+          });
+        } else if (classification.kind === 'ALL_COMPLETE') {
+          rt = await updateTabRuntime(chatId, (prev) => ({
+            ...prev,
+            lastAutoDispatchedTurnHash: turnHash,
+          }));
+          await appendLog({
+            level: 'info',
+            code: 'ALL_PHASES_COMPLETE',
+            chatId,
+            message: 'Todas as fases concluídas; esteira final executada e avanço encerrado.',
+          });
+          notifyUser(
+            'AGY Carbon Bridge — Plano 100% Concluído',
+            'Todas as fases foram concluídas e a esteira final foi executada.',
+          );
+        }
+      } finally {
+        activePipelines.delete(chatId);
+      }
+    }
+
+    await syncTabsForChat(chatId, latestStore, health.bridgeStatus, rt);
+    return { ok: true, classification };
+  } finally {
+    inFlightTurnLocks.delete(lockKey);
+  }
+}
+
+async function pollAllMonitoredTabs() {
+  if (isPollingMonitoredTabs) return;
+  isPollingMonitoredTabs = true;
+  lastSwPollAt = Date.now();
+  const settlementPromises = [];
+  try {
+    const store = await readStore();
+    const runtimes = await readRuntimes();
+    if (Object.keys(store.chats || {}).length === 0 && Object.keys(runtimes || {}).length === 0) {
+      return;
+    }
+    const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => []);
+    const hasMonitoredOpenTab = tabs.some((t) => {
+      const cid = getTabChatId(t);
+      return Boolean(cid && cid !== 'draft' && (Object.hasOwn(store.chats || {}, cid) || Object.hasOwn(runtimes || {}, cid)));
+    });
+    const chatValues = Object.values(store.chats || {});
+    const hasAutoReopenContinuous = chatValues.some((cfg) => Boolean(cfg?.continuousMode));
+    const hasAutoReconnectBound = chatValues.some((cfg) => Boolean(cfg?.autoReconnect && String(cfg?.boundRepo || '').trim()));
+    if (!hasMonitoredOpenTab && !hasAutoReopenContinuous && !hasAutoReconnectBound) {
+      return;
+    }
+
+    const health =
+      hasMonitoredOpenTab || hasAutoReconnectBound
+        ? await queryBridgeHealth(store.bridgeUrl, { light: true })
+        : { bridgeReachable: false, bridgeNeedsRestart: false, bridgeStatus: null, bridgeError: '' };
+
+    await ensureMonitoredChatsOpen(store, health, tabs);
+
+    for (const tab of tabs) {
+      if (!tab?.id) continue;
+      const cid = getTabChatId(tab);
+      if (!cid || cid === 'draft') continue;
+      const isSavedChat = Boolean(store.chats && Object.hasOwn(store.chats, cid));
+      const existingRt = Object.hasOwn(runtimes, cid) ? runtimes[cid] : null;
+      if (!isSavedChat && !existingRt) continue;
+
+      const tabUrl = getTabUrl(tab);
+      if (isSavedChat && tabUrl && store.chats[cid]?.lastUrl !== tabUrl) {
+        await maybePersistChatLastUrl(cid, tabUrl);
+      }
+      maybeMarkTabNonDiscardable(tab);
+
+      let snap = null;
+      try {
+        snap = await chrome.tabs.sendMessage(tab.id, { type: 'PULL_TAB_SNAPSHOT' });
+      } catch {
+        snap = null;
+      }
+      if ((!snap || !snap.ok) && tab.status === 'complete' && chrome.scripting?.executeScript && !injectedTabOnce.has(tab.id)) {
+        try {
+          await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['logic.js', 'content.js'] });
+          injectedTabOnce.add(tab.id);
+          snap = await chrome.tabs.sendMessage(tab.id, { type: 'PULL_TAB_SNAPSHOT' }).catch(() => null);
+        } catch {
+          injectedTabOnce.delete(tab.id);
+          snap = null;
+        }
+      }
+      if (!snap?.ok) continue;
+
+      const snapChatId = snap.chatId || cid;
+      if (snap.url && store.chats && Object.hasOwn(store.chats, snapChatId) && store.chats[snapChatId]?.lastUrl !== snap.url) {
+        await maybePersistChatLastUrl(snapChatId, snap.url);
+      }
+
+      let rt = await applyTabStateToRuntime({
+        chatId: snapChatId,
+        tabId: tab.id,
+        isStreaming: Boolean(snap.isStreaming),
+        userTypingActive: Boolean(snap.userTypingActive),
+        selectorAudit: snap.selectorAudit || null,
+        disconnectSignal: snap.disconnectSignal || null,
+        store,
+        health,
+      });
+
+      rt = await maybeRetryPendingNextPhase({
+        chatId: snapChatId,
+        tabId: tab.id,
+        rt,
+        isStreaming: Boolean(snap.isStreaming),
+        userTypingActive: Boolean(snap.userTypingActive),
+      });
+
+      if (health.bridgeReachable) {
+        await evaluateAndMaybeRecover({ chatId: snapChatId, tabId: tab.id, store, health, runtime: rt });
+      }
+
+      if (snap.isStreaming || !snap.turnHash) {
+        swTurnObservation.delete(snapChatId);
+        continue;
+      }
+
+      const now = Date.now();
+      const obs = swTurnObservation.get(snapChatId);
+      if (!obs || obs.turnHash !== snap.turnHash) {
+        swTurnObservation.set(snapChatId, { turnHash: snap.turnHash, firstSeenAt: now });
+        continue;
+      }
+
+      if (now - obs.firstSeenAt >= SW_QUIESCENCE_MS) {
+        const chatCfg = getChatConfigFromStore(store, snapChatId);
+        const shouldProcessNewTurn = snap.turnHash !== rt?.lastTurnHash;
+        const shouldForceHandoff =
+          Boolean(chatCfg.continuousMode) &&
+          rt?.lastAutoDispatchedTurnHash !== snap.turnHash &&
+          rt?.pendingNextPhasePrompt?.turnHash !== snap.turnHash &&
+          !rt?.lastPipelineErrorCode &&
+          Logic.classifyAssistantTurn(snap.assistantText || '').kind !== 'NORMAL';
+        if (shouldProcessNewTurn || shouldForceHandoff) {
+          settlementPromises.push(
+            processSettledTurn({
+              chatId: snapChatId,
+              tabId: tab.id,
+              url: snap.url || tabUrl,
+              text: snap.assistantText || '',
+              turnHash: snap.turnHash,
+              forceRecheck: !shouldProcessNewTurn && shouldForceHandoff,
+              selectorAudit: snap.selectorAudit || null,
+            }).catch(() => {}),
+          );
+        }
+      }
+    }
+  } finally {
+    isPollingMonitoredTabs = false;
+  }
+  if (settlementPromises.length > 0) {
+    await Promise.allSettled(settlementPromises);
+  }
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -709,21 +1414,65 @@ chrome.runtime.onStartup.addListener(() => {
 
 ensureWatchdogAndOpenTabs({ injectContent: false });
 
+chrome.runtime.onConnect?.addListener?.((port) => {
+  if (port?.name !== 'agy-keepalive') return;
+  keepAlivePorts.add(port);
+  port.onMessage?.addListener?.((msg) => {
+    if (msg?.type === 'KEEPALIVE_PING') {
+      if (Date.now() - lastSwPollAt >= SW_POLL_INTERVAL_MS) {
+        pollAllMonitoredTabs().catch(() => {});
+      }
+    }
+  });
+  port.onDisconnect?.addListener?.(() => {
+    keepAlivePorts.delete(port);
+  });
+});
+
+chrome.windows?.onRemoved?.addListener?.((windowId) => {
+  withStoreLock(async () => {
+    const store = await readStore();
+    if (store.backgroundPolicy?.workerWindowId === windowId) {
+      store.backgroundPolicy = {
+        ...store.backgroundPolicy,
+        workerWindowId: null,
+      };
+      await writeStore(store);
+    }
+  }).catch(() => {});
+});
+
+chrome.tabs?.onRemoved?.addListener?.((tabId) => {
+  injectedTabOnce.delete(tabId);
+  pinnedAutoDiscardableTabs.delete(tabId);
+});
+
+chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo) => {
+  if (changeInfo?.status === 'loading' || changeInfo?.url) {
+    injectedTabOnce.delete(tabId);
+    pinnedAutoDiscardableTabs.delete(tabId);
+  }
+});
+
+if (globalThis.__AGY_BG_POLL_INTERVAL__) {
+  clearInterval(globalThis.__AGY_BG_POLL_INTERVAL__);
+  globalThis.__AGY_BG_POLL_INTERVAL__ = null;
+}
+const swPollInterval = setInterval(() => {
+  pollAllMonitoredTabs().catch(() => {});
+}, SW_POLL_INTERVAL_MS);
+swPollInterval?.unref?.();
+globalThis.__AGY_BG_POLL_INTERVAL__ = swPollInterval;
+globalThis.__AGY_BG_STOP_POLLER__ = () => {
+  if (globalThis.__AGY_BG_POLL_INTERVAL__) {
+    clearInterval(globalThis.__AGY_BG_POLL_INTERVAL__);
+    globalThis.__AGY_BG_POLL_INTERVAL__ = null;
+  }
+};
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === POLL_ALARM_NAME) {
-    const store = await readStore();
-    const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
-    if (!health.bridgeReachable) return;
-    const runtimes = await readRuntimes();
-    const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
-    for (const tab of tabs) {
-      if (!tab.id) continue;
-      const chatId = Logic.extractGeminiChatId(tab.url || '');
-      if (!chatId) continue;
-      const rt = Object.hasOwn(runtimes, chatId) ? runtimes[chatId] : null;
-      if (!rt) continue;
-      await evaluateAndMaybeRecover({ chatId, tabId: tab.id, store, health, runtime: rt });
-    }
+    await pollAllMonitoredTabs();
     return;
   }
 
@@ -766,10 +1515,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (type === 'CONTENT_INIT') {
       const tabId = sender?.tab?.id || null;
       if (tabId) {
-        chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+        maybeMarkTabNonDiscardable(sender?.tab || tabId);
       }
       const store = await readStore();
       const chatId = resolveMessageChatId(msg, sender);
+      const tabUrl = sender?.tab?.url || msg?.url || '';
+      if (chatId && tabUrl && store.chats && Object.hasOwn(store.chats, chatId) && store.chats[chatId]?.lastUrl !== tabUrl) {
+        await maybePersistChatLastUrl(chatId, tabUrl);
+      }
       const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
       const runtimes = await readRuntimes();
       return {
@@ -787,28 +1540,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const store = await readStore();
       const chatId = resolveMessageChatId(msg, sender);
       const tabId = sender?.tab?.id || null;
+      const tabUrl = sender?.tab?.url || msg?.url || '';
+      if (chatId && tabUrl && store.chats && Object.hasOwn(store.chats, chatId) && store.chats[chatId]?.lastUrl !== tabUrl) {
+        await maybePersistChatLastUrl(chatId, tabUrl);
+      }
       if (tabId) {
-        chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+        maybeMarkTabNonDiscardable(sender?.tab || tabId);
       }
       const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
 
-      let rt = await updateTabRuntime(chatId, (prev) => {
-        const wasStreaming = Boolean(prev.isStreaming);
-        const nowStreaming = Boolean(msg.isStreaming);
-        const streamEnded = wasStreaming && !nowStreaming;
-        const trackedCycle = health.bridgeReachable && health.bridgeStatus
-          ? Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, chatId))
-          : null;
-        return {
-          ...prev,
-          tabId,
-          isStreaming: nowStreaming,
-          userTypingActive: Boolean(msg.userTypingActive),
-          selectorAudit: msg.selectorAudit || prev.selectorAudit,
-          disconnectSignal: msg.disconnectSignal?.detected ? msg.disconnectSignal : null,
-          lastStreamEndAt: streamEnded ? Date.now() : prev.lastStreamEndAt,
-          trackedCycleId: health.bridgeReachable && health.bridgeStatus ? (trackedCycle?.id || null) : prev.trackedCycleId,
-        };
+      let rt = await applyTabStateToRuntime({
+        chatId,
+        tabId,
+        isStreaming: Boolean(msg.isStreaming),
+        userTypingActive: Boolean(msg.userTypingActive),
+        selectorAudit: msg.selectorAudit || null,
+        disconnectSignal: msg.disconnectSignal || null,
+        store,
+        health,
       });
 
       if (type === 'DISCONNECT_DETECTED' && msg.disconnectSignal?.detected) {
@@ -820,41 +1569,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       }
 
-      if (
-        chatId &&
-        tabId &&
-        rt?.pendingNextPhasePrompt &&
-        !msg.isStreaming &&
-        !msg.userTypingActive &&
-        !activePendingDispatches.has(chatId)
-      ) {
-        const pending = rt.pendingNextPhasePrompt;
-        const isExpired = Date.now() - (pending.createdAt || 0) > PENDING_NEXT_PHASE_TTL_MS;
-        const isStaleTurn = Boolean(pending.turnHash && rt.lastTurnHash && pending.turnHash !== rt.lastTurnHash);
-        if (isExpired || isStaleTurn) {
-          rt = await updateTabRuntime(chatId, (prev) => ({ ...prev, pendingNextPhasePrompt: null }));
-        } else {
-          activePendingDispatches.add(chatId);
-          try {
-            const retried = await injectPromptIntoTab(tabId, pending.prompt, 'phase_handoff_retry');
-            if (retried?.ok && retried?.sent) {
-              rt = await updateTabRuntime(chatId, (prev) => ({
-                ...prev,
-                pendingNextPhasePrompt: null,
-                lastAutoDispatchedTurnHash: pending.turnHash || prev.lastTurnHash || prev.lastAutoDispatchedTurnHash || '',
-              }));
-              await appendLog({
-                level: 'info',
-                code: 'NEXT_PHASE_DISPATCHED',
-                chatId,
-                message: `Avanço automático reenviado (${pending.phaseLabel || 'Fase'} -> Fase ${pending.nextPhase || 'próxima'})`,
-              });
-            }
-          } finally {
-            activePendingDispatches.delete(chatId);
-          }
-        }
-      }
+      rt = await maybeRetryPendingNextPhase({
+        chatId,
+        tabId,
+        rt,
+        isStreaming: Boolean(msg.isStreaming),
+        userTypingActive: Boolean(msg.userTypingActive),
+      });
 
       if (chatId && tabId) {
         await evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime: rt });
@@ -869,141 +1590,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     if (type === 'TURN_SETTLED') {
-      const store = await readStore();
       const chatId = resolveMessageChatId(msg, sender);
       const tabId = sender?.tab?.id || null;
-      if (!chatId) return { ok: false, reason: 'missing_chat_id' };
-
-      const classification = Logic.classifyAssistantTurn(msg.text || '');
-      const forceRecheck = Boolean(msg.forceRecheck);
-      let deduplicated = false;
-      let rt = await updateTabRuntime(chatId, (prev) => {
-        const alreadyAutoDispatched = Boolean(
-          (prev.lastAutoDispatchedTurnHash && prev.lastAutoDispatchedTurnHash === msg.turnHash) ||
-            (prev.pendingNextPhasePrompt?.turnHash && prev.pendingNextPhasePrompt.turnHash === msg.turnHash),
-        );
-        if (prev.lastTurnHash === msg.turnHash && !(forceRecheck && !alreadyAutoDispatched)) {
-          deduplicated = true;
-          return prev;
-        }
-        return {
-          ...prev,
-          tabId,
-          isStreaming: false,
-          lastTurnHash: msg.turnHash,
-          lastTurnClassification: classification,
-          lastTurnSettledAt: Date.now(),
-          disconnectSignal: null,
-          consecutiveAutoRecoveries: 0,
-          lastRecoveredCycleStamp: prev.lastRecoveredCycleStamp || '',
-          selectorAudit: msg.selectorAudit || prev.selectorAudit,
-        };
+      return processSettledTurn({
+        chatId,
+        tabId,
+        url: sender?.tab?.url || msg?.url || '',
+        text: msg.text || '',
+        turnHash: msg.turnHash,
+        forceRecheck: Boolean(msg.forceRecheck),
+        selectorAudit: msg.selectorAudit || null,
       });
-      if (deduplicated) {
-        return { ok: true, deduplicated: true };
-      }
-
-      const chatConfig = getChatConfigFromStore(store, chatId);
-      const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
-
-      if (chatConfig.continuousMode && (classification.kind === 'PHASE_HANDOFF' || classification.kind === 'ALL_COMPLETE')) {
-        if (activePipelines.has(chatId)) {
-          return { ok: true, busy: true, classification };
-        }
-        activePipelines.add(chatId);
-        try {
-          const phaseLabel =
-            classification.kind === 'ALL_COMPLETE'
-              ? 'Plano completo'
-              : classification.completedPhase
-                ? `Fase ${classification.completedPhase} concluída`
-                : 'Fase concluída';
-          const pipeRes = await executeGitAndDriveForChat({ store, chatId, chatConfig, phaseLabel, isAutoHandoff: true });
-
-          rt = await updateTabRuntime(chatId, (prev) => ({
-            ...prev,
-            lastPipelineErrorCode: pipeRes.ok ? '' : pipeRes.errorCode || 'ERR_GIT_COMMIT',
-            lastPipelineSummary: pipeRes.ok ? phaseLabel : pipeRes.message || 'Erro na esteira',
-          }));
-
-          await updateBadge({
-            bridgeReachable: health.bridgeReachable,
-            bridgeNeedsRestart: health.bridgeNeedsRestart,
-            activeChatConfig: chatConfig,
-            lastErrorCode: rt?.lastPipelineErrorCode || '',
-          });
-
-          if (!pipeRes.ok) {
-            notifyUser(
-              'AGY Carbon Bridge — Esteira Pausada',
-              `${pipeRes.errorCode ? `${pipeRes.errorCode}: ` : ''}${pipeRes.message || 'Falha na esteira contínua.'}`,
-            );
-            await syncTabsForChat(chatId, store, health.bridgeStatus, rt);
-            return { ok: false, classification, pipeline: pipeRes };
-          }
-
-          if (classification.kind === 'PHASE_HANDOFF' && tabId) {
-            const prompt = Logic.buildNextPhasePrompt({
-              completedPhase: classification.completedPhase,
-              nextPhase: classification.nextPhase,
-              gitResult: pipeRes.gitResult,
-              backupResult: pipeRes.backupResult,
-              customTemplate: chatConfig.customPromptTemplate,
-            });
-            const injected = await injectPromptIntoTab(tabId, prompt, 'phase_handoff');
-            if (injected.ok) {
-              rt = await updateTabRuntime(chatId, (prev) => ({
-                ...prev,
-                pendingNextPhasePrompt: null,
-                lastAutoDispatchedTurnHash: msg.turnHash,
-              }));
-            } else {
-              rt = await updateTabRuntime(chatId, (prev) => ({
-                ...prev,
-                pendingNextPhasePrompt: {
-                  prompt,
-                  phaseLabel,
-                  nextPhase: classification.nextPhase || null,
-                  turnHash: msg.turnHash,
-                  createdAt: Date.now(),
-                },
-              }));
-              notifyUser(
-                'AGY Carbon Bridge — Avanço Aguardando Composer',
-                `Não foi possível enviar a próxima fase automaticamente (${injected.reason || 'busy'}). Tentaremos novamente no próximo ciclo ocioso.`,
-              );
-            }
-            await appendLog({
-              level: injected.ok ? 'info' : 'warn',
-              code: injected.ok ? 'NEXT_PHASE_DISPATCHED' : 'NEXT_PHASE_INJECT_DEFERRED',
-              chatId,
-              message: injected.ok
-                ? `Avanço automático enviado (${phaseLabel} -> Fase ${classification.nextPhase || 'próxima'})`
-                : `Avanço aguardando composer (${injected.reason || 'busy'})`,
-            });
-          } else if (classification.kind === 'ALL_COMPLETE') {
-            rt = await updateTabRuntime(chatId, (prev) => ({
-              ...prev,
-              lastAutoDispatchedTurnHash: msg.turnHash,
-            }));
-            await appendLog({
-              level: 'info',
-              code: 'ALL_PHASES_COMPLETE',
-              chatId,
-              message: 'Todas as fases concluídas; esteira final executada e avanço encerrado.',
-            });
-            notifyUser(
-              'AGY Carbon Bridge — Plano 100% Concluído',
-              'Todas as fases foram concluídas e a esteira final foi executada.',
-            );
-          }
-        } finally {
-          activePipelines.delete(chatId);
-        }
-      }
-
-      await syncTabsForChat(chatId, store, health.bridgeStatus, rt);
-      return { ok: true, classification };
     }
 
     if (type === 'HUD_ACTION') {
@@ -1099,6 +1696,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (type === 'POPUP_SAVE_CHAT_CONFIG') {
       const chatId = msg.chatId;
       if (!chatId) return { ok: false, message: 'Abra uma conversa do Gemini Web para vincular.' };
+      let tabUrlForChat = '';
+      try {
+        let tab = msg.activeTabId && typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(msg.activeTabId).catch(() => null) : null;
+        if (!tab) {
+          const [active] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+          tab = active || null;
+        }
+        if (tab?.url && Logic.extractGeminiChatId(tab.url) === chatId) {
+          tabUrlForChat = tab.url;
+        }
+      } catch {
+        // ignore tab lookup failures
+      }
       let turnedOn = false;
       const updatedStore = await withStoreLock(async () => {
         const s = await readStore();
@@ -1108,6 +1718,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const merged = {
           ...cur,
           ...patch,
+          lastUrl: patch.lastUrl || tabUrlForChat || cur.lastUrl || '',
           updatedAt: new Date().toISOString(),
         };
         turnedOn = !cur.continuousMode && Boolean(merged.continuousMode);
@@ -1126,9 +1737,192 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return snap;
     }
 
+    if (type === 'POPUP_SAVE_BG_POLICY') {
+      const patch = msg.policy && typeof msg.policy === 'object' ? msg.policy : msg;
+      await withStoreLock(async () => {
+        const s = await readStore();
+        const cur = { ...Logic.DEFAULT_BACKGROUND_POLICY, ...(s.backgroundPolicy || {}) };
+        if (typeof patch.autoReopenClosedChats === 'boolean') cur.autoReopenClosedChats = patch.autoReopenClosedChats;
+        if (typeof patch.microWakeHiddenTabs === 'boolean') cur.microWakeHiddenTabs = patch.microWakeHiddenTabs;
+        if (typeof patch.useWorkerWindow === 'boolean') cur.useWorkerWindow = patch.useWorkerWindow;
+        s.backgroundPolicy = cur;
+        return writeStore(s);
+      });
+      return await buildPopupSnapshot(msg.activeTabId || null);
+    }
+
+    if (type === 'POPUP_MOVE_TO_WORKER_WINDOW') {
+      return withReopenLock(async () => {
+        const store = await readStore();
+        const targetIds = new Set();
+        for (const [cid, cfg] of Object.entries(store.chats || {})) {
+          if (cfg?.continuousMode && Logic.buildGeminiChatUrl(cid, cfg.lastUrl || '')) {
+            targetIds.add(cid);
+          }
+        }
+        if (
+          msg.activeChatId &&
+          store.chats &&
+          Object.hasOwn(store.chats, msg.activeChatId) &&
+          Logic.buildGeminiChatUrl(msg.activeChatId, store.chats[msg.activeChatId]?.lastUrl || '')
+        ) {
+          targetIds.add(msg.activeChatId);
+        }
+        if (targetIds.size === 0) {
+          return {
+            ok: false,
+            message: 'Ative o Modo Contínuo em pelo menos um chat antes de mover para a Janela Worker.',
+            snapshot: await buildPopupSnapshot(msg.activeTabId || null),
+          };
+        }
+
+        const geminiTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => []);
+        const openTabByChat = new Map();
+        for (const t of geminiTabs) {
+          const cid = getTabChatId(t);
+          if (cid && !openTabByChat.has(cid)) {
+            openTabByChat.set(cid, t);
+          }
+        }
+
+        const openTargets = [];
+        const closedTargets = [];
+        for (const cid of targetIds) {
+          const cfg = store.chats[cid] || {};
+          const openTab = openTabByChat.get(cid);
+          if (openTab?.id) {
+            openTargets.push({ cid, tab: openTab, cfg });
+          } else {
+            const url = Logic.buildGeminiChatUrl(cid, cfg.lastUrl || '');
+            if (url) closedTargets.push({ cid, url, cfg });
+          }
+        }
+
+        let workerWindowId = await resolveLiveWorkerWindowId({
+          ...store,
+          backgroundPolicy: { ...store.backgroundPolicy, useWorkerWindow: true },
+        });
+        let movedCount = 0;
+        let openedCount = 0;
+
+        if (workerWindowId == null && typeof chrome.windows?.create === 'function') {
+          if (closedTargets.length > 0) {
+            const first = closedTargets.shift();
+            const win = await chrome.windows.create({
+              url: first.url,
+              type: 'normal',
+              width: 980,
+              height: 760,
+              focused: false,
+            });
+            workerWindowId = win?.id ?? null;
+            if (workerWindowId != null) {
+              openedCount += 1;
+              const createdTabId = win?.tabs?.[0]?.id;
+              if (createdTabId) maybeMarkTabNonDiscardable(createdTabId);
+            }
+          } else if (openTargets.length > 0) {
+            const first = openTargets.shift();
+            const win = await chrome.windows.create({
+              tabId: first.tab.id,
+              type: 'normal',
+              width: 980,
+              height: 760,
+              focused: false,
+            });
+            workerWindowId = win?.id ?? null;
+            if (workerWindowId != null) {
+              movedCount += 1;
+              maybeMarkTabNonDiscardable(first.tab);
+            }
+          }
+        }
+
+        if (workerWindowId != null) {
+          for (const item of openTargets) {
+            if (item.tab.windowId !== workerWindowId && typeof chrome.tabs?.move === 'function') {
+              const moved = await chrome.tabs.move(item.tab.id, { windowId: workerWindowId, index: -1 }).catch(() => null);
+              if (moved) movedCount += 1;
+            }
+            maybeMarkTabNonDiscardable(item.tab);
+          }
+          for (const item of closedTargets) {
+            if (typeof chrome.tabs?.create === 'function') {
+              const created = await chrome.tabs
+                .create({ windowId: workerWindowId, url: item.url, active: false })
+                .catch(() => null);
+              if (created) {
+                openedCount += 1;
+                if (created.id) maybeMarkTabNonDiscardable(created);
+              }
+            }
+          }
+        }
+
+        await withStoreLock(async () => {
+          const s = await readStore();
+          s.backgroundPolicy = {
+            ...Logic.DEFAULT_BACKGROUND_POLICY,
+            ...(s.backgroundPolicy || {}),
+            useWorkerWindow: workerWindowId != null,
+            workerWindowId,
+          };
+          return writeStore(s);
+        });
+        await appendLog({
+          level: 'info',
+          code: 'WORKER_WINDOW_READY',
+          message: `Janela Worker pronta (windowId=${workerWindowId ?? 'none'}, movidas=${movedCount}, abertas=${openedCount})`,
+        });
+        return {
+          ok: workerWindowId != null,
+          movedCount,
+          openedCount,
+          windowId: workerWindowId,
+          snapshot: await buildPopupSnapshot(msg.activeTabId || null),
+        };
+      });
+    }
+
+    if (type === 'POPUP_REOPEN_CLOSED_NOW') {
+      const store = await readStore();
+      const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
+      const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => []);
+      const reopenedCount = await ensureMonitoredChatsOpen(store, health, tabs, { bypassCooldown: true });
+      return {
+        ok: true,
+        reopenedCount,
+        snapshot: await buildPopupSnapshot(msg.activeTabId || null),
+      };
+    }
+
+    if (type === 'POPUP_OPEN_SAVED_CHAT') {
+      const store = await readStore();
+      const chatId = msg.chatId;
+      const cfg = getChatConfigFromStore(store, chatId);
+      const url = Logic.buildGeminiChatUrl(chatId, cfg.lastUrl || '');
+      if (!url) {
+        return { ok: false, message: 'ChatId inválido para abertura.', snapshot: await buildPopupSnapshot(msg.activeTabId || null) };
+      }
+      const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => []);
+      const existing = tabs.find((t) => getTabChatId(t) === chatId);
+      if (existing?.id) {
+        if (existing.windowId != null) {
+          await chrome.windows?.update?.(existing.windowId, { focused: true }).catch(() => {});
+        }
+        await chrome.tabs.update(existing.id, { active: true }).catch(() => {});
+      } else if (typeof chrome.tabs?.create === 'function') {
+        const created = await chrome.tabs.create({ url, active: true }).catch(() => null);
+        if (created?.id) maybeMarkTabNonDiscardable(created);
+      }
+      return { ok: true, snapshot: await buildPopupSnapshot(msg.activeTabId || null) };
+    }
+
     if (type === 'POPUP_DELETE_CHAT') {
       const chatId = msg.chatId;
       if (chatId) {
+        reopenCooldownMap.delete(chatId);
+        swTurnObservation.delete(chatId);
         await withStoreLock(async () => {
           const s = await readStore();
           delete s.chats[chatId];
