@@ -11,10 +11,11 @@ const BACKUP_ALARM_NAME = 'agy_drive_backup_schedule';
 const SW_POLL_INTERVAL_MS = 4000;
 const SW_QUIESCENCE_MS = 2400;
 const REOPEN_COOLDOWN_MS = 45_000;
-const STEP_AFTER_INSERT_MS = 220;
+const STEP_BEFORE_MENTION_MS = 120;
+const STEP_AFTER_MENTION_CHIP_MS = 160;
+const STEP_AFTER_MENTION_NOOP_MS = 100;
 const STEP_AFTER_SUBMIT_MS = 700;
 const MICRO_WAKE_SETTLE_MS = 320;
-const MICRO_WAKE_AFTER_INSERT_MS = 150;
 const MICRO_WAKE_AFTER_SUBMIT_MS = 450;
 
 const DEFAULT_STORE = {
@@ -386,6 +387,7 @@ async function syncTabsForChat(chatId, store, bridgeStatus, runtime) {
             ? {
                 ok: true,
                 activeCycles: bridgeStatus.activeCycles || [],
+                recentTerminalCycles: bridgeStatus.recentTerminalCycles || [],
                 repos: bridgeStatus.repos || [],
                 server: bridgeStatus.server || null,
               }
@@ -662,7 +664,9 @@ async function runUnfocusedMicroWake(tabId, prompt, store) {
             reason: wakeIns?.reason || 'insert_failed',
           };
         }
-        await sleep(MICRO_WAKE_AFTER_INSERT_MS);
+        await sleep(STEP_BEFORE_MENTION_MS);
+        const resolved = await chrome.tabs.sendMessage(tabId, { type: 'STEP_RESOLVE_MENTION' }).catch(() => null);
+        await sleep(resolved?.resolvedChip ? STEP_AFTER_MENTION_CHIP_MS : STEP_AFTER_MENTION_NOOP_MS);
         await chrome.tabs.sendMessage(tabId, { type: 'STEP_SUBMIT_PROMPT' });
         await sleep(MICRO_WAKE_AFTER_SUBMIT_MS);
         wakeVer = await chrome.tabs.sendMessage(tabId, { type: 'STEP_VERIFY_PROMPT' });
@@ -704,10 +708,12 @@ async function runUnfocusedMicroWake(tabId, prompt, store) {
 }
 
 async function injectPromptIntoTab(tabId, prompt, reason, { force = false, allowMicroWake = true } = {}) {
+  const rawTrimmed = String(prompt || '').trim();
+  const finalPrompt = rawTrimmed ? Logic.ensureOrchestratorMention(rawTrimmed) : '';
   try {
     const ins = await chrome.tabs.sendMessage(tabId, {
       type: 'STEP_INSERT_PROMPT',
-      prompt,
+      prompt: finalPrompt,
       force,
     });
     if (
@@ -717,7 +723,7 @@ async function injectPromptIntoTab(tabId, prompt, reason, { force = false, allow
     ) {
       const legacyRes = await chrome.tabs.sendMessage(tabId, {
         type: 'INJECT_AND_SEND',
-        prompt,
+        prompt: finalPrompt,
         reason,
         force,
       });
@@ -728,7 +734,9 @@ async function injectPromptIntoTab(tabId, prompt, reason, { force = false, allow
       return { ok: false, sent: false, reason: ins.reason || 'insert_failed' };
     }
 
-    await sleep(STEP_AFTER_INSERT_MS);
+    await sleep(STEP_BEFORE_MENTION_MS);
+    const resolved = await chrome.tabs.sendMessage(tabId, { type: 'STEP_RESOLVE_MENTION' }).catch(() => null);
+    await sleep(resolved?.resolvedChip ? STEP_AFTER_MENTION_CHIP_MS : STEP_AFTER_MENTION_NOOP_MS);
     const sub = await chrome.tabs.sendMessage(tabId, { type: 'STEP_SUBMIT_PROMPT' });
     if (sub?.immediateVerified) {
       return { ok: true, sent: true, verified: true, stage: 'silent_immediate' };
@@ -750,7 +758,7 @@ async function injectPromptIntoTab(tabId, prompt, reason, { force = false, allow
       return { ok: false, sent: false, reason: ver?.reason || 'send_unverified' };
     }
 
-    return await runUnfocusedMicroWake(tabId, prompt, store);
+    return await runUnfocusedMicroWake(tabId, finalPrompt, store);
   } catch (err) {
     return { ok: false, sent: false, reason: err?.message || 'tab_unreachable' };
   }
@@ -761,9 +769,24 @@ function createDefaultRuntime(chatId) {
     chatId,
     isStreaming: false,
     userTypingActive: false,
+    latestTurnRole: 'none',
+    lastUserTurnAt: 0,
+    mentionedCycleIds: [],
+    mentionedConversationIds: [],
+    continueChipLabel: '',
+    waitingAntigravity: false,
+    waitingAntigravityCycleId: '',
+    awaitingUserDecisionCard: false,
+    decisionCardReason: '',
+    waitingUserDecision: false,
     lastTurnHash: '',
+    lastDecisionLoggedTurnHash: '',
     lastAutoDispatchedTurnHash: '',
     lastTurnClassification: null,
+    lastTurnHasNoHandoffTag: false,
+    lastIdleProbedTurnHash: '',
+    lastPromptSentAt: 0,
+    lastPromptBaseTurnHash: '',
     disconnectSignal: null,
     consecutiveAutoRecoveries: 0,
     lastAutoRecoveryAt: 0,
@@ -808,11 +831,12 @@ async function updateTabRuntime(chatId, updater) {
 }
 
 async function evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime }) {
-  if (!chatId || !tabId || !health.bridgeReachable || !health.bridgeStatus) return;
-  if (activeRecoveries.has(chatId)) return;
+  if (!chatId || !tabId || !health.bridgeReachable || !health.bridgeStatus) return runtime || null;
+  if (activeRecoveries.has(chatId)) return runtime || null;
   activeRecoveries.add(chatId);
   try {
-    const latestRuntime = (await readRuntimes())[chatId] || runtime;
+    const runtimes = await readRuntimes();
+    const latestRuntime = Object.hasOwn(runtimes, chatId) ? runtimes[chatId] : runtime;
     const chatConfig = getChatConfigFromStore(store, chatId);
     const decision = Logic.evaluateStallAndRecovery({
       bridgeStatus: health.bridgeStatus,
@@ -820,18 +844,98 @@ async function evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime }
       tabRuntime: latestRuntime,
       nowMs: Date.now(),
     });
-    if (!decision.shouldRecover) return;
 
-    const prompt = Logic.buildRecoveryPrompt({ reason: decision.reason, cycle: decision.cycle });
+    if (decision.reason === 'waiting_antigravity') {
+      const waitCycleId = decision.cycle?.id || '';
+      if (
+        !latestRuntime?.waitingAntigravity ||
+        latestRuntime?.waitingAntigravityCycleId !== waitCycleId ||
+        latestRuntime?.waitingUserDecision ||
+        (latestRuntime?.consecutiveAutoRecoveries || 0) > 0 ||
+        (waitCycleId && latestRuntime?.trackedCycleId !== waitCycleId)
+      ) {
+        const nextRt = await updateTabRuntime(chatId, (prev) => ({
+          ...prev,
+          waitingAntigravity: true,
+          waitingAntigravityCycleId: waitCycleId,
+          waitingUserDecision: false,
+          trackedCycleId: waitCycleId || prev.trackedCycleId,
+          consecutiveAutoRecoveries: 0,
+        }));
+        await syncTabsForChat(chatId, store, health.bridgeStatus, nextRt);
+        return nextRt;
+      }
+      return latestRuntime;
+    }
+
+    if (decision.reason === 'waiting_user_decision') {
+      if (
+        !latestRuntime?.waitingUserDecision ||
+        latestRuntime?.waitingAntigravity ||
+        latestRuntime?.waitingAntigravityCycleId ||
+        latestRuntime?.pendingNextPhasePrompt ||
+        (latestRuntime?.consecutiveAutoRecoveries || 0) > 0
+      ) {
+        const nextRt = await updateTabRuntime(chatId, (prev) => ({
+          ...prev,
+          waitingUserDecision: true,
+          waitingAntigravity: false,
+          waitingAntigravityCycleId: '',
+          pendingNextPhasePrompt: null,
+          consecutiveAutoRecoveries: 0,
+        }));
+        await syncTabsForChat(chatId, store, health.bridgeStatus, nextRt);
+        return nextRt;
+      }
+      return latestRuntime;
+    }
+
+    const needClearAg = Boolean(
+      !decision.waitingAntigravity &&
+        decision.reason !== 'still_streaming' &&
+        decision.reason !== 'user_typing' &&
+        (latestRuntime?.waitingAntigravity || latestRuntime?.waitingAntigravityCycleId),
+    );
+    const needClearUserDecision = Boolean(
+      !decision.waitingUserDecision &&
+        decision.reason !== 'still_streaming' &&
+        decision.reason !== 'user_typing' &&
+        latestRuntime?.waitingUserDecision,
+    );
+    if (needClearAg || needClearUserDecision) {
+      const clearedRt = await updateTabRuntime(chatId, (prev) => ({
+        ...prev,
+        ...(needClearAg ? { waitingAntigravity: false, waitingAntigravityCycleId: '' } : {}),
+        ...(needClearUserDecision ? { waitingUserDecision: false } : {}),
+      }));
+      await syncTabsForChat(chatId, store, health.bridgeStatus, clearedRt);
+      if (!decision.shouldRecover) return clearedRt;
+    }
+
+    if (!decision.shouldRecover) return latestRuntime;
+
+    const prompt = Logic.buildRecoveryPrompt({
+      reason: decision.reason,
+      cycle: decision.cycle,
+      continueChipLabel: decision.continueChipLabel || latestRuntime?.continueChipLabel || '',
+    });
     const sent = await injectPromptIntoTab(tabId, prompt, decision.reason);
     if (sent?.ok && sent?.sent) {
+      const sentAt = Date.now();
       const nextRt = await updateTabRuntime(chatId, (prev) => ({
         ...prev,
+        waitingAntigravity: false,
+        waitingAntigravityCycleId: '',
         consecutiveAutoRecoveries: (prev.consecutiveAutoRecoveries || 0) + 1,
-        lastAutoRecoveryAt: Date.now(),
-        lastRecoveredCycleStamp: decision.cycle
-          ? `${decision.cycle.id}@${decision.cycle.updatedAt || ''}`
-          : (prev.lastRecoveredCycleStamp || ''),
+        lastAutoRecoveryAt: sentAt,
+        lastPromptSentAt: sentAt,
+        lastPromptBaseTurnHash: prev.lastTurnHash || '',
+        lastRecoveredCycleStamp: decision.cycleStamp
+          ? decision.cycleStamp
+          : decision.cycle
+            ? `${decision.cycle.id}@${decision.cycle.updatedAt || ''}`
+            : (prev.lastRecoveredCycleStamp || ''),
+        lastIdleProbedTurnHash: decision.probeTurnHash || prev.lastIdleProbedTurnHash || '',
         disconnectSignal: null,
       }));
       await appendLog({
@@ -842,10 +946,74 @@ async function evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime }
         detail: decision.cycle?.id || '',
       });
       await syncTabsForChat(chatId, store, health.bridgeStatus, nextRt);
+      return nextRt;
     }
+    return latestRuntime;
   } finally {
     activeRecoveries.delete(chatId);
   }
+}
+
+function normRepoPath(p) {
+  return String(p || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+}
+
+function shouldAutoHealPipelineError({ rt, chatConfig, health }) {
+  const errCode = rt?.lastPipelineErrorCode;
+  if (!errCode || !health?.bridgeReachable || health?.bridgeNeedsRestart) {
+    return false;
+  }
+  if (errCode === 'ERR_BRIDGE_OFFLINE') {
+    return true;
+  }
+  if (errCode === 'ERR_TEST_GATE' && health.bridgeStatus && !health.bridgeStatus.light) {
+    const bound = normRepoPath(chatConfig?.boundRepo);
+    if (!bound) return false;
+    if (!Array.isArray(health.bridgeStatus.recentCycles)) return false;
+    const recent = health.bridgeStatus.recentCycles;
+    const active = Array.isArray(health.bridgeStatus.activeCycles) ? health.bridgeStatus.activeCycles : [];
+    const matchesBound = (c) => {
+      if (!c) return false;
+      const cPath = normRepoPath(c.repoPath || c.repo);
+      const cName = String(c.repoName || '').trim().toLowerCase();
+      if (cPath && bound.includes('\\')) {
+        return cPath === bound;
+      }
+      if (cPath && cPath === bound) return true;
+      return Boolean(cName && (cName === bound || bound.endsWith(`\\${cName}`)));
+    };
+    if (active.some((c) => matchesBound(c) && String(c.status || '').toLowerCase() === 'executing')) {
+      return false;
+    }
+    const latestMatching = recent.find(matchesBound);
+    if (!latestMatching) {
+      // /bridge/status caps recentCycles at 12; avoid healing when a repo's failure may be pushed past the window
+      return recent.length < 12;
+    }
+    const latestStatus = String(latestMatching.status || '').toLowerCase();
+    if (latestStatus === 'failed' || latestStatus === 'executing') return false;
+    if (latestStatus !== 'approved' && latestMatching.verificationPassed === false) return false;
+    return true;
+  }
+  return false;
+}
+
+async function maybeHealRuntimeError(chatId, rt, store, health) {
+  if (!chatId || !rt?.lastPipelineErrorCode) return rt;
+  const chatConfig = getChatConfigFromStore(store, chatId);
+  if (!shouldAutoHealPipelineError({ rt, chatConfig, health })) {
+    return rt;
+  }
+  return updateTabRuntime(chatId, (prev) => {
+    if (!shouldAutoHealPipelineError({ rt: prev, chatConfig, health })) {
+      return prev;
+    }
+    return {
+      ...prev,
+      lastPipelineErrorCode: '',
+      lastPipelineSummary: '',
+    };
+  });
 }
 
 async function buildPopupSnapshot(requestedTabId = null) {
@@ -880,7 +1048,18 @@ async function buildPopupSnapshot(requestedTabId = null) {
 
   const activeChatId = activeTab ? getTabChatId(activeTab) : null;
   const activeChatConfig = getChatConfigFromStore(store, activeChatId);
-  const activeTabRuntime = activeChatId && Object.hasOwn(runtimes, activeChatId) ? runtimes[activeChatId] : null;
+  let activeTabRuntime = activeChatId && Object.hasOwn(runtimes, activeChatId) ? runtimes[activeChatId] : null;
+  if (activeChatId && activeTabRuntime?.lastPipelineErrorCode) {
+    const prevErrCode = activeTabRuntime.lastPipelineErrorCode;
+    const healedRt = await maybeHealRuntimeError(activeChatId, activeTabRuntime, store, health);
+    if (healedRt) {
+      activeTabRuntime = healedRt;
+      runtimes[activeChatId] = healedRt;
+      if (prevErrCode && !healedRt.lastPipelineErrorCode) {
+        await syncTabsForChat(activeChatId, store, health.bridgeStatus, healedRt);
+      }
+    }
+  }
 
   await updateBadge({
     bridgeReachable: health.bridgeReachable,
@@ -1022,7 +1201,22 @@ async function ensureMonitoredChatsOpen(store, health, openTabs, { bypassCooldow
   });
 }
 
-async function applyTabStateToRuntime({ chatId, tabId, isStreaming, userTypingActive, selectorAudit, disconnectSignal, store, health }) {
+async function applyTabStateToRuntime({
+  chatId,
+  tabId,
+  isStreaming,
+  userTypingActive,
+  selectorAudit,
+  disconnectSignal,
+  latestTurnRole,
+  mentionedCycleIds,
+  mentionedConversationIds,
+  continueChipLabel,
+  awaitingUserDecisionCard,
+  decisionCardReason,
+  store,
+  health,
+}) {
   if (!chatId) return null;
   return withRuntimeLock(async () => {
     const runtimes = await readRuntimes();
@@ -1030,22 +1224,123 @@ async function applyTabStateToRuntime({ chatId, tabId, isStreaming, userTypingAc
     const prev = existing || createDefaultRuntime(chatId);
     const wasStreaming = Boolean(prev.isStreaming);
     const nowStreaming = Boolean(isStreaming);
+    const streamStarted = !wasStreaming && nowStreaming;
     const streamEnded = wasStreaming && !nowStreaming;
+
+    const nextLatestTurnRole =
+      latestTurnRole === 'user' || latestTurnRole === 'assistant' || latestTurnRole === 'none'
+        ? latestTurnRole
+        : prev.latestTurnRole || 'none';
+    const nextMentionedCycleIds = Array.isArray(mentionedCycleIds)
+      ? mentionedCycleIds.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean).slice(-6)
+      : Array.isArray(prev.mentionedCycleIds)
+        ? prev.mentionedCycleIds
+        : [];
+    const nextMentionedConvIds = Array.isArray(mentionedConversationIds)
+      ? mentionedConversationIds.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean).slice(-6)
+      : Array.isArray(prev.mentionedConversationIds)
+        ? prev.mentionedConversationIds
+        : [];
+    const nextContinueChipLabel =
+      typeof continueChipLabel === 'string' ? continueChipLabel.trim() : prev.continueChipLabel || '';
+    const nextLastUserTurnAt =
+      nextLatestTurnRole === 'user' && (prev.latestTurnRole !== 'user' || !prev.lastUserTurnAt)
+        ? Date.now()
+        : prev.lastUserTurnAt || 0;
+
+    const chatConfig = getChatConfigFromStore(store, chatId);
+    const candidateRuntime = {
+      ...prev,
+      mentionedCycleIds: nextMentionedCycleIds,
+      mentionedConversationIds: nextMentionedConvIds,
+    };
+    const isWatchdogActive = Boolean(chatConfig.continuousMode || chatConfig.autoReconnect);
     const trackedCycle =
       health.bridgeReachable && health.bridgeStatus
-        ? Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, chatId))
+        ? Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+            tabRuntime: candidateRuntime,
+            includeRecentTerminal: false,
+          })
         : null;
-    const nextTrackedCycleId = health.bridgeReachable && health.bridgeStatus ? (trackedCycle?.id || null) : prev.trackedCycleId;
+    let nextTrackedCycleId = prev.trackedCycleId;
+    if (health.bridgeReachable && health.bridgeStatus) {
+      if (trackedCycle?.id) {
+        nextTrackedCycleId = trackedCycle.id;
+      } else {
+        const terminalCycle = Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+          tabRuntime: candidateRuntime,
+          includeRecentTerminal: true,
+        });
+        const isExplicitTerminal = Boolean(
+          terminalCycle &&
+            terminalCycle.status === 'failed' &&
+            Logic.isCycleExplicitlyMentioned(terminalCycle, candidateRuntime),
+        );
+        nextTrackedCycleId = isExplicitTerminal ? terminalCycle.id : null;
+      }
+    }
+
+    const isWaitingAg = Boolean(
+      isWatchdogActive &&
+        trackedCycle &&
+        (trackedCycle.status === 'executing' || trackedCycle.antigravityRunning === true),
+    );
+    const nextWaitingAntigravity = health.bridgeReachable && health.bridgeStatus ? isWaitingAg : Boolean(prev.waitingAntigravity);
+    const nextWaitingCycleId =
+      health.bridgeReachable && health.bridgeStatus
+        ? isWaitingAg
+          ? trackedCycle.id
+          : ''
+        : prev.waitingAntigravityCycleId || '';
+    const nextAwaitingCard =
+      typeof awaitingUserDecisionCard === 'boolean'
+        ? awaitingUserDecisionCard
+        : Boolean(prev.awaitingUserDecisionCard && nextLatestTurnRole !== 'user');
+    const nextDecisionReason = nextAwaitingCard
+      ? (typeof decisionCardReason === 'string' && decisionCardReason
+          ? decisionCardReason
+          : prev.decisionCardReason || 'dom_decision_card')
+      : '';
+    const isStaleDecisionClass =
+      prev.lastTurnClassification?.kind === 'WAITING_USER_DECISION' &&
+      (nextLatestTurnRole === 'user' ||
+        streamStarted ||
+        (Boolean(prev.awaitingUserDecisionCard) &&
+          !nextAwaitingCard &&
+          prev.lastTurnClassification?.matchedRule !== 'user_decision_prompt'));
+    const nextLastTurnClassification = isStaleDecisionClass ? null : prev.lastTurnClassification;
+    const nextWaitingUserDecision = Boolean(
+      isWatchdogActive &&
+        !nowStreaming &&
+        !nextWaitingAntigravity &&
+        nextLatestTurnRole !== 'user' &&
+        (nextAwaitingCard || nextLastTurnClassification?.kind === 'WAITING_USER_DECISION'),
+    );
+    const nextConsecutiveRecoveries =
+      nextWaitingAntigravity || nextWaitingUserDecision ? 0 : prev.consecutiveAutoRecoveries || 0;
+
     const nextDisconnect = disconnectSignal?.detected ? disconnectSignal : null;
     const nextSelectorAudit = selectorAudit || prev.selectorAudit;
 
     if (
       existing &&
       !streamEnded &&
+      !isStaleDecisionClass &&
       prev.tabId === tabId &&
       Boolean(prev.isStreaming) === nowStreaming &&
       Boolean(prev.userTypingActive) === Boolean(userTypingActive) &&
+      (prev.latestTurnRole || 'none') === nextLatestTurnRole &&
+      (prev.lastUserTurnAt || 0) === nextLastUserTurnAt &&
+      (prev.continueChipLabel || '') === nextContinueChipLabel &&
+      Boolean(prev.waitingAntigravity) === nextWaitingAntigravity &&
+      (prev.waitingAntigravityCycleId || '') === nextWaitingCycleId &&
+      Boolean(prev.awaitingUserDecisionCard) === nextAwaitingCard &&
+      (prev.decisionCardReason || '') === nextDecisionReason &&
+      Boolean(prev.waitingUserDecision) === nextWaitingUserDecision &&
+      (prev.consecutiveAutoRecoveries || 0) === nextConsecutiveRecoveries &&
       prev.trackedCycleId === nextTrackedCycleId &&
+      JSON.stringify(prev.mentionedCycleIds || []) === JSON.stringify(nextMentionedCycleIds) &&
+      JSON.stringify(prev.mentionedConversationIds || []) === JSON.stringify(nextMentionedConvIds) &&
       JSON.stringify(prev.disconnectSignal || null) === JSON.stringify(nextDisconnect) &&
       JSON.stringify(prev.selectorAudit || null) === JSON.stringify(nextSelectorAudit || null)
     ) {
@@ -1057,6 +1352,18 @@ async function applyTabStateToRuntime({ chatId, tabId, isStreaming, userTypingAc
       tabId,
       isStreaming: nowStreaming,
       userTypingActive: Boolean(userTypingActive),
+      latestTurnRole: nextLatestTurnRole,
+      lastUserTurnAt: nextLastUserTurnAt,
+      mentionedCycleIds: nextMentionedCycleIds,
+      mentionedConversationIds: nextMentionedConvIds,
+      continueChipLabel: nextContinueChipLabel,
+      waitingAntigravity: nextWaitingAntigravity,
+      waitingAntigravityCycleId: nextWaitingCycleId,
+      awaitingUserDecisionCard: nextAwaitingCard,
+      decisionCardReason: nextDecisionReason,
+      waitingUserDecision: nextWaitingUserDecision,
+      lastTurnClassification: nextLastTurnClassification,
+      consecutiveAutoRecoveries: nextConsecutiveRecoveries,
       selectorAudit: nextSelectorAudit,
       disconnectSignal: nextDisconnect,
       lastStreamEndAt: streamEnded ? Date.now() : prev.lastStreamEndAt,
@@ -1070,6 +1377,19 @@ async function applyTabStateToRuntime({ chatId, tabId, isStreaming, userTypingAc
 }
 
 async function maybeRetryPendingNextPhase({ chatId, tabId, rt, isStreaming, userTypingActive }) {
+  if (
+    rt?.awaitingUserDecisionCard ||
+    rt?.waitingUserDecision ||
+    rt?.lastTurnClassification?.kind === 'WAITING_USER_DECISION'
+  ) {
+    if (chatId && rt?.pendingNextPhasePrompt) {
+      return updateTabRuntime(chatId, (prev) => ({
+        ...prev,
+        pendingNextPhasePrompt: null,
+      }));
+    }
+    return rt;
+  }
   if (
     !chatId ||
     !tabId ||
@@ -1095,10 +1415,14 @@ async function maybeRetryPendingNextPhase({ chatId, tabId, rt, isStreaming, user
   try {
     const retried = await injectPromptIntoTab(tabId, pending.prompt, 'phase_handoff_retry');
     if (retried?.ok && retried?.sent) {
+      const sentAt = Date.now();
+      const baseHash = pending.turnHash || rt.lastTurnHash || '';
       const nextRt = await updateTabRuntime(chatId, (prev) => ({
         ...prev,
         pendingNextPhasePrompt: null,
-        lastAutoDispatchedTurnHash: pending.turnHash || prev.lastTurnHash || prev.lastAutoDispatchedTurnHash || '',
+        lastAutoDispatchedTurnHash: baseHash || prev.lastAutoDispatchedTurnHash || '',
+        lastPromptSentAt: sentAt,
+        lastPromptBaseTurnHash: baseHash || prev.lastTurnHash || '',
       }));
       await appendLog({
         level: 'info',
@@ -1114,7 +1438,17 @@ async function maybeRetryPendingNextPhase({ chatId, tabId, rt, isStreaming, user
   }
 }
 
-async function processSettledTurn({ chatId, tabId, url = '', text, turnHash, forceRecheck = false, selectorAudit = null }) {
+async function processSettledTurn({
+  chatId,
+  tabId,
+  url = '',
+  text,
+  turnHash,
+  forceRecheck = false,
+  selectorAudit = null,
+  awaitingUserDecisionCard = false,
+  decisionCardReason = '',
+}) {
   if (!chatId || !turnHash) {
     return { ok: false, reason: !chatId ? 'missing_chat_id' : 'missing_turn_hash' };
   }
@@ -1129,14 +1463,21 @@ async function processSettledTurn({ chatId, tabId, url = '', text, turnHash, for
       await maybePersistChatLastUrl(chatId, url);
     }
 
-    const classification = Logic.classifyAssistantTurn(text || '');
+    const classification = Logic.classifyAssistantTurn(text || '', {
+      hasDecisionCard: Boolean(awaitingUserDecisionCard),
+      decisionCardReason,
+    });
+    const hasNoHandoffTag = Logic.normalizeTextForMatch(text || '').includes('[agy_no_handoff]');
     let deduplicated = false;
     let rt = await updateTabRuntime(chatId, (prev) => {
       const alreadyAutoDispatched = Boolean(
         (prev.lastAutoDispatchedTurnHash && prev.lastAutoDispatchedTurnHash === turnHash) ||
           (prev.pendingNextPhasePrompt?.turnHash && prev.pendingNextPhasePrompt.turnHash === turnHash),
       );
-      if (prev.lastTurnHash === turnHash && !(forceRecheck && !alreadyAutoDispatched)) {
+      const isLateDecisionCard = Boolean(
+        awaitingUserDecisionCard && prev.lastTurnClassification?.kind !== 'WAITING_USER_DECISION',
+      );
+      if (prev.lastTurnHash === turnHash && !(forceRecheck && !alreadyAutoDispatched) && !isLateDecisionCard) {
         deduplicated = true;
         return prev;
       }
@@ -1144,11 +1485,17 @@ async function processSettledTurn({ chatId, tabId, url = '', text, turnHash, for
         ...prev,
         tabId,
         isStreaming: false,
+        latestTurnRole: 'assistant',
         lastTurnHash: turnHash,
         lastTurnClassification: classification,
+        lastTurnHasNoHandoffTag: hasNoHandoffTag,
+        awaitingUserDecisionCard: Boolean(awaitingUserDecisionCard),
+        decisionCardReason: awaitingUserDecisionCard ? (decisionCardReason || 'dom_decision_card') : '',
+        waitingUserDecision: classification.kind === 'WAITING_USER_DECISION' ? prev.waitingUserDecision : false,
         lastTurnSettledAt: Date.now(),
         disconnectSignal: null,
         consecutiveAutoRecoveries: 0,
+        lastIdleProbedTurnHash: prev.lastTurnHash !== turnHash ? '' : (prev.lastIdleProbedTurnHash || ''),
         lastRecoveredCycleStamp: prev.lastRecoveredCycleStamp || '',
         selectorAudit: selectorAudit || prev.selectorAudit,
       };
@@ -1159,7 +1506,46 @@ async function processSettledTurn({ chatId, tabId, url = '', text, turnHash, for
 
     const latestStore = await readStore();
     const chatConfig = getChatConfigFromStore(latestStore, chatId);
-    const health = await queryBridgeHealth(latestStore.bridgeUrl, { light: true });
+    const needsFullStatusForHeal =
+      rt?.lastPipelineErrorCode === 'ERR_TEST_GATE' && Boolean(normRepoPath(chatConfig?.boundRepo));
+    const health = await queryBridgeHealth(latestStore.bridgeUrl, { light: !needsFullStatusForHeal });
+
+    const prevErrCode = rt?.lastPipelineErrorCode || '';
+    rt = await maybeHealRuntimeError(chatId, rt, latestStore, health);
+    if (prevErrCode && !rt?.lastPipelineErrorCode) {
+      await updateBadge({
+        bridgeReachable: health.bridgeReachable,
+        bridgeNeedsRestart: health.bridgeNeedsRestart,
+        activeChatConfig: chatConfig,
+        lastErrorCode: '',
+      });
+    }
+
+    if (classification.kind === 'WAITING_USER_DECISION') {
+      const isWatchdogActive = Boolean(chatConfig.continuousMode || chatConfig.autoReconnect);
+      let shouldLogDecision = false;
+      rt = await updateTabRuntime(chatId, (prev) => {
+        shouldLogDecision = prev.lastDecisionLoggedTurnHash !== turnHash;
+        return {
+          ...prev,
+          waitingUserDecision: isWatchdogActive,
+          pendingNextPhasePrompt: null,
+          consecutiveAutoRecoveries: 0,
+          lastDecisionLoggedTurnHash: turnHash,
+        };
+      });
+      if (shouldLogDecision) {
+        await appendLog({
+          level: 'info',
+          code: 'WAITING_USER_DECISION',
+          chatId,
+          message: 'Modo Contínuo aguardando decisão do usuário no chat',
+          detail: classification.matchedRule || '',
+        });
+      }
+      await syncTabsForChat(chatId, latestStore, health.bridgeStatus, rt);
+      return { ok: true, classification };
+    }
 
     if (chatConfig.continuousMode && (classification.kind === 'PHASE_HANDOFF' || classification.kind === 'ALL_COMPLETE')) {
       if (activePipelines.has(chatId)) {
@@ -1213,10 +1599,13 @@ async function processSettledTurn({ chatId, tabId, url = '', text, turnHash, for
           });
           const injected = await injectPromptIntoTab(tabId, prompt, 'phase_handoff');
           if (injected.ok) {
+            const sentAt = Date.now();
             rt = await updateTabRuntime(chatId, (prev) => ({
               ...prev,
               pendingNextPhasePrompt: null,
               lastAutoDispatchedTurnHash: turnHash,
+              lastPromptSentAt: sentAt,
+              lastPromptBaseTurnHash: turnHash,
             }));
           } else {
             rt = await updateTabRuntime(chatId, (prev) => ({
@@ -1293,9 +1682,19 @@ async function pollAllMonitoredTabs() {
       return;
     }
 
+    const needsFullStatusForHeal = tabs.some((t) => {
+      const cid = getTabChatId(t);
+      if (!cid || cid === 'draft') return false;
+      const existingRt = Object.hasOwn(runtimes, cid) ? runtimes[cid] : null;
+      return (
+        existingRt?.lastPipelineErrorCode === 'ERR_TEST_GATE' &&
+        Boolean(normRepoPath(getChatConfigFromStore(store, cid)?.boundRepo))
+      );
+    });
+
     const health =
       hasMonitoredOpenTab || hasAutoReconnectBound
-        ? await queryBridgeHealth(store.bridgeUrl, { light: true })
+        ? await queryBridgeHealth(store.bridgeUrl, { light: !needsFullStatusForHeal })
         : { bridgeReachable: false, bridgeNeedsRestart: false, bridgeStatus: null, bridgeError: '' };
 
     await ensureMonitoredChatsOpen(store, health, tabs);
@@ -1337,6 +1736,9 @@ async function pollAllMonitoredTabs() {
         await maybePersistChatLastUrl(snapChatId, snap.url);
       }
 
+      const prevWaitingId = existingRt?.waitingAntigravityCycleId || '';
+      const prevWaiting = Boolean(existingRt?.waitingAntigravity);
+      const prevWaitingUserDecision = Boolean(existingRt?.waitingUserDecision);
       let rt = await applyTabStateToRuntime({
         chatId: snapChatId,
         tabId: tab.id,
@@ -1344,9 +1746,38 @@ async function pollAllMonitoredTabs() {
         userTypingActive: Boolean(snap.userTypingActive),
         selectorAudit: snap.selectorAudit || null,
         disconnectSignal: snap.disconnectSignal || null,
+        latestTurnRole: snap.latestTurnRole,
+        mentionedCycleIds: snap.mentionedCycleIds,
+        mentionedConversationIds: snap.mentionedConversationIds,
+        continueChipLabel: snap.continueChipLabel,
+        awaitingUserDecisionCard: snap.awaitingUserDecisionCard,
+        decisionCardReason: snap.decisionCardReason,
         store,
         health,
       });
+
+      if (
+        rt &&
+        (Boolean(rt.waitingAntigravity) !== prevWaiting ||
+          (rt.waitingAntigravityCycleId || '') !== prevWaitingId ||
+          Boolean(rt.waitingUserDecision) !== prevWaitingUserDecision)
+      ) {
+        await syncTabsForChat(snapChatId, store, health.bridgeStatus, rt);
+      }
+
+      const prevErrCode = rt?.lastPipelineErrorCode || '';
+      rt = await maybeHealRuntimeError(snapChatId, rt, store, health);
+      if (prevErrCode && !rt?.lastPipelineErrorCode) {
+        if (tab.active) {
+          await updateBadge({
+            bridgeReachable: health.bridgeReachable,
+            bridgeNeedsRestart: health.bridgeNeedsRestart,
+            activeChatConfig: getChatConfigFromStore(store, snapChatId),
+            lastErrorCode: '',
+          });
+        }
+        await syncTabsForChat(snapChatId, store, health.bridgeStatus, rt);
+      }
 
       rt = await maybeRetryPendingNextPhase({
         chatId: snapChatId,
@@ -1356,8 +1787,13 @@ async function pollAllMonitoredTabs() {
         userTypingActive: Boolean(snap.userTypingActive),
       });
 
-      if (health.bridgeReachable) {
-        await evaluateAndMaybeRecover({ chatId: snapChatId, tabId: tab.id, store, health, runtime: rt });
+      const hasUnsettledTurn =
+        !snap.isStreaming &&
+        Boolean(snap.turnHash) &&
+        snap.turnHash !== rt?.lastTurnHash &&
+        !snap.disconnectSignal?.detected;
+      if (health.bridgeReachable && !hasUnsettledTurn) {
+        rt = await evaluateAndMaybeRecover({ chatId: snapChatId, tabId: tab.id, store, health, runtime: rt });
       }
 
       if (snap.isStreaming || !snap.turnHash) {
@@ -1375,13 +1811,20 @@ async function pollAllMonitoredTabs() {
       if (now - obs.firstSeenAt >= SW_QUIESCENCE_MS) {
         const chatCfg = getChatConfigFromStore(store, snapChatId);
         const shouldProcessNewTurn = snap.turnHash !== rt?.lastTurnHash;
+        const snapClassification = Logic.classifyAssistantTurn(snap.assistantText || '', {
+          hasDecisionCard: Boolean(snap.awaitingUserDecisionCard),
+          decisionCardReason: snap.decisionCardReason || '',
+        });
+        const isLateDecisionCard = Boolean(
+          snap.awaitingUserDecisionCard && rt?.lastTurnClassification?.kind !== 'WAITING_USER_DECISION',
+        );
         const shouldForceHandoff =
           Boolean(chatCfg.continuousMode) &&
           rt?.lastAutoDispatchedTurnHash !== snap.turnHash &&
           rt?.pendingNextPhasePrompt?.turnHash !== snap.turnHash &&
           !rt?.lastPipelineErrorCode &&
-          Logic.classifyAssistantTurn(snap.assistantText || '').kind !== 'NORMAL';
-        if (shouldProcessNewTurn || shouldForceHandoff) {
+          (snapClassification.kind === 'PHASE_HANDOFF' || snapClassification.kind === 'ALL_COMPLETE');
+        if (shouldProcessNewTurn || shouldForceHandoff || isLateDecisionCard) {
           settlementPromises.push(
             processSettledTurn({
               chatId: snapChatId,
@@ -1389,8 +1832,10 @@ async function pollAllMonitoredTabs() {
               url: snap.url || tabUrl,
               text: snap.assistantText || '',
               turnHash: snap.turnHash,
-              forceRecheck: !shouldProcessNewTurn && shouldForceHandoff,
+              forceRecheck: !shouldProcessNewTurn && (shouldForceHandoff || isLateDecisionCard),
               selectorAudit: snap.selectorAudit || null,
+              awaitingUserDecisionCard: Boolean(snap.awaitingUserDecisionCard),
+              decisionCardReason: snap.decisionCardReason || '',
             }).catch(() => {}),
           );
         }
@@ -1556,6 +2001,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         userTypingActive: Boolean(msg.userTypingActive),
         selectorAudit: msg.selectorAudit || null,
         disconnectSignal: msg.disconnectSignal || null,
+        latestTurnRole: msg.latestTurnRole,
+        mentionedCycleIds: msg.mentionedCycleIds,
+        mentionedConversationIds: msg.mentionedConversationIds,
+        continueChipLabel: msg.continueChipLabel,
+        awaitingUserDecisionCard: msg.awaitingUserDecisionCard,
+        decisionCardReason: msg.decisionCardReason,
         store,
         health,
       });
@@ -1577,8 +2028,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         userTypingActive: Boolean(msg.userTypingActive),
       });
 
-      if (chatId && tabId) {
-        await evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime: rt });
+      if (chatId && tabId && (!msg.quiescencePending || msg.disconnectSignal?.detected)) {
+        rt = await evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime: rt });
       }
       return {
         ok: true,
@@ -1600,6 +2051,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         turnHash: msg.turnHash,
         forceRecheck: Boolean(msg.forceRecheck),
         selectorAudit: msg.selectorAudit || null,
+        awaitingUserDecisionCard: Boolean(msg.awaitingUserDecisionCard),
+        decisionCardReason: msg.decisionCardReason || '',
       });
     }
 
@@ -1632,7 +2085,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         const health = await queryBridgeHealth(updatedStore.bridgeUrl);
         const runtimes = await readRuntimes();
-        const chatRt = runtimes[chatId] || null;
+        const chatRt = chatId && Object.hasOwn(runtimes, chatId) ? runtimes[chatId] : null;
         const updatedChatCfg = getChatConfigFromStore(updatedStore, chatId);
         await updateBadge({
           bridgeReachable: health.bridgeReachable,
@@ -1649,11 +2102,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (action === 'reconnect' && tabId) {
         const health = await queryBridgeHealth(store.bridgeUrl);
-        const cycle = Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, chatId), {
+        const runtimes = await readRuntimes();
+        const curRt = chatId && Object.hasOwn(runtimes, chatId) ? runtimes[chatId] : null;
+        const foundCycle = Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, chatId), {
           allowUnboundSingle: true,
+          tabRuntime: curRt,
+          includeRecentTerminal: true,
         });
+        const cycle =
+          foundCycle && foundCycle.status !== 'approved' && foundCycle.status !== 'stopped' ? foundCycle : null;
         const prompt = Logic.buildRecoveryPrompt({ reason: 'manual_reconnect', cycle });
-        return await injectPromptIntoTab(tabId, prompt, 'manual_reconnect', { force: true });
+        const sent = await injectPromptIntoTab(tabId, prompt, 'manual_reconnect', { force: true });
+        if (sent?.ok && sent?.sent && chatId) {
+          const sentAt = Date.now();
+          await updateTabRuntime(chatId, (prev) => ({
+            ...prev,
+            lastPromptSentAt: sentAt,
+            lastPromptBaseTurnHash: prev.lastTurnHash || '',
+          }));
+        }
+        return sent;
       }
 
       if (action === 'commit' || action === 'merge' || action === 'push' || action === 'drive') {
@@ -1680,6 +2148,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           lastPipelineSummary: pipeRes.ok ? `HUD ${action} OK` : pipeRes.message || '',
         }));
         return pipeRes;
+      }
+
+      if (action === 'clearError') {
+        if (!chatId) {
+          return { ok: false, message: 'Abra uma conversa do Gemini Web para limpar o alerta.' };
+        }
+        const clearedRt = await updateTabRuntime(chatId, (prev) => ({
+          ...prev,
+          lastPipelineErrorCode: '',
+          lastPipelineSummary: '',
+        }));
+        const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
+        await updateBadge({
+          bridgeReachable: health.bridgeReachable,
+          bridgeNeedsRestart: health.bridgeNeedsRestart,
+          activeChatConfig: getChatConfigFromStore(store, chatId),
+          lastErrorCode: '',
+        });
+        await syncTabsForChat(chatId, store, health.bridgeStatus, clearedRt);
+        return { ok: true, cleared: true, tabRuntime: clearedRt };
       }
 
       if (action === 'copyDiagnostic') {
@@ -1710,6 +2198,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // ignore tab lookup failures
       }
       let turnedOn = false;
+      let boundRepoChanged = false;
       const updatedStore = await withStoreLock(async () => {
         const s = await readStore();
         const isNewChat = !s.chats || !Object.hasOwn(s.chats, chatId);
@@ -1722,6 +2211,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           updatedAt: new Date().toISOString(),
         };
         turnedOn = !cur.continuousMode && Boolean(merged.continuousMode);
+        boundRepoChanged =
+          Object.hasOwn(patch, 'boundRepo') &&
+          normRepoPath(cur.boundRepo) !== normRepoPath(merged.boundRepo);
         const isEnabling = Boolean(merged.continuousMode) || Boolean(String(merged.boundRepo || '').trim());
         if (isNewChat && isEnabling && patch.autoReconnect !== false) {
           merged.autoReconnect = true;
@@ -1729,6 +2221,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         s.chats[chatId] = merged;
         return writeStore(s);
       });
+      if (boundRepoChanged) {
+        await withRuntimeLock(async () => {
+          const runtimes = await readRuntimes();
+          if (
+            Object.hasOwn(runtimes, chatId) &&
+            (runtimes[chatId]?.lastPipelineErrorCode || runtimes[chatId]?.lastPipelineSummary)
+          ) {
+            runtimes[chatId] = {
+              ...runtimes[chatId],
+              lastPipelineErrorCode: '',
+              lastPipelineSummary: '',
+            };
+            await writeRuntimes(runtimes);
+          }
+        });
+      }
       const snap = await buildPopupSnapshot(msg.activeTabId || null);
       await syncTabsForChat(chatId, updatedStore, snap.bridgeStatus, snap.activeTabRuntime);
       if (turnedOn) {
@@ -2064,11 +2572,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (type === 'POPUP_TRIGGER_RECONNECT') {
       const store = await readStore();
       const health = await queryBridgeHealth(store.bridgeUrl);
-      const cycle = Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, msg.chatId), {
+      const runtimes = await readRuntimes();
+      const curRt = msg.chatId && Object.hasOwn(runtimes, msg.chatId) ? runtimes[msg.chatId] : null;
+      const foundCycle = Logic.findRelevantCycle(health.bridgeStatus, getChatConfigFromStore(store, msg.chatId), {
         allowUnboundSingle: true,
+        tabRuntime: curRt,
+        includeRecentTerminal: true,
       });
+      const cycle =
+        foundCycle && foundCycle.status !== 'approved' && foundCycle.status !== 'stopped' ? foundCycle : null;
       const prompt = Logic.buildRecoveryPrompt({ reason: 'manual_reconnect', cycle });
       const sent = msg.tabId ? await injectPromptIntoTab(msg.tabId, prompt, 'manual_reconnect', { force: true }) : { ok: false, reason: 'no_tab' };
+      if (sent?.ok && sent?.sent && msg.chatId) {
+        const sentAt = Date.now();
+        await updateTabRuntime(msg.chatId, (prev) => ({
+          ...prev,
+          lastPromptSentAt: sentAt,
+          lastPromptBaseTurnHash: prev.lastTurnHash || '',
+        }));
+      }
       return { ...sent, snapshot: await buildPopupSnapshot(msg.activeTabId || msg.tabId || null) };
     }
 

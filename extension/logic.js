@@ -6,6 +6,19 @@
   }
 })(globalThis, function () {
   const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:4877';
+  const ORCHESTRATOR_MENTION = '@Agy Gemini Orchestrator';
+  const ORCHESTRATOR_MENTION_PREFIX = '@Agy Gemini Orchestrator ';
+  const LEADING_ORCHESTRATOR_MENTION_RE = /^@agy\s+gemini\s+orchestrator(?:[\s,.:;]+|$)/i;
+
+  function ensureOrchestratorMention(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return '';
+    if (LEADING_ORCHESTRATOR_MENTION_RE.test(trimmed)) {
+      const rest = trimmed.replace(LEADING_ORCHESTRATOR_MENTION_RE, '').replace(/^\s+/, '');
+      return rest ? `${ORCHESTRATOR_MENTION_PREFIX}${rest}` : ORCHESTRATOR_MENTION_PREFIX;
+    }
+    return `${ORCHESTRATOR_MENTION_PREFIX}${trimmed}`;
+  }
 
   const DEFAULT_SELECTORS = Object.freeze({
     composer: [
@@ -165,7 +178,7 @@
     '(?:fase|subfase|etapa|subetapa|lote|parte|passo|rodada|bloco|estagio|modulo|phase|subphase|stage|substage|step|batch|part|round|milestone)';
 
   const ALL_COMPLETE_RE =
-    /(?:\[agy_all_complete\]|\btodas as fases(?: do plano)? (?:foram )?concluid[ao]s\b|\b100% do plano(?: foi)? concluido\b|\broadmap completo\b|\btodas as etapas (?:foram )?finalizadas\b|\btodas as tarefas (?:foram )?concluidas\b|\bplano inteiro concluido\b|\ball phases(?: of the plan)? (?:are )?complete(?:d)?\b|\b100% of the plan (?:is )?complete(?:d)?\b|\bentire roadmap complete(?:d)?\b)/i;
+    /(?:\[agy_all_complete\]|\btodas as fases(?: do plano)? (?:foram )?concluid[ao]s\b|\b100% do plano(?: foi)? concluido\b|\bplano 100% concluido\b|\bprojeto 100% concluido\b|\broadmap completo\b|\btodas as etapas (?:foram )?(?:finalizadas|concluidas)\b|\btodas as tarefas (?:foram )?concluidas\b|\bplano inteiro concluido\b|\btudo (?:ja )?(?:foi )?concluido e aprovado\b|\bnao ha (?:mais )?(?:fases|etapas|tarefas) pendentes\b|\bnenhuma (?:fase|etapa|tarefa) pendente\b|\ball phases(?: of the plan)? (?:are )?complete(?:d)?\b|\ball steps (?:are )?complete(?:d)?\b|\b100% of the plan (?:is )?complete(?:d)?\b|\bentire roadmap complete(?:d)?\b|\bno remaining phases\b)/i;
 
   const NEXT_PHASE_OFFER_RE = new RegExp(
     [
@@ -213,14 +226,38 @@
 
   const NEXT_PHASE_UNIT_TAIL_RE = new RegExp(`\\b(?:proxim[ao]|next)\\s+${PHASE_UNIT_SRC}\\b`, 'i');
 
-  function classifyAssistantTurn(text) {
+  const USER_DECISION_PROMPT_RE = new RegExp(
+    [
+      '\\[agy_wait_decision\\]|\\[agy_awaiting_decision\\]',
+      '\\bqual\\s+(?:das?\\s+|dessas?\\s+|destas?\\s+|dos?\\s+|desses?\\s+|entre\\s+as?\\s+)?(?:(?:\\d+|duas|dois|tres|quatro|cinco)\\s+)?(?:opco(?:es)?|opcao|alternativas?|abordagens?|abordagem|caminhos?|estrategias?|direco(?:es)?|direcao|modelos?|formatos?|vers(?:ao|oes)|modos?|arquiteturas?)\\b(?:[^.!?\\n]{0,100}\\?|[^.!?\\n]{0,60}\\b(?:prefere|escolhe|deseja|quer|gostaria|devo|devemos|vamos|voce)\\b)',
+      '\\b(?:escolha|selecione|decida|indique)\\s+(?:entre\\b|qual\\b|uma?\\s+das\\b|um\\s+dos\\b|a\\s+opcao\\b|o\\s+caminho\\b)',
+      '\\bcomo\\s+(?:voce\\s+)?prefere\\s+(?:seguir|prosseguir|que\\s+eu|tratar|resolver|estruturar|configurar)\\b',
+      '\\b(?:preciso|depende)\\s+(?:da\\s+sua\\s+(?:decisao|escolha)|que\\s+voce\\s+(?:decida|escolha|defina|selecione))\\b',
+      '\\baguardando\\s+(?:a\\s+)?sua\\s+(?:decisao|escolha|selecao)\\b',
+      '\\bwhich\\s+(?:of\\s+(?:these|the)\\s+)?(?:(?:\\d+|two|three|four|five)\\s+)?(?:options?|alternatives?|approaches?|paths?|strategies|strategy|directions?|models?|formats?)\\s+(?:do\\s+you|would\\s+you|should\\s+(?:i|we))\\b',
+      '\\b(?:please\\s+)?(?<!\\b(?:to|can|could|will|would|may|might|must|for)\\s+)(?:choose|select|pick|decide)\\s+(?:between\\b|one\\s+of\\b|which\\b)',
+      '\\bwaiting\\s+for\\s+your\\s+(?:decision|choice|selection)\\b',
+    ].join('|'),
+    'i',
+  );
+
+  function classifyAssistantTurn(text, { hasDecisionCard = false, decisionCardReason = '' } = {}) {
+    if (hasDecisionCard) {
+      return {
+        kind: 'WAITING_USER_DECISION',
+        completedPhase: null,
+        nextPhase: null,
+        confidence: 'high',
+        matchedRule: decisionCardReason || 'dom_decision_card',
+      };
+    }
     const raw = String(text || '').trim();
     if (!raw) {
       return { kind: 'NORMAL', completedPhase: null, nextPhase: null, confidence: 'low', matchedRule: null };
     }
     const normFull = normalizeTextForMatch(raw);
     if (normFull.includes('[agy_no_handoff]')) {
-      return { kind: 'NORMAL', completedPhase: null, nextPhase: null, confidence: 'low', matchedRule: null };
+      return { kind: 'NORMAL', completedPhase: null, nextPhase: null, confidence: 'low', matchedRule: 'no_handoff_tag' };
     }
     const paragraphs = raw
       .split(/\n{2,}/)
@@ -236,6 +273,20 @@
       tailDoneMatches.length > 0 ? tailDoneMatches : [...normFull.matchAll(new RegExp(PHASE_DONE_RE.source, 'ig'))];
     const doneMatch = fullDoneMatches.length > 0 ? fullDoneMatches[fullDoneMatches.length - 1] : null;
     const completedPhase = doneMatch ? (doneMatch[1] || doneMatch[2] || null) : null;
+
+    if (
+      normFull.includes('[agy_wait_decision]') ||
+      normFull.includes('[agy_awaiting_decision]') ||
+      USER_DECISION_PROMPT_RE.test(normTail)
+    ) {
+      return {
+        kind: 'WAITING_USER_DECISION',
+        completedPhase,
+        nextPhase: null,
+        confidence: 'high',
+        matchedRule: 'user_decision_prompt',
+      };
+    }
 
     if (ALL_COMPLETE_RE.test(normFull) && !hasNextOffer) {
       return {
@@ -325,25 +376,136 @@
     return Math.min(maxCooldownMs, minCooldownMs * Math.pow(2, count));
   }
 
-  function findRelevantCycle(bridgeStatus, chatConfig, { allowUnboundSingle = false } = {}) {
+  function normRepoStr(p) {
+    return String(p || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+  }
+
+  function findRelevantCycle(
+    bridgeStatus,
+    chatConfig,
+    { allowUnboundSingle = false, tabRuntime = null, includeRecentTerminal = false } = {},
+  ) {
     const active = Array.isArray(bridgeStatus?.activeCycles) ? bridgeStatus.activeCycles : [];
-    if (active.length === 0) return null;
-    const bound = String(chatConfig?.boundRepo || '').trim().toLowerCase();
+    const rawRecentTerminal = Array.isArray(bridgeStatus?.recentTerminalCycles)
+      ? bridgeStatus.recentTerminalCycles
+      : [];
+    const rawRecentCycles = Array.isArray(bridgeStatus?.recentCycles) ? bridgeStatus.recentCycles : [];
+    const terminal = [];
+    if (includeRecentTerminal) {
+      const seen = new Set();
+      for (const c of [...rawRecentTerminal, ...rawRecentCycles]) {
+        if (!c?.id || seen.has(c.id)) continue;
+        seen.add(c.id);
+        terminal.push(c);
+      }
+    }
+
+    const bound = normRepoStr(chatConfig?.boundRepo);
+    const matchesRepo = (c) => {
+      if (!c || !bound) return false;
+      const cPath = normRepoStr(c.repoPath || c.repo);
+      const cName = String(c.repoName || '').trim().toLowerCase();
+      if (cPath && bound.includes('\\')) {
+        return cPath === bound;
+      }
+      if (cPath && cPath === bound) return true;
+      return Boolean(cName && (cName === bound || bound.endsWith(`\\${cName}`)));
+    };
+
+    const mentionedIds = [];
+    const seenMentioned = new Set();
+    const rawMentioned = Array.isArray(tabRuntime?.mentionedCycleIds) ? tabRuntime.mentionedCycleIds : [];
+    for (let i = rawMentioned.length - 1; i >= 0; i--) {
+      const id = String(rawMentioned[i] || '').trim().toLowerCase();
+      if (id && !seenMentioned.has(id)) {
+        seenMentioned.add(id);
+        mentionedIds.push(id);
+      }
+    }
+    const trackedId = String(tabRuntime?.trackedCycleId || '').trim().toLowerCase();
+    if (trackedId && !seenMentioned.has(trackedId)) {
+      seenMentioned.add(trackedId);
+      mentionedIds.push(trackedId);
+    }
+
+    const mentionedConvs = [];
+    const seenConvs = new Set();
+    const rawConvs = Array.isArray(tabRuntime?.mentionedConversationIds) ? tabRuntime.mentionedConversationIds : [];
+    for (let i = rawConvs.length - 1; i >= 0; i--) {
+      const uuid = String(rawConvs[i] || '').trim().toLowerCase();
+      if (uuid && !seenConvs.has(uuid)) {
+        seenConvs.add(uuid);
+        mentionedConvs.push(uuid);
+      }
+    }
+
+    const cycleHasConv = (c, convId) => {
+      if (!c || !convId) return false;
+      if (String(c.conversationId || '').trim().toLowerCase() === convId) return true;
+      return Array.isArray(c.conversationIds)
+        ? c.conversationIds.some((cid) => String(cid || '').trim().toLowerCase() === convId)
+        : false;
+    };
+
+    const matchesByMention = (pool) => {
+      if (pool.length === 0) return null;
+      for (const id of mentionedIds) {
+        const match = pool.find(
+          (c) => String(c?.id || '').trim().toLowerCase() === id && (!bound || matchesRepo(c)),
+        );
+        if (match) return match;
+      }
+      for (const convId of mentionedConvs) {
+        const match = pool.find((c) => (!bound || matchesRepo(c)) && cycleHasConv(c, convId));
+        if (match) return match;
+      }
+      return null;
+    };
+
     if (bound) {
       return (
-        active.find(
-          (c) =>
-            String(c.repoPath || '').trim().toLowerCase() === bound ||
-            String(c.repoName || '').trim().toLowerCase() === bound,
-        ) || null
+        matchesByMention(active) ||
+        active.find(matchesRepo) ||
+        (includeRecentTerminal ? matchesByMention(terminal) || terminal.find(matchesRepo) || null : null)
       );
+    }
+
+    const mentionedActive = matchesByMention(active);
+    if (mentionedActive) return mentionedActive;
+    if (includeRecentTerminal) {
+      const mentionedTerminal = matchesByMention(terminal);
+      if (mentionedTerminal) return mentionedTerminal;
     }
     return allowUnboundSingle && active.length === 1 ? active[0] : null;
   }
 
+  function isCycleExplicitlyMentioned(cycle, tabRuntime) {
+    if (!cycle?.id || !tabRuntime) return false;
+    const cycleIdLower = String(cycle.id).trim().toLowerCase();
+    const trackedLower = String(tabRuntime.trackedCycleId || '').trim().toLowerCase();
+    if (trackedLower && trackedLower === cycleIdLower) return true;
+    if (
+      Array.isArray(tabRuntime.mentionedCycleIds) &&
+      tabRuntime.mentionedCycleIds.some((id) => String(id || '').trim().toLowerCase() === cycleIdLower)
+    ) {
+      return true;
+    }
+    const mentionedConvs = new Set(
+      (Array.isArray(tabRuntime.mentionedConversationIds) ? tabRuntime.mentionedConversationIds : [])
+        .map((s) => String(s || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+    if (mentionedConvs.size === 0) return false;
+    const mainConv = String(cycle.conversationId || '').trim().toLowerCase();
+    if (mainConv && mentionedConvs.has(mainConv)) return true;
+    return Array.isArray(cycle.conversationIds)
+      ? cycle.conversationIds.some((cid) => mentionedConvs.has(String(cid || '').trim().toLowerCase()))
+      : false;
+  }
+
   function evaluateStallAndRecovery({ bridgeStatus, chatConfig, tabRuntime, nowMs = Date.now() } = {}) {
     const cfg = { ...DEFAULT_CHAT_CONFIG, ...(chatConfig || {}) };
-    if (!cfg.autoReconnect) {
+    if (!cfg.continuousMode && !cfg.autoReconnect) {
       return { shouldRecover: false, reason: 'auto_reconnect_disabled', cycle: null };
     }
     if (tabRuntime?.isStreaming) {
@@ -351,6 +513,44 @@
     }
     if (tabRuntime?.userTypingActive) {
       return { shouldRecover: false, reason: 'user_typing', cycle: null };
+    }
+
+    const activeCycle = findRelevantCycle(bridgeStatus, cfg, {
+      allowUnboundSingle: false,
+      tabRuntime,
+      includeRecentTerminal: false,
+    });
+    const anyLinkedCycle =
+      activeCycle ||
+      findRelevantCycle(bridgeStatus, cfg, {
+        allowUnboundSingle: false,
+        tabRuntime,
+        includeRecentTerminal: true,
+      });
+
+    // Rule 1: Never disturb Gemini while the linked Antigravity cycle is actively executing
+    if (activeCycle && (activeCycle.status === 'executing' || activeCycle.antigravityRunning === true)) {
+      return {
+        shouldRecover: false,
+        reason: 'waiting_antigravity',
+        waitingAntigravity: true,
+        cycle: activeCycle,
+      };
+    }
+
+    // Rule 1B: Never disturb Gemini while waiting for the user to make a decision on a card or multi-option prompt
+    const isUserTurnNow = tabRuntime?.latestTurnRole === 'user';
+    const isAwaitingDecision =
+      !isUserTurnNow &&
+      (Boolean(tabRuntime?.awaitingUserDecisionCard) ||
+        tabRuntime?.lastTurnClassification?.kind === 'WAITING_USER_DECISION');
+    if (isAwaitingDecision) {
+      return {
+        shouldRecover: false,
+        reason: 'waiting_user_decision',
+        waitingUserDecision: true,
+        cycle: activeCycle,
+      };
     }
 
     const consecutive = Math.max(0, Number(tabRuntime?.consecutiveAutoRecoveries) || 0);
@@ -380,9 +580,68 @@
     const serverStallSec = Number(bridgeStatus?.bridgeConfig?.stallTimeoutSec);
     const defaultStallMs = Number.isFinite(serverStallSec) && serverStallSec > 0 ? serverStallSec * 1000 : 35000;
     const stallTimeoutMs = Math.max(10000, Number(cfg.stallTimeoutMs) || defaultStallMs);
-    const cycle = findRelevantCycle(bridgeStatus, cfg, { allowUnboundSingle: false });
-    const hasTrackedCycle = Boolean(tabRuntime?.trackedCycleId || cycle);
+    const antigravitySettleMs = Math.min(stallTimeoutMs, 8000);
+    const hasTrackedCycle = Boolean(tabRuntime?.trackedCycleId || activeCycle);
 
+    // Rule 2A: Linked Antigravity session finished awaiting review
+    if (activeCycle && activeCycle.status === 'awaiting_review') {
+      const cycleStamp = `${activeCycle.id}:awaiting_review@${activeCycle.updatedAt || ''}`;
+      const legacyCycleStamp = `${activeCycle.id}@${activeCycle.updatedAt || ''}`;
+      const stampMatched =
+        tabRuntime?.lastRecoveredCycleStamp === cycleStamp ||
+        tabRuntime?.lastRecoveredCycleStamp === legacyCycleStamp;
+      if (
+        stampMatched &&
+        Number(tabRuntime?.lastTurnSettledAt) > Number(tabRuntime?.lastAutoRecoveryAt)
+      ) {
+        return { shouldRecover: false, reason: 'cycle_already_prompted', cycle: activeCycle };
+      }
+      const updatedMs = Date.parse(activeCycle.updatedAt || '') || 0;
+      const streamEndMs = Number(tabRuntime?.lastStreamEndAt) || 0;
+      const refMs = Math.max(updatedMs, streamEndMs);
+      const waitThresholdMs =
+        updatedMs > 0 && (streamEndMs === 0 || updatedMs >= streamEndMs)
+          ? antigravitySettleMs
+          : Math.min(stallTimeoutMs, 15000);
+      if (refMs > 0 && nowMs - refMs >= waitThresholdMs) {
+        return {
+          shouldRecover: true,
+          reason: 'awaiting_review_stalled',
+          cycle: activeCycle,
+          cycleStamp,
+          cooldownMs,
+          nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
+        };
+      }
+    }
+
+    // Rule 2B: Tracked or mentioned Antigravity cycle ended in failed while Gemini was waiting
+    if (anyLinkedCycle && anyLinkedCycle.status === 'failed') {
+      if (isCycleExplicitlyMentioned(anyLinkedCycle, tabRuntime)) {
+        const failStamp = `${anyLinkedCycle.id}:failed@${anyLinkedCycle.updatedAt || ''}`;
+        const failUpdatedMs = Date.parse(anyLinkedCycle.updatedAt || '') || 0;
+        const alreadyPromptedFail =
+          tabRuntime?.lastRecoveredCycleStamp === failStamp &&
+          Number(tabRuntime?.lastTurnSettledAt) > Number(tabRuntime?.lastAutoRecoveryAt);
+        const alreadyRepliedAfterFail =
+          failUpdatedMs > 0 && Number(tabRuntime?.lastTurnSettledAt) > failUpdatedMs + 2000;
+        if (!alreadyPromptedFail && !alreadyRepliedAfterFail) {
+          const refMs = Math.max(failUpdatedMs, Number(tabRuntime?.lastStreamEndAt) || 0);
+          if (refMs > 0 && nowMs - refMs >= antigravitySettleMs) {
+            return {
+              shouldRecover: true,
+              reason: 'antigravity_cycle_failed',
+              cycle: anyLinkedCycle,
+              cycleStamp: failStamp,
+              cooldownMs,
+              nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
+            };
+          }
+        }
+      }
+    }
+
+    // Rule 3: Disconnect signal and stream drop (only when Antigravity is not executing)
     if (tabRuntime?.disconnectSignal?.detected) {
       if (!cfg.continuousMode && !hasTrackedCycle) {
         return { shouldRecover: false, reason: 'no_active_cycle', cycle: null };
@@ -390,59 +649,119 @@
       return {
         shouldRecover: true,
         reason: 'disconnect_signal',
-        cycle,
+        cycle: activeCycle,
         cooldownMs,
         nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
       };
-    }
-
-    if (cycle && cycle.status === 'awaiting_review') {
-      const cycleStamp = `${cycle.id}@${cycle.updatedAt || ''}`;
-      if (
-        tabRuntime?.lastRecoveredCycleStamp === cycleStamp &&
-        Number(tabRuntime?.lastTurnSettledAt) > Number(tabRuntime?.lastAutoRecoveryAt)
-      ) {
-        return { shouldRecover: false, reason: 'cycle_already_prompted', cycle };
-      }
-      const updatedMs = Date.parse(cycle.updatedAt || '') || 0;
-      const streamEndMs = Number(tabRuntime?.lastStreamEndAt) || 0;
-      const refMs = Math.max(updatedMs, streamEndMs);
-      if (refMs > 0 && nowMs - refMs >= stallTimeoutMs) {
-        return {
-          shouldRecover: true,
-          reason: 'awaiting_review_stalled',
-          cycle,
-          cooldownMs,
-          nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
-        };
-      }
     }
 
     const lastStreamEndAt = Number(tabRuntime?.lastStreamEndAt) || 0;
     const lastTurnSettledAt = Number(tabRuntime?.lastTurnSettledAt) || 0;
-    if (hasTrackedCycle && lastStreamEndAt > 0 && lastTurnSettledAt < lastStreamEndAt && nowMs - lastStreamEndAt >= stallTimeoutMs) {
+    if ((cfg.continuousMode || hasTrackedCycle) && lastStreamEndAt > 0 && lastTurnSettledAt < lastStreamEndAt && nowMs - lastStreamEndAt >= stallTimeoutMs) {
       return {
         shouldRecover: true,
         reason: 'stream_drop_stalled',
-        cycle,
+        cycle: activeCycle,
         cooldownMs,
         nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
       };
     }
 
-    return { shouldRecover: false, reason: 'healthy', cycle };
+    // Rule 4: Both Gemini and Antigravity are idle in Continuous Mode
+    if (cfg.continuousMode === true && !tabRuntime?.lastPipelineErrorCode) {
+      const promptSentAt = Number(tabRuntime?.lastPromptSentAt) || 0;
+      const baseHash = String(tabRuntime?.lastPromptBaseTurnHash || '');
+      const currentHash = String(tabRuntime?.lastTurnHash || '');
+      const userRefMs = Math.max(Number(tabRuntime?.lastUserTurnAt) || 0, promptSentAt, lastStreamEndAt);
+      const userTurnUnanswered =
+        tabRuntime?.latestTurnRole === 'user' && userRefMs > 0 && nowMs - userRefMs >= stallTimeoutMs;
+      const promptSwallowed =
+        promptSentAt > 0 &&
+        Boolean(baseHash) &&
+        baseHash === currentHash &&
+        lastTurnSettledAt <= promptSentAt &&
+        nowMs - promptSentAt >= stallTimeoutMs;
+
+      if (userTurnUnanswered || promptSwallowed) {
+        return {
+          shouldRecover: true,
+          reason: 'user_turn_unanswered',
+          cycle: activeCycle,
+          cooldownMs,
+          nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
+        };
+      }
+
+      const lastClassKind = tabRuntime?.lastTurnClassification?.kind || 'NORMAL';
+      const noHandoffTag = Boolean(
+        tabRuntime?.lastTurnHasNoHandoffTag || tabRuntime?.lastTurnClassification?.matchedRule === 'no_handoff_tag',
+      );
+      if (lastClassKind === 'ALL_COMPLETE' || noHandoffTag) {
+        return { shouldRecover: false, reason: 'plan_already_complete', cycle: null };
+      }
+
+      if (tabRuntime?.latestTurnRole !== 'user' && lastClassKind === 'NORMAL' && currentHash && lastTurnSettledAt > 0) {
+        if (tabRuntime?.lastIdleProbedTurnHash !== currentHash) {
+          const continueChipLabel = String(tabRuntime?.continueChipLabel || '').trim();
+          const idleThresholdMs = continueChipLabel ? stallTimeoutMs : Math.max(45000, stallTimeoutMs);
+          const idleSinceMs = Math.max(lastTurnSettledAt, lastStreamEndAt, lastRecoveryAt, promptSentAt);
+          if (idleSinceMs > 0 && nowMs - idleSinceMs >= idleThresholdMs) {
+            return {
+              shouldRecover: true,
+              reason: 'continuous_idle_stalled',
+              cycle: activeCycle,
+              continueChipLabel,
+              probeTurnHash: currentHash,
+              cooldownMs,
+              nextBackoffMs: computeRecoveryBackoffMs(consecutive + 1),
+            };
+          }
+        }
+      }
+    }
+
+    return { shouldRecover: false, reason: 'healthy', cycle: activeCycle };
   }
 
-  function buildRecoveryPrompt({ reason, cycle } = {}) {
+  function buildRecoveryPrompt({ reason, cycle, continueChipLabel = '' } = {}) {
     let cycleRef = 'o último ciclo em andamento';
     if (cycle?.id) {
       const label = cycle.title || cycle.repoName || '';
       cycleRef = label ? `o ciclo ${cycle.id} (${label})` : `o ciclo ${cycle.id}`;
     }
     if (reason === 'awaiting_review_stalled') {
-      return `Pode verificar, aprovar e aplicar os próximos passos para ${cycleRef}, que já terminou a execução, e continuar o plano.`;
+      return ensureOrchestratorMention(
+        `Pode verificar, aprovar e aplicar os próximos passos para ${cycleRef}, que já terminou a execução, e continuar o plano.`,
+      );
     }
-    return `A conexão oscilou aqui. Pode verificar o andamento de ${cycleRef} e continuar aplicando o plano.`;
+    if (reason === 'antigravity_cycle_failed') {
+      return ensureOrchestratorMention(
+        `${cycle?.id ? `O ciclo ${cycle.id}` : 'O ciclo vinculado'}${cycle?.title || cycle?.repoName ? ` (${cycle.title || cycle.repoName})` : ''} terminou com falha no Antigravity. Pode verificar o motivo, corrigir/retomar e continuar o plano?`,
+      );
+    }
+    if (reason === 'user_turn_unanswered') {
+      return ensureOrchestratorMention(
+        cycle?.id
+          ? `A última solicitação ficou sem resposta aqui. Pode verificar o andamento de ${cycleRef} e continuar aplicando o plano?`
+          : 'A última mensagem ficou sem resposta aqui. Pode verificar o status atual e continuar com o próximo passo do plano?',
+      );
+    }
+    if (reason === 'continuous_idle_stalled') {
+      const chip = String(continueChipLabel || '').trim();
+      if (chip) {
+        return ensureOrchestratorMention(
+          `Pode prosseguir (${chip}) e continuar aplicando a próxima etapa do plano?`,
+        );
+      }
+      return ensureOrchestratorMention(
+        cycle?.id
+          ? `Pode verificar o andamento de ${cycleRef} e continuar para a próxima etapa do plano?`
+          : 'Pode verificar se ainda há etapas pendentes no plano e continuar a execução?',
+      );
+    }
+    return ensureOrchestratorMention(
+      `A conexão oscilou aqui. Pode verificar o andamento de ${cycleRef} e continuar aplicando o plano.`,
+    );
   }
 
   function buildNextPhasePrompt({ completedPhase, nextPhase, gitResult, backupResult, customTemplate } = {}) {
@@ -470,14 +789,18 @@
     const nextLabel = nextPhase ? `a Fase ${nextPhase}` : 'a próxima fase do plano';
     const tpl = String(customTemplate || '').trim();
     if (tpl) {
-      return tpl
-        .replace(/\{completedPhase\}/g, completedPhase ? String(completedPhase) : '')
-        .replace(/\{nextPhase\}/g, nextPhase ? String(nextPhase) : '')
-        .replace(/\{pipelineSummary\}/g, notes.join(' | ') || 'ok');
+      return ensureOrchestratorMention(
+        tpl
+          .replace(/\{completedPhase\}/g, completedPhase ? String(completedPhase) : '')
+          .replace(/\{nextPhase\}/g, nextPhase ? String(nextPhase) : '')
+          .replace(/\{pipelineSummary\}/g, notes.join(' | ') || 'ok'),
+      );
     }
 
     const summaryDetail = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
-    return `${doneLabel} pronta${summaryDetail}. Pode aplicar e seguir agora com ${nextLabel}.`;
+    return ensureOrchestratorMention(
+      `${doneLabel} pronta${summaryDetail}. Pode aplicar e seguir agora com ${nextLabel}.`,
+    );
   }
 
   function collectDiagnosticCodes({ bridgeReachable, bridgeNeedsRestart, selectorAudit, tabRuntime, recentLogs, chatId = null } = {}) {
@@ -627,6 +950,8 @@
 
   return {
     DEFAULT_BRIDGE_URL,
+    ORCHESTRATOR_MENTION,
+    ORCHESTRATOR_MENTION_PREFIX,
     DEFAULT_SELECTORS,
     DEFAULT_BACKGROUND_POLICY,
     DEFAULT_CHAT_CONFIG,
@@ -639,7 +964,9 @@
     detectDisconnectSignal,
     computeRecoveryBackoffMs,
     findRelevantCycle,
+    isCycleExplicitlyMentioned,
     evaluateStallAndRecovery,
+    ensureOrchestratorMention,
     buildRecoveryPrompt,
     buildNextPhasePrompt,
     collectDiagnosticCodes,

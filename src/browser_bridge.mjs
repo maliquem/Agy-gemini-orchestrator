@@ -530,28 +530,95 @@ function isRepoCycleActive(repoRoot, store, executor) {
 
 function checkTestGate(repoRoot, store) {
   const targetKey = normCompare(repoRoot);
+  const targetBase = path.basename(path.resolve(repoRoot)).toLowerCase();
   const cycles = store.listCycles(30, { fresh: true });
-  const latest = cycles.find((c) => c?.repo && normCompare(c.repo) === targetKey);
-  if (!latest) return { ok: true, cycle: null };
-  const latestRound = Array.isArray(latest.rounds) && latest.rounds.length > 0 ? latest.rounds[latest.rounds.length - 1] : null;
-  if (latest.status === 'failed') {
+  let latestCycle = null;
+  let latestCycleTs = NaN;
+  for (const c of cycles) {
+    if (!c?.repo || normCompare(c.repo) !== targetKey) continue;
+    const ts = Date.parse(c.updatedAt || c.createdAt || '');
+    const isBetterCycle =
+      !latestCycle ||
+      (Number.isFinite(ts) &&
+        (!Number.isFinite(latestCycleTs) ||
+          ts > latestCycleTs ||
+          (ts === latestCycleTs && c.status === 'approved' && latestCycle.status !== 'approved')));
+    if (isBetterCycle) {
+      latestCycle = c;
+      latestCycleTs = ts;
+    }
+  }
+
+  const cleaned =
+    typeof store.listCleanedHistory === 'function'
+      ? store.listCleanedHistory(60)
+      : Array.isArray(store.state?.cleanedHistory)
+        ? store.state.cleanedHistory
+        : [];
+  let latestCleaned = null;
+  let latestCleanedTs = NaN;
+  for (const e of cleaned) {
+    if (!e || typeof e !== 'object') continue;
+    if (e.status === 'failed' && e.reason === 'manual') continue;
+    const matchesRepo = e.repo
+      ? normCompare(e.repo) === targetKey
+      : String(e.repoName || '').trim().toLowerCase() === targetBase;
+    if (!matchesRepo) continue;
+    const ts = Date.parse(e.completedAt || e.cleanedAt || '');
+    const isBetterCleaned =
+      !latestCleaned ||
+      (Number.isFinite(ts) &&
+        (!Number.isFinite(latestCleanedTs) ||
+          ts > latestCleanedTs ||
+          (ts === latestCleanedTs && e.status === 'approved' && latestCleaned.status !== 'approved')));
+    if (isBetterCleaned) {
+      latestCleaned = e;
+      latestCleanedTs = ts;
+    }
+  }
+
+  if (
+    latestCleaned &&
+    (!latestCycle ||
+      (Number.isFinite(latestCleanedTs) &&
+        (!Number.isFinite(latestCycleTs) ||
+          latestCleanedTs > latestCycleTs ||
+          (latestCleanedTs === latestCycleTs &&
+            !(latestCleaned.status === 'failed' && latestCycle.status === 'approved')))))
+  ) {
+    if (latestCleaned.status === 'failed') {
+      return {
+        ok: false,
+        cycle: latestCleaned,
+        message: `Latest Orchestrator cycle (${latestCleaned.id}) ended with status "failed".`,
+      };
+    }
+    return { ok: true, cycle: latestCleaned };
+  }
+
+  if (!latestCycle) return { ok: true, cycle: null };
+  const latestRound =
+    Array.isArray(latestCycle.rounds) && latestCycle.rounds.length > 0
+      ? latestCycle.rounds[latestCycle.rounds.length - 1]
+      : null;
+  if (latestCycle.status === 'failed') {
     return {
       ok: false,
-      cycle: latest,
-      message: `Latest Orchestrator cycle (${latest.id}) ended with status "failed".`,
+      cycle: latestCycle,
+      message: `Latest Orchestrator cycle (${latestCycle.id}) ended with status "failed".`,
     };
   }
-  if (latest.status === 'approved') {
-    return { ok: true, cycle: latest };
+  if (latestCycle.status === 'approved') {
+    return { ok: true, cycle: latestCycle };
   }
   if (latestRound?.verification?.enforced && latestRound?.verification?.passed === false) {
     return {
       ok: false,
-      cycle: latest,
-      message: `Latest Orchestrator cycle (${latest.id}) failed verification/Evidence Gate.`,
+      cycle: latestCycle,
+      message: `Latest Orchestrator cycle (${latestCycle.id}) failed verification/Evidence Gate.`,
     };
   }
-  return { ok: true, cycle: latest };
+  return { ok: true, cycle: latestCycle };
 }
 
 export async function runBridgeGitPipeline(input = {}, { config, store, executor }) {
@@ -1357,29 +1424,69 @@ export async function handleBridgeRequest(
           executorModel: c.executorModel,
           updatedAt: c.updatedAt,
           createdAt: c.createdAt,
+          conversationId: c.conversationId || latestRound?.conversationId || null,
+          conversationIds: Array.isArray(c.conversationIds) ? c.conversationIds.slice(-6) : [],
+          antigravityRunning: Boolean(executor?.activeRuns?.has?.(c.id) || c.status === 'executing'),
           latestStep: latestRound?.liveSteps?.at(-1) || null,
           verificationPassed: latestRound?.verification?.passed ?? null,
           testsAfterLastEdit: latestRound?.verification?.testsAfterLastEdit ?? null,
         };
       });
-    const recentCycles = isLight
-      ? []
-      : allCycles.slice(0, 12).map((c) => {
-          const latestRound = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
-          return {
-            id: c.id,
-            title: c.title,
-            repoName: c.repoName,
-            repoPath: c.repo,
-            status: c.status,
-            iteration: c.iteration,
-            maxIterations: c.maxIterations,
-            executorModel: c.executorModel,
-            updatedAt: c.updatedAt,
-            verdict: latestRound?.review?.verdict || null,
-            verificationPassed: latestRound?.verification?.passed ?? null,
-          };
-        });
+    const seenIds = new Set();
+    const merged = [];
+    for (const c of allCycles) {
+      if (!c?.id || seenIds.has(c.id)) continue;
+      seenIds.add(c.id);
+      const latestRound = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
+      merged.push({
+        id: c.id,
+        title: c.title,
+        repoName: c.repoName,
+        repoPath: c.repo,
+        status: c.status,
+        iteration: c.iteration,
+        maxIterations: c.maxIterations,
+        executorModel: c.executorModel,
+        updatedAt: c.updatedAt,
+        conversationId: c.conversationId || latestRound?.conversationId || null,
+        conversationIds: Array.isArray(c.conversationIds) ? c.conversationIds.slice(-6) : [],
+        verdict: latestRound?.review?.verdict || null,
+        verificationPassed: latestRound?.verification?.passed ?? null,
+      });
+    }
+    const cleanedHistory =
+      typeof store.listCleanedHistory === 'function'
+        ? store.listCleanedHistory(30)
+        : Array.isArray(store.state?.cleanedHistory)
+          ? store.state.cleanedHistory.slice(0, 30)
+          : [];
+    for (const e of cleanedHistory) {
+      if (!e?.id || seenIds.has(e.id)) continue;
+      if (e.status === 'failed' && e.reason === 'manual') continue;
+      seenIds.add(e.id);
+      merged.push({
+        id: e.id,
+        title: e.title,
+        repoName: e.repoName,
+        repoPath: e.repo || '',
+        status: e.status,
+        iteration: e.iteration,
+        maxIterations: e.maxIterations,
+        executorModel: e.executorModel,
+        updatedAt: e.completedAt || e.cleanedAt,
+        conversationId: e.conversationId || null,
+        conversationIds: Array.isArray(e.conversationIds) ? e.conversationIds.slice(-6) : [],
+        verdict: e.status === 'approved' ? 'approved' : null,
+        verificationPassed: e.status === 'approved' ? true : null,
+      });
+    }
+    merged.sort((a, b) => {
+      const diff = (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0);
+      if (diff !== 0) return diff;
+      return (b.status === 'approved' ? 1 : 0) - (a.status === 'approved' ? 1 : 0);
+    });
+    const recentCycles = isLight ? [] : merged.slice(0, 12);
+    const recentTerminalCycles = merged.filter((item) => TERMINAL_STATUSES.has(item.status)).slice(0, 12);
 
     const lsConnected = executor.hasConversationService();
     return respond(200, {
@@ -1399,6 +1506,7 @@ export async function handleBridgeRequest(
       repos,
       activeCycles,
       recentCycles,
+      recentTerminalCycles,
       driveCandidates,
       bridgeConfig: loadBridgeConfig(store.dataDir),
     });

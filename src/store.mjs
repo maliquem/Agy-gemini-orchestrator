@@ -10,6 +10,13 @@ const MAX_LIVE_STEPS = 14;
 const LIVE_STEP_FLUSH_MS = 400;
 export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed']);
 
+function normalizeRepoKey(repoPath) {
+  const raw = String(repoPath || '').trim();
+  if (!raw) return '';
+  const resolved = path.resolve(raw);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
@@ -302,11 +309,19 @@ export class OrchestratorStore {
     return this.state.cycles.slice(0, n);
   }
 
+  listCleanedHistory(limit = 30, { fresh = false } = {}) {
+    if (fresh) this.reloadIfChanged();
+    const history = Array.isArray(this.state.cleanedHistory) ? this.state.cleanedHistory : [];
+    const n = Math.max(1, Math.trunc(Number(limit) || 30));
+    return history.slice(0, n);
+  }
+
   _buildCleanedHistoryEntry(cycle, { nowIso = new Date().toISOString(), reason = 'auto' } = {}) {
     const latestRound = Array.isArray(cycle?.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null;
     return {
       id: cycle.id,
       title: cycle.title,
+      repo: cycle.repo || '',
       repoName: cycle.repoName,
       executorModel: cycle.executorModel,
       status: cycle.status,
@@ -315,6 +330,8 @@ export class OrchestratorStore {
       completedAt: cycle.updatedAt || nowIso,
       cleanedAt: nowIso,
       reason: String(reason || 'auto'),
+      conversationId: cycle?.conversationId || latestRound?.conversationId || null,
+      conversationIds: Array.isArray(cycle?.conversationIds) ? cycle.conversationIds.slice(-6) : [],
       ideConversationsDeleted: false,
       summary: redactSecrets(
         String(latestRound?.review?.summary || cycle.carbonNotes || latestRound?.diffStat || ''),
@@ -324,7 +341,16 @@ export class OrchestratorStore {
 
   _recordCleanedCycles(removed, { nowIso = new Date().toISOString(), reason = 'auto' } = {}) {
     if (!Array.isArray(removed) || removed.length === 0) return;
-    const entries = removed.map((c) => this._buildCleanedHistoryEntry(c, { nowIso, reason }));
+    const entries = removed
+      .map((c) => this._buildCleanedHistoryEntry(c, { nowIso, reason }))
+      .sort((a, b) => {
+        const ta = Date.parse(a.completedAt || a.cleanedAt || '') || 0;
+        const tb = Date.parse(b.completedAt || b.cleanedAt || '') || 0;
+        if (tb !== ta) return tb - ta;
+        if (a.status === 'approved' && b.status !== 'approved') return -1;
+        if (b.status === 'approved' && a.status !== 'approved') return 1;
+        return 0;
+      });
     this.state.cleanedTotal = (Number(this.state.cleanedTotal) || 0) + removed.length;
     this.state.cleanedHistory = [...entries, ...(Array.isArray(this.state.cleanedHistory) ? this.state.cleanedHistory : [])].slice(
       0,
@@ -371,6 +397,41 @@ export class OrchestratorStore {
       keepSet = new Set(terminals.slice(0, 3).map((t) => t.id));
     }
 
+    let latestApprovedByRepo = null;
+    let latestApprovedByRepoName = null;
+    if (normPolicy === 'immediate') {
+      latestApprovedByRepo = new Map();
+      latestApprovedByRepoName = new Map();
+      const recordApproved = (repoPath, repoName, ts) => {
+        if (!Number.isFinite(ts)) return;
+        const repoKey = normalizeRepoKey(repoPath);
+        if (repoKey) {
+          const prev = latestApprovedByRepo.get(repoKey);
+          if (prev === undefined || ts > prev) latestApprovedByRepo.set(repoKey, ts);
+        } else {
+          const nameKey = String(repoName || '').trim().toLowerCase();
+          if (nameKey) {
+            const prev = latestApprovedByRepoName.get(nameKey);
+            if (prev === undefined || ts > prev) latestApprovedByRepoName.set(nameKey, ts);
+          }
+        }
+      };
+
+      for (const c of this.state.cycles) {
+        if (!c || (excluded && excluded.has(c.id))) continue;
+        if (c.status === 'approved' || (Boolean(approvedCycleId) && c.id === approvedCycleId)) {
+          const ts = Date.parse(c.updatedAt || c.createdAt || '');
+          recordApproved(c.repo, c.repoName, ts);
+        }
+      }
+      const history = Array.isArray(this.state.cleanedHistory) ? this.state.cleanedHistory : [];
+      for (const e of history) {
+        if (!e || e.status !== 'approved') continue;
+        const ts = Date.parse(e.completedAt || e.cleanedAt || '');
+        recordApproved(e.repo, e.repoName, ts);
+      }
+    }
+
     const kept = [];
     const removed = [];
 
@@ -381,7 +442,22 @@ export class OrchestratorStore {
       }
       let shouldRemove = false;
       if (normPolicy === 'immediate') {
-        shouldRemove = c.status === 'approved' || (Boolean(approvedCycleId) && c.id === approvedCycleId);
+        if (c.status === 'approved' || (Boolean(approvedCycleId) && c.id === approvedCycleId)) {
+          shouldRemove = true;
+        } else if (c.status === 'failed' || c.status === 'stopped') {
+          const ts = Date.parse(c.updatedAt || c.createdAt || '');
+          const repoKey = normalizeRepoKey(c.repo);
+          const nameKey = String(c.repoName || (c.repo ? path.basename(path.resolve(c.repo)) : '')).trim().toLowerCase();
+          const byRepo = repoKey ? latestApprovedByRepo.get(repoKey) : undefined;
+          const byName = nameKey ? latestApprovedByRepoName.get(nameKey) : undefined;
+          const approvedTs =
+            byRepo !== undefined && byName !== undefined
+              ? Math.max(byRepo, byName)
+              : byRepo !== undefined
+                ? byRepo
+                : byName;
+          shouldRemove = Number.isFinite(approvedTs) && Number.isFinite(ts) && ts <= approvedTs;
+        }
       } else if (normPolicy === '15m') {
         const ts = Date.parse(c.updatedAt || c.createdAt || '');
         const ageMs = Number.isFinite(ts) ? nowMs - ts : 0;

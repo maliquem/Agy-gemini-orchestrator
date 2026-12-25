@@ -7423,9 +7423,10 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
   process.env.AGY_TOOLKIT_ACTIVITY_LOG = actLog;
 
   // Part A: Store pruning policies & cleanedHistory cap/redaction
+  const repoBulk = path.join(tmp, 'repo-bulk');
   const store = new OrchestratorStore(dataDir);
-  const makeCycle = (title, status, ageMinutes = 0, summary = 'Done') => {
-    const c = store.createCycle({ title, repo, plan: `Plan ${title}`, executorModel: 'gemini-4-hydrogen-high' });
+  const makeCycle = (title, status, ageMinutes = 0, summary = 'Done', targetRepo = repo) => {
+    const c = store.createCycle({ title, repo: targetRepo, plan: `Plan ${title}`, executorModel: 'gemini-4-hydrogen-high' });
     store.beginRound(c.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
     store.finishRound(c.id, 1, { status: 'completed', response: 'ok' });
     if (status === 'approved' || status === 'stopped' || status === 'failed') {
@@ -7446,7 +7447,7 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
 
   try {
     const nowMs = Date.now();
-    const cApproved = makeCycle('Approved 1', 'approved', 2, `Fix auth ${'a'.repeat(185)} ghp_1234567890abcdefghij1234567890`);
+    const cApproved = makeCycle('Approved 1', 'approved', 25, `Fix auth ${'a'.repeat(185)} ghp_1234567890abcdefghij1234567890`);
     const cStoppedOld = makeCycle('Stopped old', 'stopped', 20);
     const cFailedNew = makeCycle('Failed new', 'failed', 5);
     const cActiveOld = makeCycle('Active old', 'awaiting_review', 60);
@@ -7456,7 +7457,7 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
     assert.equal(manualRes.removed, 0);
     assert.equal(store.state.cycles.length, 4);
 
-    // immediate removes only approved
+    // immediate removes approved while preserving terminal cycles newer than the repo's last approval
     const immRes = store.pruneCompletedCycles({ policy: 'immediate', nowMs, approvedCycleId: cApproved.id });
     assert.equal(immRes.removed, 1);
     assert.equal(immRes.removedCycles[0].id, cApproved.id);
@@ -7465,6 +7466,7 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
     assert.ok(!fs.existsSync(path.join(store.cyclesDir, `${cApproved.id}-r1-analise.patch`)));
     assert.equal(store.state.cleanedTotal, 1);
     assert.equal(store.state.cleanedHistory.length, 1);
+    assert.equal(store.state.cleanedHistory[0].repo, path.resolve(repo));
     assert.doesNotMatch(store.state.cleanedHistory[0].summary, /ghp_1234567890/);
     assert.match(store.state.cleanedHistory[0].summary, /\[REDACTED\]/);
 
@@ -7477,8 +7479,8 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
 
     // keep3 keeps newest 3 terminal cycles by completion order (updatedAt), supporting policy aliases like 'last3'
     const cCreatedFirstFinishedLast = makeCycle('Created first finished last', 'stopped', 0);
-    const t1 = makeCycle('Term 1', 'approved', 2);
-    const t2 = makeCycle('Term 2', 'stopped', 3);
+    const t1 = makeCycle('Term 1', 'stopped', 2);
+    const t2 = makeCycle('Term 2', 'approved', 3);
     const t3 = makeCycle('Term 3', 'failed', 4);
     // Completion order newest -> oldest: cCreatedFirstFinishedLast (0m), t1 (2m), t2 (3m), t3 (4m), cFailedNew (5m)
     const keep3Res = store.pruneCompletedCycles({ policy: 'last3', nowMs });
@@ -7490,9 +7492,9 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
     assert.ok(store.getCycle(t1.id));
     assert.ok(store.getCycle(cActiveOld.id));
 
-    // Verify cap of 25 entries in cleanedHistory and persistence across reload
+    // Verify cap of 25 entries in cleanedHistory and persistence across reload (separate repoBulk avoids superseding repo terminals)
     for (let i = 0; i < 26; i++) {
-      const bulk = makeCycle(`Bulk ${i}`, 'approved', 0);
+      const bulk = makeCycle(`Bulk ${i}`, 'approved', 0, 'Done', repoBulk);
       store.pruneCompletedCycles({ policy: 'immediate', nowMs, approvedCycleId: bulk.id });
     }
     assert.equal(store.state.cleanedHistory.length, 25);
@@ -7504,7 +7506,7 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
 
     // clearTerminalCycles returns removedCycles
     const clearedRes = store.clearTerminalCycles();
-    assert.equal(clearedRes.removed, 2, 't1 (approved) was pruned by immediate; t2 (stopped) + t3 (failed) remain');
+    assert.equal(clearedRes.removed, 2, 't2 (approved) was pruned by immediate; cCreatedFirstFinishedLast + t1 (both newer) remain');
     assert.equal(clearedRes.removedCycles.length, 2);
     assert.equal(store.state.cycles.length, 1);
     assert.equal(store.state.cycles[0].id, cActiveOld.id);

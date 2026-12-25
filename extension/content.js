@@ -35,6 +35,7 @@
     lastObservedChangedAt: 0,
     lastSettledHash: '',
     pendingForceRecheck: false,
+    pendingMentionBody: '',
     lastDisconnectSignature: '',
     toastText: '',
     toastTimer: null,
@@ -42,6 +43,10 @@
 
   const ACTION_CHIP_EXCLUDE_RE =
     /^(?:copiar|copy|gostei|like|dislike|compartilhar|share|ouvir|listen|mais|more|editar|edit|regenerar|regenerate|tentar novamente|try again)\b/i;
+  const CYCLE_ID_SCAN_RE = /\bcyc_[a-z0-9]{6,16}_[a-z0-9]{4,12}\b/gi;
+  const CONV_UUID_SCAN_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+  const CONTINUE_CHIP_RE =
+    /\b(?:continuar|continue|prosseguir|proceed|avancar|proxima fase|proxima etapa|next phase|next step|retomar|resume)\b/i;
 
   const SKIP_DOM_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
   const BLOCK_DOM_TAGS = new Set([
@@ -60,6 +65,7 @@
   let shadowRoot = null;
   let lastHudRenderKey = '';
   let typingHandler = null;
+  let decisionInteractionHandler = null;
   let messageHandler = null;
   let isTornDown = false;
 
@@ -96,6 +102,11 @@
       document.removeEventListener('compositionstart', typingHandler, true);
       typingHandler = null;
     }
+    if (decisionInteractionHandler) {
+      document.removeEventListener('pointerdown', decisionInteractionHandler, true);
+      document.removeEventListener('change', decisionInteractionHandler, true);
+      decisionInteractionHandler = null;
+    }
     if (messageHandler) {
       try {
         chrome.runtime?.onMessage?.removeListener?.(messageHandler);
@@ -108,6 +119,7 @@
     hostEl = null;
     shadowRoot = null;
     state.pendingForceRecheck = false;
+    state.pendingMentionBody = '';
     state.lastObservedRawTextContent = '';
     if (globalThis.__AGY_CARBON_BRIDGE_TEARDOWN__ === teardown) {
       delete globalThis.__AGY_CARBON_BRIDGE_TEARDOWN__;
@@ -129,6 +141,7 @@
     state.chatId = Logic.extractGeminiChatId(location.href);
     state.lastSettledHash = '';
     state.pendingForceRecheck = false;
+    state.pendingMentionBody = '';
     state.lastObservedText = '';
     state.lastObservedRawTextContent = '';
     state.lastObservedChangedAt = 0;
@@ -319,7 +332,237 @@
     return true;
   }
 
-  function extractLatestAssistantText({ skipIfIdleUnchanged = false } = {}) {
+  const FOLLOWUP_CHIP_SELECTOR =
+    '.follow-up-chip, followup-suggestion button, [data-test-id*="followup" i], suggestion-chip button';
+  const DECISION_OPTION_SELECTOR =
+    'mat-radio-button, mat-checkbox, input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"]';
+  const DECISION_CARD_SELECTOR =
+    'clarification-card, ask-question, ask-question-card, question-card, elicitation-card, elicitations-group, structured-question, multiple-choice-card, confirmation-card, tool-confirmation, action-confirmation, [data-test-id*="clarification" i], [data-test-id*="ask-question" i], [data-test-id*="ask_question" i], [data-test-id*="elicitation" i], [data-test-id*="confirmation" i]';
+  const CONFIRM_CARD_BTN_RE =
+    /^(?:confirmar|confirm|permitir|allow|aprovar|approve|autorizar|authorize|negar|deny|recusar|reject|pular|skip|enviar resposta|submit|continuar com selecao)$/i;
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'hidden', 'radio', 'checkbox', 'file', 'button', 'submit', 'reset', 'image', 'range', 'color',
+  ]);
+
+  function safeQuerySelectorAll(root, selector) {
+    if (!root || !selector || typeof root.querySelectorAll !== 'function') return [];
+    try {
+      return Array.from(root.querySelectorAll(selector)).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  function isControlDisabled(el) {
+    if (!el) return true;
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return true;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'MAT-RADIO-BUTTON' || tag === 'MAT-CHECKBOX') {
+      if (
+        el.classList?.contains?.('mat-mdc-radio-disabled') ||
+        el.classList?.contains?.('mat-mdc-checkbox-disabled') ||
+        el.classList?.contains?.('mat-radio-disabled') ||
+        el.classList?.contains?.('mat-checkbox-disabled')
+      ) {
+        return true;
+      }
+      const innerInput = el.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (innerInput && (innerInput.disabled || innerInput.getAttribute?.('aria-disabled') === 'true')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isEditableTextInput(el) {
+    if (!el || el.readOnly) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    if (tag !== 'INPUT') return false;
+    const inputType = String(el.type || el.getAttribute?.('type') || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+
+  function isEnabledVisibleControl(el) {
+    return Boolean(el && !isControlDisabled(el) && isElementEffectivelyVisible(el));
+  }
+
+  function deduplicateAncestors(elements) {
+    const set = new Set(elements);
+    return elements.filter((el) => {
+      for (const other of set) {
+        if (other !== el && other.contains?.(el)) return false;
+      }
+      return true;
+    });
+  }
+
+  function detectActiveDecisionWidget({ latestTurnRole = 'none', lastTurn = null, msgEl = null } = {}) {
+    if (latestTurnRole !== 'assistant') {
+      return { active: false, reason: '' };
+    }
+    const outerTurn = msgEl?.closest?.('model-response, [data-message-author-role="model"]') || lastTurn || msgEl || null;
+    const composerEl = queryFirstMatching(state.customSelectors.composer).el;
+    const composerRoot =
+      composerEl?.closest?.('rich-textarea, input-area-v2, .input-area-container, form') || composerEl || null;
+
+    const DISCONNECTED = globalThis.Node?.DOCUMENT_POSITION_DISCONNECTED || 1;
+    const FOLLOWING = globalThis.Node?.DOCUMENT_POSITION_FOLLOWING || 4;
+
+    const isInsideLatestDecisionScope = (el) => {
+      if (!el) return false;
+      if (el.closest?.(`#${HOST_ID}`)) return false;
+      if (el.closest?.('nav, aside, mat-sidenav, header')) return false;
+      if (composerRoot && (composerRoot === el || composerRoot.contains?.(el) || el.contains?.(composerRoot))) {
+        return false;
+      }
+      if (outerTurn) {
+        if (outerTurn === el || outerTurn.contains?.(el)) return true;
+        const elTurn = el.closest?.('model-response, user-query, [data-message-author-role]');
+        if (elTurn && elTurn !== outerTurn) return false;
+        if (typeof outerTurn.compareDocumentPosition === 'function') {
+          const pos = outerTurn.compareDocumentPosition(el);
+          if ((pos & DISCONNECTED) !== 0 || (pos & FOLLOWING) === 0) return false;
+          if (composerRoot && typeof el.compareDocumentPosition === 'function') {
+            const compPos = el.compareDocumentPosition(composerRoot);
+            if ((compPos & DISCONNECTED) !== 0 || (compPos & FOLLOWING) === 0) return false;
+          }
+          return true;
+        }
+        return false;
+      }
+      return false;
+    };
+
+    // 1. Radio or checkbox option groups (ask_question single/multi-select cards)
+    const radioCheckboxControls = deduplicateAncestors(
+      safeQuerySelectorAll(document, DECISION_OPTION_SELECTOR).filter(
+        (el) => isInsideLatestDecisionScope(el) && isEnabledVisibleControl(el),
+      ),
+    );
+    if (radioCheckboxControls.length >= 2) {
+      return { active: true, reason: 'radio_or_checkbox_options' };
+    }
+
+    // 2. Gemini clarification / ask_question / confirmation custom card containers
+    const cards = safeQuerySelectorAll(document, DECISION_CARD_SELECTOR).filter(
+      (card) => isInsideLatestDecisionScope(card) && isElementEffectivelyVisible(card),
+    );
+    for (const card of cards) {
+      const controls = deduplicateAncestors(
+        safeQuerySelectorAll(
+          card,
+          'button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], mat-radio-button, mat-checkbox, input, textarea',
+        ).filter((ctrl) => {
+          if (isControlDisabled(ctrl)) return false;
+          const tag = String(ctrl.tagName || '').toUpperCase();
+          const inputType = String(ctrl.type || ctrl.getAttribute?.('type') || 'text').toLowerCase();
+          if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['radio', 'checkbox', 'button', 'submit'].includes(inputType))) {
+            return isEditableTextInput(ctrl) && isElementEffectivelyVisible(ctrl);
+          }
+          const rawLabel =
+            extractStructuredDomText(ctrl) || ctrl.innerText || ctrl.textContent || ctrl.getAttribute?.('aria-label') || '';
+          const normLabel = Logic.normalizeTextForMatch(rawLabel);
+          if (normLabel && ACTION_CHIP_EXCLUDE_RE.test(normLabel)) return false;
+          return isElementEffectivelyVisible(ctrl);
+        }),
+      );
+      const hasEditableInput = controls.some((ctrl) => isEditableTextInput(ctrl));
+      if (hasEditableInput || controls.length >= 2) {
+        return { active: true, reason: 'decision_custom_card' };
+      }
+    }
+
+    // 3. In-turn free-text input ("Outro / Other" input inside the response)
+    const inTurnInputs = safeQuerySelectorAll(
+      document,
+      'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]):not([type="range"]):not([type="color"]), textarea',
+    ).filter((el) => isEditableTextInput(el) && isInsideLatestDecisionScope(el) && isEnabledVisibleControl(el));
+    if (inTurnInputs.length > 0) {
+      return { active: true, reason: 'in_turn_text_input' };
+    }
+
+    // 4. Tool/Action confirmation buttons or multi-choice card with Submit/Skip/Confirm/Allow
+    const scopedButtons = [];
+    for (const btn of safeQuerySelectorAll(document, 'button, [role="button"]')) {
+      if (!isInsideLatestDecisionScope(btn)) continue;
+      if (
+        btn.matches?.('.follow-up-chip, followup-suggestion button, suggestion-chip button') ||
+        btn.closest?.('.follow-up-chip, followup-suggestion, suggestion-chip, [data-test-id*="followup" i]')
+      ) {
+        continue;
+      }
+      if (isControlDisabled(btn)) continue;
+      const rawLabel =
+        extractStructuredDomText(btn) || btn.innerText || btn.textContent || btn.getAttribute?.('aria-label') || '';
+      const normLabel = Logic.normalizeTextForMatch(rawLabel);
+      if (!normLabel || ACTION_CHIP_EXCLUDE_RE.test(normLabel)) continue;
+      if (!isElementEffectivelyVisible(btn)) continue;
+      scopedButtons.push({ btn, normLabel });
+    }
+    const survivingSet = new Set(scopedButtons.map((b) => b.btn));
+    const candidateButtons = scopedButtons.filter(({ btn }) => {
+      for (const other of survivingSet) {
+        if (other !== btn && other.contains?.(btn)) return false;
+      }
+      return true;
+    });
+    if (candidateButtons.length >= 2 && candidateButtons.some((b) => CONFIRM_CARD_BTN_RE.test(b.normLabel))) {
+      return { active: true, reason: 'confirm_or_choice_buttons' };
+    }
+
+    return { active: false, reason: '' };
+  }
+
+  function collectLatestFollowUpChips({ msgEl = null, lastTurn = null, excludeNormText = '' } = {}) {
+    const baseAnchor = msgEl || lastTurn;
+    const outerTurn = baseAnchor?.closest?.('model-response, [data-message-author-role="model"]') || lastTurn;
+    const turnContainer = outerTurn || baseAnchor;
+    let chipEls = [];
+    try {
+      chipEls = Array.from(document.querySelectorAll(FOLLOWUP_CHIP_SELECTOR));
+    } catch {
+      chipEls = [];
+    }
+    const seenChips = new Set();
+    const chipLabels = [];
+    for (const el of chipEls) {
+      if (!el || el.closest?.(`#${HOST_ID}`)) continue;
+      if (turnContainer) {
+        if (outerTurn && outerTurn.contains?.(el)) {
+          // belongs to the latest outer turn
+        } else if (turnContainer.contains?.(el)) {
+          // belongs to the latest turn container
+        } else {
+          const elOuter = el.closest?.('model-response, [data-message-author-role="model"]');
+          if (elOuter && elOuter !== outerTurn) continue;
+          if (typeof turnContainer.compareDocumentPosition === 'function') {
+            const pos = turnContainer.compareDocumentPosition(el);
+            if ((pos & Node.DOCUMENT_POSITION_DISCONNECTED) !== 0 || (pos & Node.DOCUMENT_POSITION_FOLLOWING) === 0) {
+              continue;
+            }
+          }
+        }
+      }
+      if (el.tagName !== 'BUTTON' && el.querySelector?.('button, .follow-up-chip')) continue;
+      if (!isElementEffectivelyVisible(el)) continue;
+      const label = String(
+        extractStructuredDomText(el) || el.innerText || el.textContent || el.getAttribute?.('aria-label') || '',
+      )
+        .replace(/\u200B/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!label || label.length > 200) continue;
+      const normLabel = Logic.normalizeTextForMatch(label);
+      if (!normLabel || ACTION_CHIP_EXCLUDE_RE.test(normLabel)) continue;
+      if (seenChips.has(normLabel) || (excludeNormText && excludeNormText.includes(normLabel))) continue;
+      seenChips.add(normLabel);
+      chipLabels.push({ label, normLabel });
+    }
+    return chipLabels;
+  }
+
+  function extractLatestAssistantText({ skipIfIdleUnchanged = false, cachedChips = null } = {}) {
     const msgMatch = queryLastMatching(state.customSelectors.assistantMessage);
     if (!msgMatch.el || !isLatestTurnFromAssistant(msgMatch.el)) {
       return { text: '', rawTextContent: '', skipped: false };
@@ -339,40 +582,11 @@
     const baseText = (structured || String(msgMatch.el.innerText || rawTextContent)).replace(/\u200B/g, '').trim();
     if (!baseText) return { text: '', rawTextContent, skipped: false };
 
-    const outerTurn = msgMatch.el.closest('model-response, [data-message-author-role="model"]');
-    const turnContainer = outerTurn || msgMatch.el;
-    const chipSelector = '.follow-up-chip, followup-suggestion button, [data-test-id*="followup" i], suggestion-chip button';
-
     const normBase = Logic.normalizeTextForMatch(baseText);
-    const seenChips = new Set();
-    const chipLabels = [];
-    for (const el of document.querySelectorAll(chipSelector)) {
-      if (!el || el.closest(`#${HOST_ID}`)) continue;
-      if (outerTurn && outerTurn.contains(el)) {
-        // belongs to the latest outer turn
-      } else if (turnContainer.contains(el)) {
-        // belongs to the latest matched message element
-      } else {
-        const elOuter = el.closest?.('model-response, [data-message-author-role="model"]');
-        if (elOuter && elOuter !== outerTurn) continue;
-        const pos = turnContainer.compareDocumentPosition(el);
-        if ((pos & Node.DOCUMENT_POSITION_DISCONNECTED) !== 0 || (pos & Node.DOCUMENT_POSITION_FOLLOWING) === 0) {
-          continue;
-        }
-      }
-      if (el.tagName !== 'BUTTON' && el.querySelector('button, .follow-up-chip')) continue;
-      if (!isElementEffectivelyVisible(el)) continue;
-      const label = String(extractStructuredDomText(el) || el.innerText || el.textContent || el.getAttribute?.('aria-label') || '')
-        .replace(/\u200B/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (!label || label.length > 200) continue;
-      const normLabel = Logic.normalizeTextForMatch(label);
-      if (!normLabel || ACTION_CHIP_EXCLUDE_RE.test(normLabel)) continue;
-      if (seenChips.has(normLabel) || normBase.includes(normLabel)) continue;
-      seenChips.add(normLabel);
-      chipLabels.push(label);
-    }
+    const chips = Array.isArray(cachedChips)
+      ? cachedChips.filter((c) => !normBase.includes(c.normLabel))
+      : collectLatestFollowUpChips({ msgEl: msgMatch.el, excludeNormText: normBase });
+    const chipLabels = chips.map((c) => c.label);
 
     const text = chipLabels.length > 0 ? `${baseText}\n\n${chipLabels.join('\n')}` : baseText;
     return { text, rawTextContent, skipped: false };
@@ -424,6 +638,7 @@
     if (!effectiveForceRecheck && turnHash === state.lastSettledHash) return;
     state.lastSettledHash = turnHash;
     state.pendingForceRecheck = false;
+    const domMeta = inspectConversationDomMeta();
 
     chrome.runtime
       .sendMessage({
@@ -434,6 +649,8 @@
         turnHash,
         forceRecheck: Boolean(effectiveForceRecheck),
         selectorAudit: audit,
+        awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
+        decisionCardReason: domMeta.decisionCardReason,
       })
       .then((res) => {
         if (isTornDown) return;
@@ -457,13 +674,23 @@
         const key = `${sig.reason}:${sig.matchedPhrase}`;
         if (key !== state.lastDisconnectSignature) {
           state.lastDisconnectSignature = key;
+          const audit = auditSelectors();
+          const domMeta = inspectConversationDomMeta();
           chrome.runtime
             .sendMessage({
               type: 'DISCONNECT_DETECTED',
               chatId: state.chatId,
               url: location.href,
+              isStreaming: isStreamingNow(audit),
+              userTypingActive: isUserTypingActive(),
               disconnectSignal: sig,
-              selectorAudit: auditSelectors(),
+              selectorAudit: audit,
+              latestTurnRole: domMeta.latestTurnRole,
+              mentionedCycleIds: domMeta.mentionedCycleIds,
+              mentionedConversationIds: domMeta.mentionedConversationIds,
+              continueChipLabel: domMeta.continueChipLabel,
+              awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
+              decisionCardReason: domMeta.decisionCardReason,
             })
             .catch(() => {});
         }
@@ -522,9 +749,56 @@
     return true;
   }
 
+  const MENTION_OPTION_SELECTOR =
+    '.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, [role="listbox"] mat-option';
+  const MENTION_OPTION_TEXT_RE = /^@?agy gemini orchestrator(?:\b|$)/;
+  const INLINE_MENTION_NODE_SELECTOR = '[data-mention], .mention, mat-chip, [contenteditable="false"]';
+
+  function setNativeInputValue(el, value) {
+    const proto = el.tagName === 'TEXTAREA' ? globalThis.HTMLTextAreaElement?.prototype : globalThis.HTMLInputElement?.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (desc?.set) desc.set.call(el, value);
+    else el.value = value;
+  }
+
+  function appendTextPreservingMention(composer, mentionEl, body) {
+    const parent =
+      mentionEl?.parentElement &&
+      composer.contains?.(mentionEl.parentElement) &&
+      mentionEl.parentElement !== composer
+        ? mentionEl.parentElement
+        : composer;
+    const lines = String(body || '').split(/\r?\n/);
+    const firstSuffix = ` ${lines[0]}`;
+    if (typeof document.createTextNode === 'function' && typeof parent.appendChild === 'function') {
+      parent.appendChild(document.createTextNode(firstSuffix));
+    } else if (typeof document.createElement === 'function' && typeof parent.appendChild === 'function') {
+      const span = document.createElement('span');
+      span.textContent = firstSuffix;
+      parent.appendChild(span);
+    } else {
+      composer.textContent = `${String(composer.textContent || '')}${firstSuffix}`.trim();
+      return;
+    }
+    if (lines.length > 1 && typeof document.createElement === 'function' && typeof composer.appendChild === 'function') {
+      for (let i = 1; i < lines.length; i++) {
+        const p = document.createElement('p');
+        if (lines[i]) {
+          p.textContent = lines[i];
+        } else {
+          p.appendChild(document.createElement('br'));
+        }
+        composer.appendChild(p);
+      }
+    }
+  }
+
   function stepInsertPrompt(promptText, { force = false } = {}) {
-    const text = String(promptText || '').trim();
-    if (!text) return { ok: false, inserted: false, reason: 'empty_prompt' };
+    const rawTrimmed = String(promptText || '').trim();
+    if (!rawTrimmed) return { ok: false, inserted: false, reason: 'empty_prompt' };
+    const text = typeof Logic?.ensureOrchestratorMention === 'function' ? Logic.ensureOrchestratorMention(rawTrimmed) : rawTrimmed;
+    const mentionPrefix = Logic?.ORCHESTRATOR_MENTION_PREFIX || '@Agy Gemini Orchestrator ';
+    const bodyAfterMention = text.startsWith(mentionPrefix) ? text.slice(mentionPrefix.length) : '';
 
     const audit = auditSelectors();
     if (!force && isStreamingNow(audit)) {
@@ -545,10 +819,7 @@
 
     composer.focus?.();
     if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-      const proto = composer.tagName === 'TEXTAREA' ? globalThis.HTMLTextAreaElement?.prototype : globalThis.HTMLInputElement?.prototype;
-      const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
-      if (desc?.set) desc.set.call(composer, text);
-      else composer.value = text;
+      setNativeInputValue(composer, text);
       dispatchInputEvents(composer, text);
     } else {
       let inserted = false;
@@ -561,7 +832,12 @@
             sel.removeAllRanges();
             sel.addRange(range);
           }
-          inserted = Boolean(document.execCommand?.('insertText', false, text));
+          if (text.startsWith(mentionPrefix) && bodyAfterMention) {
+            const prefixOk = Boolean(document.execCommand?.('insertText', false, mentionPrefix));
+            inserted = prefixOk && Boolean(document.execCommand?.('insertText', false, bodyAfterMention));
+          } else {
+            inserted = Boolean(document.execCommand?.('insertText', false, text));
+          }
         } catch {
           inserted = false;
         }
@@ -574,10 +850,70 @@
     }
 
     const ok = !isComposerEmpty(composer);
+    if (ok) {
+      state.pendingMentionBody = bodyAfterMention;
+    }
     return { ok, inserted: ok, ...(ok ? {} : { reason: 'insert_failed' }) };
   }
 
+  function stepResolveMention() {
+    let options = [];
+    try {
+      options = document.querySelectorAll(MENTION_OPTION_SELECTOR);
+    } catch {
+      options = [];
+    }
+    let matchedOption = null;
+    for (const opt of options) {
+      if (!opt || opt.closest?.(`#${HOST_ID}`)) continue;
+      if (!isElementEffectivelyVisible(opt)) continue;
+      const normalized = Logic.normalizeTextForMatch(extractStructuredDomText(opt) || opt.textContent || '');
+      if (MENTION_OPTION_TEXT_RE.test(normalized)) {
+        matchedOption = opt;
+        break;
+      }
+    }
+    if (!matchedOption) {
+      return { ok: true, resolvedChip: false };
+    }
+
+    matchedOption.click?.();
+    const composer = queryFirstMatching(state.customSelectors.composer).el;
+    const body = state.pendingMentionBody || '';
+    if (composer && body) {
+      const normBody = Logic.normalizeTextForMatch(body);
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        const curVal = String(composer.value || '');
+        const normStrippedVal = Logic.normalizeTextForMatch(curVal).replace(/^@?agy gemini orchestrator[\s,.:;]*/, '');
+        if (!curVal.includes(body) && (!normBody || !normStrippedVal.includes(normBody))) {
+          const trimmedVal = curVal.replace(/\s+$/, '');
+          setNativeInputValue(composer, trimmedVal ? `${trimmedVal} ${body}` : body);
+          dispatchInputEvents(composer, body);
+        }
+      } else {
+        const curText = String(composer.textContent || '');
+        const normStrippedCur = Logic.normalizeTextForMatch(extractStructuredDomText(composer) || curText).replace(
+          /^@?agy gemini orchestrator[\s,.:;]*/,
+          '',
+        );
+        if (!curText.includes(body) && (!normBody || !normStrippedCur.includes(normBody))) {
+          const mentionEl = composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR);
+          if (!mentionEl && isComposerEmpty(composer)) {
+            composer.classList?.remove?.('ql-blank');
+            populateContentEditableLines(composer, body);
+          } else {
+            appendTextPreservingMention(composer, mentionEl, body);
+          }
+          dispatchInputEvents(composer, body);
+        }
+      }
+    }
+    state.pendingMentionBody = '';
+    return { ok: true, resolvedChip: true };
+  }
+
   function stepSubmitPrompt() {
+    state.pendingMentionBody = '';
     const compMatch = queryFirstMatching(state.customSelectors.composer);
     const composer = compMatch.el;
     const sendMatch = queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true });
@@ -611,12 +947,99 @@
     return { ok: verified, sent: verified, verified, ...(verified ? {} : { reason: 'send_unverified' }) };
   }
 
+  function inspectConversationDomMeta() {
+    let turns = [];
+    try {
+      turns = Array.from(
+        document.querySelectorAll(
+          'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+        ),
+      ).filter((el) => el && !el.closest?.(`#${HOST_ID}`));
+    } catch {
+      turns = [];
+    }
+
+    const assistantMatch = queryLastMatching(state.customSelectors.assistantMessage);
+    let latestTurnRole = 'none';
+    if (turns.length === 0) {
+      latestTurnRole = assistantMatch.el ? 'assistant' : 'none';
+    } else {
+      const lastTurn = turns[turns.length - 1];
+      const tag = String(lastTurn?.tagName || '').toLowerCase();
+      const roleAttr = String(lastTurn?.getAttribute?.('data-message-author-role') || '').toLowerCase();
+      latestTurnRole = tag === 'user-query' || roleAttr === 'user' ? 'user' : 'assistant';
+    }
+
+    const scanTargets = turns.slice(-6);
+    if (
+      assistantMatch.el &&
+      !turns.includes(assistantMatch.el) &&
+      !turns.some((t) => t.contains?.(assistantMatch.el))
+    ) {
+      scanTargets.push(assistantMatch.el);
+    }
+
+    const cycleSet = new Set();
+    const convSet = new Set();
+    for (const el of scanTargets) {
+      const raw = String(el?.textContent || el?.innerText || '');
+      if (!raw) continue;
+      const cycMatches = raw.match(CYCLE_ID_SCAN_RE);
+      if (cycMatches) {
+        for (const m of cycMatches) {
+          const id = m.toLowerCase();
+          cycleSet.delete(id);
+          cycleSet.add(id);
+        }
+      }
+      const convMatches = raw.match(CONV_UUID_SCAN_RE);
+      if (convMatches) {
+        for (const m of convMatches) {
+          const uuid = m.toLowerCase();
+          convSet.delete(uuid);
+          convSet.add(uuid);
+        }
+      }
+    }
+
+    let chips = [];
+    let continueChipLabel = '';
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    if (latestTurnRole === 'assistant') {
+      chips = collectLatestFollowUpChips({ msgEl: assistantMatch.el || lastTurn, lastTurn });
+      for (const chip of chips) {
+        if (CONTINUE_CHIP_RE.test(chip.normLabel)) {
+          continueChipLabel = chip.label;
+          break;
+        }
+      }
+    }
+    const decision = detectActiveDecisionWidget({
+      latestTurnRole,
+      lastTurn,
+      msgEl: assistantMatch.el || lastTurn,
+    });
+
+    return {
+      latestTurnRole,
+      mentionedCycleIds: [...cycleSet].slice(-6),
+      mentionedConversationIds: [...convSet].slice(-6),
+      continueChipLabel,
+      awaitingUserDecisionCard: Boolean(decision.active),
+      decisionCardReason: decision.reason || '',
+      chips,
+    };
+  }
+
   function pullTabSnapshot() {
     syncChatUrl();
     const audit = auditSelectors();
     const streaming = isStreamingNow(audit);
     const disconnectSignal = collectDisconnectSignal();
-    const extracted = streaming ? { text: '' } : extractLatestAssistantText({ skipIfIdleUnchanged: false });
+    const domMeta = inspectConversationDomMeta();
+    const extracted = streaming
+      ? { text: '' }
+      : extractLatestAssistantText({ skipIfIdleUnchanged: false, cachedChips: domMeta.chips });
     const assistantText = extracted.text || '';
     return {
       ok: true,
@@ -627,6 +1050,12 @@
       userTypingActive: isUserTypingActive(),
       selectorAudit: audit,
       disconnectSignal,
+      latestTurnRole: domMeta.latestTurnRole,
+      mentionedCycleIds: domMeta.mentionedCycleIds,
+      mentionedConversationIds: domMeta.mentionedConversationIds,
+      continueChipLabel: domMeta.continueChipLabel,
+      awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
+      decisionCardReason: domMeta.decisionCardReason,
       assistantText,
       turnHash: assistantText ? Logic.fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '',
     };
@@ -637,7 +1066,9 @@
     if (!ins.ok) {
       return { ok: false, sent: false, reason: ins.reason || 'insert_failed' };
     }
-    await new Promise((r) => setTimeout(r, 180));
+    await new Promise((r) => setTimeout(r, 100));
+    stepResolveMention();
+    await new Promise((r) => setTimeout(r, 100));
     stepSubmitPrompt();
     await new Promise((r) => setTimeout(r, 900));
     return stepVerifyPrompt();
@@ -702,6 +1133,13 @@
       if (action === 'toggleContinuous' && res?.chatConfig) {
         state.chatConfig = res.chatConfig;
         showToast(res.chatConfig.continuousMode ? 'Modo Contínuo ON' : 'Modo Contínuo OFF');
+      } else if (action === 'clearError' && res?.ok) {
+        if (state.tabRuntime) {
+          state.tabRuntime.lastPipelineErrorCode = '';
+          state.tabRuntime.lastPipelineSummary = '';
+        }
+        showToast('Alerta limpo');
+        return;
       } else if (res?.ok) {
         showToast(`${action} OK`);
       } else {
@@ -737,15 +1175,23 @@
           : 'AGY · Online';
     const repoLabel = state.chatConfig?.boundRepo ? state.chatConfig.boundRepo.split(/[\\/]/).pop() : 'Sem repo';
     const activeCount = Array.isArray(state.bridgeSummary?.activeCycles) ? state.bridgeSummary.activeCycles.length : 0;
+    const waitingUserDecision = Boolean(state.tabRuntime?.waitingUserDecision);
+    const waitingCycleId = String(
+      state.tabRuntime?.waitingAntigravityCycleId ||
+        (state.tabRuntime?.waitingAntigravity ? state.tabRuntime?.trackedCycleId || '' : ''),
+    ).trim();
     const renderKey = JSON.stringify([
       state.expanded,
       isLight,
       online,
       continuous,
       hasErr ? state.tabRuntime.lastPipelineErrorCode : '',
+      hasErr ? (state.tabRuntime.lastPipelineSummary || '') : '',
       state.chatId || 'draft',
       repoLabel,
       activeCount,
+      waitingUserDecision,
+      waitingCycleId,
       state.toastText || '',
     ]);
     if (renderKey === lastHudRenderKey && root.innerHTML) return;
@@ -781,7 +1227,10 @@
         .meta {
           font-size: 11px; color: ${isLight ? '#5b667a' : '#94a3b8'};
           margin-bottom: 10px; font-variant-numeric: tabular-nums;
-          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          white-space: normal; word-break: break-word;
+        }
+        .meta-wait {
+          margin-top: 3px; color: ${isLight ? '#2563eb' : '#60a5fa'}; font-weight: 500;
         }
         .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
         .btn {
@@ -799,6 +1248,14 @@
           font-weight: 600;
         }
         .btn-wide { grid-column: span 2; }
+        .err-box {
+          margin-bottom: 8px; padding: 6px 8px; border-radius: 7px; font-size: 11px;
+          max-height: 84px; overflow-y: auto;
+          background: ${isLight ? 'rgba(239,68,68,0.1)' : 'rgba(239,68,68,0.16)'};
+          border: 1px solid ${isLight ? '#fca5a5' : '#7f1d1d'};
+          color: ${isLight ? '#b91c1c' : '#fecaca'};
+          word-break: break-word;
+        }
         .toast {
           margin-top: 8px; padding: 5px 8px; border-radius: 6px; font-size: 11px;
           background: ${isLight ? '#eef2f7' : '#192131'};
@@ -817,7 +1274,16 @@
                   <div class="title"><span class="dot"></span><span>AGY Carbon Bridge</span></div>
                   <button class="close" data-action="toggleExpand">Minimizar</button>
                 </div>
-                <div class="meta">Chat: ${escapeHtml(state.chatId || 'draft')} · ${escapeHtml(repoLabel)} · ${activeCount} ativo(s)</div>
+                <div class="meta"><div>Chat: ${escapeHtml(state.chatId || 'draft')} · ${escapeHtml(repoLabel)} · ${activeCount} ativo(s)</div>${waitingUserDecision ? '<div class="meta-wait" title="Aguardando sua decisão no chat">Aguardando sua decisão no chat</div>' : waitingCycleId ? `<div class="meta-wait" title="Aguardando Antigravity (${escapeHtml(waitingCycleId)})">Aguardando Antigravity (${escapeHtml(waitingCycleId)})</div>` : ''}</div>
+                ${
+                  hasErr
+                    ? `<div class="err-box"><strong>${escapeHtml(state.tabRuntime.lastPipelineErrorCode)}</strong>${
+                        state.tabRuntime.lastPipelineSummary
+                          ? ` — ${escapeHtml(state.tabRuntime.lastPipelineSummary)}`
+                          : ''
+                      }</div>`
+                    : ''
+                }
                 <div class="grid">
                   <button class="btn btn-primary" data-action="toggleContinuous">
                     Modo Contínuo: ${continuous ? 'ON' : 'OFF'}
@@ -827,6 +1293,7 @@
                   <button class="btn" data-action="merge">Merge</button>
                   <button class="btn" data-action="push">Push</button>
                   <button class="btn btn-wide" data-action="drive">Backup Drive</button>
+                  ${hasErr ? '<button class="btn btn-wide" data-action="clearError">Limpar alerta</button>' : ''}
                   <button class="btn btn-wide" data-action="copyDiagnostic">Copiar Diagnóstico</button>
                 </div>
                 ${state.toastText ? `<div class="toast">${escapeHtml(state.toastText)}</div>` : ''}
@@ -836,30 +1303,55 @@
     `;
   }
 
+  function markUserTypingActivity() {
+    state.userTypingActive = true;
+    state.lastTypingAt = Date.now();
+    clearTimeout(state.typingTimer);
+    state.typingTimer = setTimeout(() => {
+      if (Date.now() - state.lastTypingAt >= TYPING_COOLDOWN_MS - 100) {
+        state.userTypingActive = false;
+      }
+    }, TYPING_COOLDOWN_MS);
+  }
+
   function bindTypingTrackers() {
     const onInputActivity = (ev) => {
       if (ev.isTrusted === false) return;
-      const target = ev.target;
+      const target = ev.target?.nodeType === 3 ? ev.target.parentElement : ev.target;
       if (!target || target.closest?.(`#${HOST_ID}`)) return;
       const isEditable =
         target.isContentEditable ||
         target.tagName === 'TEXTAREA' ||
+        target.tagName === 'INPUT' ||
         target.getAttribute?.('role') === 'textbox';
       if (!isEditable) return;
-      state.userTypingActive = true;
-      state.lastTypingAt = Date.now();
-      clearTimeout(state.typingTimer);
-      state.typingTimer = setTimeout(() => {
-        if (Date.now() - state.lastTypingAt >= TYPING_COOLDOWN_MS - 100) {
-          state.userTypingActive = false;
-        }
-      }, TYPING_COOLDOWN_MS);
+      markUserTypingActivity();
+    };
+
+    const onDecisionInteraction = (ev) => {
+      if (ev.isTrusted === false) return;
+      const target = ev.target?.nodeType === 3 ? ev.target.parentElement : ev.target;
+      if (!target || target.closest?.(`#${HOST_ID}`)) return;
+      const isDecisionControl = Boolean(target.closest?.(DECISION_OPTION_SELECTOR));
+      const isInsideDecisionCard = Boolean(target.closest?.(DECISION_CARD_SELECTOR));
+      if (!isDecisionControl && !isInsideDecisionCard) return;
+      if (target.closest?.('nav, aside, mat-sidenav, header')) return;
+      const composerEl = queryFirstMatching(state.customSelectors.composer).el;
+      const composerRoot =
+        composerEl?.closest?.('rich-textarea, input-area-v2, .input-area-container, form') || composerEl || null;
+      if (composerRoot && (composerRoot === target || composerRoot.contains?.(target) || target.contains?.(composerRoot))) {
+        return;
+      }
+      markUserTypingActivity();
     };
 
     typingHandler = onInputActivity;
+    decisionInteractionHandler = onDecisionInteraction;
     document.addEventListener('keydown', onInputActivity, true);
     document.addEventListener('input', onInputActivity, true);
     document.addEventListener('compositionstart', onInputActivity, true);
+    document.addEventListener('pointerdown', onDecisionInteraction, true);
+    document.addEventListener('change', onDecisionInteraction, true);
   }
 
   async function initAndHeartbeat() {
@@ -897,6 +1389,7 @@
       checkTurnQuiescence({ audit, fromHeartbeat: true });
     }
     const disconnectSignal = collectDisconnectSignal();
+    const domMeta = inspectConversationDomMeta();
     chrome.runtime
       .sendMessage({
         type: 'CONTENT_HEARTBEAT',
@@ -904,8 +1397,15 @@
         url: location.href,
         isStreaming: streaming,
         userTypingActive: isUserTypingActive(),
+        quiescencePending: Boolean(state.quiescenceTimer),
         selectorAudit: audit,
         disconnectSignal,
+        latestTurnRole: domMeta.latestTurnRole,
+        mentionedCycleIds: domMeta.mentionedCycleIds,
+        mentionedConversationIds: domMeta.mentionedConversationIds,
+        continueChipLabel: domMeta.continueChipLabel,
+        awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
+        decisionCardReason: domMeta.decisionCardReason,
       })
       .then((res) => {
         if (isTornDown || !res?.ok) return;
@@ -926,6 +1426,10 @@
     }
     if (msg?.type === 'STEP_INSERT_PROMPT') {
       sendResponse(stepInsertPrompt(msg.prompt, { force: Boolean(msg.force) }));
+      return false;
+    }
+    if (msg?.type === 'STEP_RESOLVE_MENTION') {
+      sendResponse(stepResolveMention());
       return false;
     }
     if (msg?.type === 'STEP_SUBMIT_PROMPT') {

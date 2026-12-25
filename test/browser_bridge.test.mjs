@@ -153,6 +153,7 @@ test('1. verifyBridgeAccess and /bridge/* enforce strict loopback, anti-proxy, H
     assert.equal(lightJson.light, true);
     assert.deepEqual(lightJson.repos, []);
     assert.deepEqual(lightJson.recentCycles, []);
+    assert.ok(Array.isArray(lightJson.recentTerminalCycles));
     assert.deepEqual(lightJson.driveCandidates, []);
     assert.ok(Array.isArray(lightJson.activeCycles));
     assert.ok(lightJson.bridgeConfig);
@@ -545,6 +546,7 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
   const forbiddenOverrideRe = /sem parar para pedir confirma/i;
 
   const recPrompt = Logic.buildRecoveryPrompt({ reason: 'awaiting_review_stalled', cycle: { id: 'cyc_1', title: 'Task' } });
+  assert.ok(recPrompt.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
   assert.ok(recPrompt.includes('cyc_1'));
   assert.ok(recPrompt.includes('Task'));
   assert.ok(!recPrompt.includes('[AGY Carbon Bridge]'));
@@ -552,17 +554,20 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
   assert.ok(!forbiddenOverrideRe.test(recPrompt));
 
   const recPromptNoLabel = Logic.buildRecoveryPrompt({ reason: 'awaiting_review_stalled', cycle: { id: 'cyc_2' } });
+  assert.ok(recPromptNoLabel.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
   assert.ok(recPromptNoLabel.includes('o ciclo cyc_2,'));
   assert.ok(!recPromptNoLabel.includes('('));
   assert.ok(!recPromptNoLabel.includes('[AGY Carbon Bridge]'));
   assert.ok(!forbiddenBridgeRe.test(recPromptNoLabel));
 
   const recPromptNoCycle = Logic.buildRecoveryPrompt({ reason: 'awaiting_review_stalled' });
+  assert.ok(recPromptNoCycle.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
   assert.ok(recPromptNoCycle.includes('o último ciclo em andamento'));
   assert.ok(!recPromptNoCycle.includes('[AGY Carbon Bridge]'));
   assert.ok(!forbiddenBridgeRe.test(recPromptNoCycle));
 
   const streamDropPrompt = Logic.buildRecoveryPrompt({ reason: 'stream_drop_stalled', cycle: { id: 'cyc_3', repoName: 'repo' } });
+  assert.ok(streamDropPrompt.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
   assert.ok(streamDropPrompt.includes('cyc_3'));
   assert.ok(streamDropPrompt.includes('repo'));
   assert.ok(streamDropPrompt.includes('A conexão oscilou aqui.'));
@@ -571,6 +576,7 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
   assert.ok(!forbiddenOverrideRe.test(streamDropPrompt));
 
   const streamDropNoCycle = Logic.buildRecoveryPrompt({ reason: 'stream_drop_stalled' });
+  assert.ok(streamDropNoCycle.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
   assert.ok(streamDropNoCycle.includes('o último ciclo em andamento'));
   assert.ok(streamDropNoCycle.includes('A conexão oscilou aqui.'));
   assert.ok(!streamDropNoCycle.includes('[AGY Carbon Bridge]'));
@@ -582,6 +588,7 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
     gitResult: { ok: true, repoName: 'repo', branch: 'main', headSha: 'abcdef123456', steps: { commit: { status: 'committed' }, merge: { status: 'merged' }, push: { status: 'skipped' } } },
     backupResult: { ok: true, copiedCount: 3, destinationDir: 'G:\\Meu Drive\\AGY-Carbon-Backups\\repo' },
   });
+  assert.ok(nextPrompt.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
   assert.ok(nextPrompt.includes('Fase 1'));
   assert.ok(nextPrompt.includes('Fase 2'));
   assert.ok(nextPrompt.includes('3 arquivo(s)'));
@@ -594,7 +601,28 @@ test('4. extension/logic.js handles URL parsing, turn classification, disconnect
     nextPhase: '2',
     customTemplate: 'Done {completedPhase} -> {nextPhase} [{pipelineSummary}]',
   });
-  assert.equal(customNextPrompt, 'Done 1 -> 2 [ok]');
+  assert.ok(customNextPrompt.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
+  assert.equal(customNextPrompt, '@Agy Gemini Orchestrator Done 1 -> 2 [ok]');
+
+  assert.equal(Logic.ORCHESTRATOR_MENTION, '@Agy Gemini Orchestrator');
+  assert.equal(Logic.ORCHESTRATOR_MENTION_PREFIX, '@Agy Gemini Orchestrator ');
+  assert.equal(Logic.ensureOrchestratorMention(''), '');
+  assert.equal(Logic.ensureOrchestratorMention('   '), '');
+  assert.equal(Logic.ensureOrchestratorMention('Teste'), '@Agy Gemini Orchestrator Teste');
+  assert.equal(Logic.ensureOrchestratorMention('@Agy Gemini Orchestrator Teste'), '@Agy Gemini Orchestrator Teste');
+  assert.equal(
+    Logic.ensureOrchestratorMention('@agy   gemini orchestrator   Linha 1\nLinha 2'),
+    '@Agy Gemini Orchestrator Linha 1\nLinha 2',
+  );
+  assert.equal(Logic.ensureOrchestratorMention('@Agy Gemini Orchestrator'), '@Agy Gemini Orchestrator ');
+  assert.equal(
+    Logic.ensureOrchestratorMention('@Agy Gemini Orchestrator, avance para a Fase 2'),
+    '@Agy Gemini Orchestrator avance para a Fase 2',
+  );
+  assert.equal(
+    Logic.ensureOrchestratorMention('@Agy Gemini Orchestrator: continue'),
+    '@Agy Gemini Orchestrator continue',
+  );
 
   const diagOffline = Logic.formatDiagnosticReport({
     bridgeReachable: false,
@@ -1283,7 +1311,7 @@ test('8. content.js hot-swap teardown, DOM turn-order guard, chip extraction, id
   // First injection
   vm.runInContext(contentSrc, ctx);
   assert.equal(typeof sandbox.__AGY_CARBON_BRIDGE_TEARDOWN__, 'function');
-  assert.equal(docListeners.length, 3);
+  assert.equal(docListeners.length, 5);
   assert.equal(runtimeListeners.length, 1);
 
   // Re-injection (hot-swap reload) tears down previous instance cleanly and attaches fresh one
@@ -1292,7 +1320,7 @@ test('8. content.js hot-swap teardown, DOM turn-order guard, chip extraction, id
   assert.notEqual(sandbox.__AGY_CARBON_BRIDGE_TEARDOWN__, firstTeardown);
   assert.ok(clearedIntervals >= 1);
   assert.ok(disconnectedObservers >= 1);
-  assert.equal(docListeners.length, 3);
+  assert.equal(docListeners.length, 5);
   assert.equal(runtimeListeners.length, 1);
 
   // Audit reports idleHidden: true when composer is empty and sendButton is missing
@@ -1995,6 +2023,40 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   }
 
   let composerPresent = true;
+  let textareaActive = false;
+  let textareaEl = makeDomEl({ tagName: 'TEXTAREA', attrs: { 'aria-label': 'Prompt' }, rect: { width: 120, height: 40 }, order: 100 });
+  textareaEl.value = '';
+  let mentionOverlayVisible = false;
+  let mentionOptClicked = false;
+  let inlineMentionChipEl = null;
+  let isDocHidden = true;
+  let isDocFocused = false;
+  let execCalls = [];
+  let execResultFn = null;
+  const mentionOptEl = makeDomEl({
+    tagName: 'MAT-OPTION',
+    attrs: { role: 'option' },
+    childNodes: [makeText('@Agy Gemini Orchestrator')],
+    rect: { width: 120, height: 32 },
+    order: 200,
+  });
+  mentionOptEl._onClick = () => {
+    mentionOptClicked = true;
+    if (textareaActive) {
+      textareaEl.value = '@Agy Gemini Orchestrator';
+      return;
+    }
+    composerEl.textContent = '';
+    if (inlineMentionChipEl) {
+      composerEl.appendChild(inlineMentionChipEl);
+    }
+  };
+  composerEl.querySelector = (sel) => {
+    if (sel.includes('data-mention') && inlineMentionChipEl && inlineMentionChipEl.attrs?.class === 'mention' && composerEl.childNodes.includes(inlineMentionChipEl)) {
+      return inlineMentionChipEl;
+    }
+    return null;
+  };
   let docListeners = {};
   const sandbox = {
     AgyBridgeLogic: Logic,
@@ -2012,24 +2074,36 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
     clearTimeout,
     setInterval,
     clearInterval,
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     MutationObserver: class {
       observe() {}
       disconnect() {}
     },
     document: {
-      hidden: true,
-      hasFocus: () => false,
+      get hidden() {
+        return isDocHidden;
+      },
+      hasFocus: () => isDocFocused,
       documentElement: {},
       body: null,
       createElement: (tag) => makeDomEl({ tagName: tag }),
+      createTextNode: (txt) => makeText(txt),
+      createRange: () => ({ selectNodeContents() {} }),
+      execCommand: (cmd, showUi, val) => {
+        execCalls.push({ cmd, val });
+        if (typeof execResultFn === 'function') return execResultFn(cmd, val);
+        return false;
+      },
       getElementById: () => null,
       querySelectorAll(sel) {
         if (sel.includes('user-query')) return userTurnAfterModel ? [modelResp, laterUserQuery] : [modelResp];
         if (sel === 'model-response message-content') return [msgEl];
         if (sel.includes('follow-up-chip')) return chipMounted ? [followUpChip] : [];
-        if (sel === 'div[contenteditable="true"][role="textbox"]') return composerPresent ? [composerEl] : [];
+        if (sel === 'div[contenteditable="true"][role="textbox"]') return composerPresent && !textareaActive ? [composerEl] : [];
+        if (sel === 'textarea[aria-label]') return composerPresent && textareaActive ? [textareaEl] : [];
         if (sel === 'button[aria-label*="Enviar" i]') return [sendEl];
         if (sel === 'button[aria-label*="Stop" i]') return stopVisible ? [stopEl] : [];
+        if (sel.includes('.cdk-overlay-container [role="option"]')) return mentionOverlayVisible ? [mentionOptEl] : [];
         return [];
       },
       addEventListener(ev, fn) {
@@ -2062,6 +2136,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   const ctx = vm.createContext(sandbox);
   vm.runInContext(contentSrc, ctx);
 
+  try {
   const listener = runtimeListeners[0];
   let snapReply = null;
   const isAsyncPull = listener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => {
@@ -2105,7 +2180,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   assert.equal(userTurnSnap.turnHash, '');
   userTurnAfterModel = false;
 
-  // Synchronous STEP_INSERT_PROMPT -> STEP_SUBMIT_PROMPT -> STEP_VERIFY_PROMPT with hidden=true & rect=0x0
+  // Synchronous STEP_INSERT_PROMPT -> STEP_RESOLVE_MENTION -> STEP_SUBMIT_PROMPT -> STEP_VERIFY_PROMPT with hidden=true & rect=0x0
   let insReply = null;
   assert.equal(
     listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2' }, {}, (r) => {
@@ -2117,10 +2192,130 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   assert.equal(insReply.inserted, true);
   assert.equal(composerEl.classList.contains('ql-blank'), false);
   assert.equal(composerEl.childNodes.length, 2);
+  assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator Linha 1');
+  assert.equal(composerEl.childNodes[1].textContent, 'Linha 2');
   assert.ok(composerEl._dispatched.some((e) => e.type === 'beforeinput'));
   assert.ok(composerEl._dispatched.some((e) => e.type === 'input'));
   assert.ok(composerEl._dispatched.some((e) => e.type === 'change'));
   assert.ok(richTa._dispatched.some((e) => e.type === 'input'));
+
+  // STEP_RESOLVE_MENTION without overlay must be a zero-mutation no-op
+  let resolveNoopReply = null;
+  assert.equal(
+    listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
+      resolveNoopReply = r;
+    }),
+    false,
+  );
+  assert.equal(resolveNoopReply.ok, true);
+  assert.equal(resolveNoopReply.resolvedChip, false);
+  assert.equal(mentionOptClicked, false);
+  assert.equal(composerEl.childNodes.length, 2);
+
+  // STEP_RESOLVE_MENTION with visible .cdk-overlay-container option clicks it & preserves prompt body
+  mentionOverlayVisible = true;
+  let resolveChipReply = null;
+  assert.equal(
+    listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
+      resolveChipReply = r;
+    }),
+    false,
+  );
+  assert.equal(resolveChipReply.ok, true);
+  assert.equal(resolveChipReply.resolvedChip, true);
+  assert.equal(mentionOptClicked, true);
+  assert.equal(composerEl.childNodes[0].textContent, 'Linha 1');
+  assert.equal(composerEl.childNodes[1].textContent, 'Linha 2');
+
+  // STEP_RESOLVE_MENTION with inline mention chip (including non-matching class) preserves chip node and multi-line body
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2', force: true }, {}, () => {});
+  mentionOptClicked = false;
+  inlineMentionChipEl = makeDomEl({
+    tagName: 'SPAN',
+    attrs: { class: 'ql-mention-blot' },
+    childNodes: [makeText('@Agy Gemini Orchestrator')],
+    order: 101,
+  });
+  let resolveInlineChipReply = null;
+  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
+    resolveInlineChipReply = r;
+  });
+  assert.equal(resolveInlineChipReply.ok, true);
+  assert.equal(resolveInlineChipReply.resolvedChip, true);
+  assert.equal(mentionOptClicked, true);
+  assert.equal(composerEl.childNodes[0], inlineMentionChipEl);
+  assert.equal(composerEl.childNodes[1].textContent, ' Linha 1');
+  assert.equal(composerEl.childNodes[2].tagName.toUpperCase(), 'P');
+  assert.equal(composerEl.childNodes[2].textContent, 'Linha 2');
+
+  // Guarded rejection (composer_not_empty without force) must NOT overwrite pendingMentionBody
+  let guardRejectedReply = null;
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Stale Rejected Body' }, {}, (r) => {
+    guardRejectedReply = r;
+  });
+  assert.equal(guardRejectedReply.ok, false);
+  assert.equal(guardRejectedReply.reason, 'composer_not_empty');
+  inlineMentionChipEl = null;
+  composerEl.textContent = '';
+  let staleCheckReply = null;
+  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
+    staleCheckReply = r;
+  });
+  assert.equal(staleCheckReply.ok, true);
+  assert.equal(staleCheckReply.resolvedChip, true);
+  assert.equal(composerEl.textContent, '');
+
+  // Focused 2-part execCommand('insertText') path and partial-failure fallback
+  isDocHidden = false;
+  isDocFocused = true;
+  execCalls = [];
+  execResultFn = (_cmd, val) => {
+    const p = makeDomEl({ tagName: 'P', childNodes: [makeText(val)] });
+    composerEl.appendChild(p);
+    return true;
+  };
+  let focusedReply = null;
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Corpo focado', force: true }, {}, (r) => {
+    focusedReply = r;
+  });
+  assert.equal(focusedReply.ok, true);
+  assert.deepEqual(
+    execCalls.map((c) => c.val),
+    ['@Agy Gemini Orchestrator ', 'Corpo focado'],
+  );
+
+  composerEl.textContent = '';
+  execCalls = [];
+  execResultFn = (_cmd, val) => val === '@Agy Gemini Orchestrator ';
+  let partialFailReply = null;
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Fallback focado', force: true }, {}, (r) => {
+    partialFailReply = r;
+  });
+  assert.equal(partialFailReply.ok, true);
+  assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator Fallback focado');
+  isDocHidden = true;
+  isDocFocused = false;
+  execResultFn = null;
+
+  // TEXTAREA composer path for STEP_INSERT_PROMPT + STEP_RESOLVE_MENTION
+  textareaActive = true;
+  let taInsReply = null;
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Corpo textarea', force: true }, {}, (r) => {
+    taInsReply = r;
+  });
+  assert.equal(taInsReply.ok, true);
+  assert.equal(textareaEl.value, '@Agy Gemini Orchestrator Corpo textarea');
+  let taResReply = null;
+  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
+    taResReply = r;
+  });
+  assert.equal(taResReply.ok, true);
+  assert.equal(taResReply.resolvedChip, true);
+  assert.equal(textareaEl.value, '@Agy Gemini Orchestrator Corpo textarea');
+  textareaActive = false;
+  mentionOverlayVisible = false;
+  composerEl.textContent = '';
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2', force: true }, {}, () => {});
 
   let subReply = null;
   assert.equal(
@@ -2164,8 +2359,9 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   });
   assert.equal(missingCompVer.ok, false);
   assert.equal(missingCompVer.verified, false);
-
-  sandbox.__AGY_CARBON_BRIDGE_TEARDOWN__();
+  } finally {
+    sandbox.__AGY_CARBON_BRIDGE_TEARDOWN__();
+  }
   assert.equal(portDisconnected, true);
 });
 
@@ -2319,6 +2515,13 @@ test('13. background.js 2-stage injectPromptIntoTab uses unfocused Micro-Wake (f
     assert.equal(tabsState[0].active, true);
     assert.equal(tabsState[1].active, false);
     assert.ok(storageData.agy_bridge_store_v1.logs.some((l) => l.code === 'MICRO_WAKE_SENT'));
+    assert.deepEqual(stepCalls.filter((t) => t.startsWith('STEP_')), [
+      'STEP_INSERT_PROMPT',
+      'STEP_RESOLVE_MENTION',
+      'STEP_SUBMIT_PROMPT',
+      'STEP_VERIFY_PROMPT',
+      'STEP_VERIFY_PROMPT',
+    ]);
     assert.equal(storageData.agy_bridge_store_v1.chats.chat_wake1234.lastUrl, 'https://gemini.google.com/u/1/app/chat_wake1234');
   } finally {
     globalThis.__AGY_BG_STOP_POLLER__?.();
@@ -2472,6 +2675,7 @@ test('14. background.js SW active poller auto-reopens closed chats preserving /u
     await new Promise((r) => setTimeout(r, 2500));
     await alarmListener({ name: 'agy_bridge_poll' });
     assert.equal(stepDispatches.length, 1);
+    assert.ok(stepDispatches[0].prompt.startsWith('@Agy Gemini Orchestrator '));
     assert.ok(stepDispatches[0].prompt.includes('Fase 4'));
     assert.ok(stepDispatches[0].prompt.includes('Fase 5'));
     assert.equal(storageData.agy_bridge_runtime_v1.open_pull_chat.lastAutoDispatchedTurnHash, expectedHash);
@@ -2707,5 +2911,2120 @@ test('15. background.js handles POPUP_SAVE_BG_POLICY, POPUP_MOVE_TO_WORKER_WINDO
     globalThis.__AGY_BG_STOP_POLLER__?.();
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('16. Auto-clean immediate prunes superseded failed cycles and checkTestGate + /bridge/status honor cleanedHistory', async () => {
+  const tmp = makeTempDir('bridge-autoclean-gate-');
+  const repoA = path.join(tmp, 'repo-a');
+  const repoB = path.join(tmp, 'repo-b');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repoA, 'main');
+  initRepo(repoB, 'main');
+
+  const config = loadConfig({
+    allowedRepos: [repoA, repoB],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const postGit = async (body) => {
+    const r = await fetch(`${base}/bridge/git-pipeline`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Agy-Bridge-Client': 'agy-chrome-ext',
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, json: await r.json() };
+  };
+
+  const getStatus = async () => {
+    const r = await fetch(`${base}/bridge/status`, {
+      headers: { 'X-Agy-Bridge-Client': 'agy-chrome-ext' },
+    });
+    return { status: r.status, json: await r.json() };
+  };
+
+  try {
+    // (a) Failed cycle c1 + approved cycle c2 on repoA, plus un-superseded failed cOther on repoB
+    const T1 = '2026-12-24T10:00:00.000Z';
+    const T2 = '2026-12-24T10:05:00.000Z';
+
+    const c1 = store.createCycle({ title: 'Failed old A', repo: repoA, plan: 'Fix A', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(c1.id, { kind: 'implement', prompt: 'p1', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(c1.id, 1, { status: 'failed', error: 'Old failure' });
+    store.getCycle(c1.id).updatedAt = T1;
+
+    const cOther = store.createCycle({ title: 'Failed B', repo: repoB, plan: 'Fix B', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(cOther.id, { kind: 'implement', prompt: 'pB', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(cOther.id, 1, { status: 'failed', error: 'Still broken on B' });
+    store.getCycle(cOther.id).updatedAt = T1;
+
+    const c2 = store.createCycle({ title: 'Approved A', repo: repoA, plan: 'Fix A v2', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(c2.id, { kind: 'implement', prompt: 'p2', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(c2.id, 1, { status: 'completed', response: 'ok' });
+    store.recordReview(c2.id, { verdict: 'approved', summary: 'All clean' });
+    store.getCycle(c2.id).updatedAt = T2;
+    store._persist();
+
+    const pruneRes = store.pruneCompletedCycles({ policy: 'immediate', approvedCycleId: c2.id });
+    assert.equal(pruneRes.removed, 2, 'immediate policy must prune approved c2 and superseded failed c1 on repoA');
+    assert.equal(store.getCycle(c2.id), null);
+    assert.equal(store.getCycle(c1.id), null);
+    assert.ok(store.getCycle(cOther.id), 'un-superseded failed cycle on repoB must remain in state.cycles');
+
+    const cleaned = store.listCleanedHistory(30, { fresh: true });
+    const cleanedC2 = cleaned.find((e) => e.id === c2.id);
+    const cleanedC1 = cleaned.find((e) => e.id === c1.id);
+    assert.ok(cleanedC2 && cleanedC1);
+    assert.equal(cleanedC2.repo, path.resolve(repoA));
+    assert.equal(cleanedC2.repoName, 'repo-a');
+    assert.equal(cleanedC1.repo, path.resolve(repoA));
+
+    // /bridge/status merges cycles + cleanedHistory sorted descending by updatedAt
+    const statusRes = await getStatus();
+    assert.equal(statusRes.status, 200);
+    const recentIds = statusRes.json.recentCycles.map((x) => x.id);
+    assert.ok(recentIds.includes(c2.id), '/bridge/status recentCycles must include auto-cleaned approved c2');
+    assert.ok(recentIds.includes(cOther.id), '/bridge/status recentCycles must include live cOther');
+    const c2Entry = statusRes.json.recentCycles.find((x) => x.id === c2.id);
+    assert.equal(c2Entry.repoPath, path.resolve(repoA));
+    assert.equal(c2Entry.verdict, 'approved');
+    assert.equal(c2Entry.verificationPassed, true);
+    assert.equal(statusRes.json.recentCycles[0].id, c2.id, 'newest cycle (T2) must sort ahead of older cycles (T1)');
+
+    // POST /bridge/git-pipeline passes for repoA (requireCleanTests: true) and still blocks repoB
+    fs.writeFileSync(path.join(repoA, 'a.txt'), 'ok\n', 'utf8');
+    const passA = await postGit({ repo: repoA, requireCleanTests: true, doCommit: true, doMerge: false });
+    assert.equal(passA.status, 200);
+    assert.equal(passA.json.ok, true);
+
+    const blockB = await postGit({ repo: repoB, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(blockB.status, 412);
+    assert.equal(blockB.json.code, 'TEST_GATE_FAILED');
+    assert.equal(blockB.json.cycleId, cOther.id);
+
+    // (b) Stale older failed cycle (T1) still sitting in state.cycles while newer approved (T2 > T1) is in cleanedHistory
+    const T_OLD_FAIL = '2026-12-24T11:00:00.000Z';
+    const T_NEW_APPROVED = '2026-12-24T11:05:00.000Z';
+    const cStaleFail = store.createCycle({ title: 'Stale Fail A', repo: repoA, plan: 'Old', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(cStaleFail.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(cStaleFail.id, 1, { status: 'failed', error: 'Stale failure' });
+    store.getCycle(cStaleFail.id).updatedAt = T_OLD_FAIL;
+
+    // (b1) cleanedHistory entry WITH full repo path
+    store.state.cleanedHistory.unshift({
+      id: 'cyc_clean_with_repo',
+      title: 'Approved with repo',
+      repo: path.resolve(repoA),
+      repoName: 'repo-a',
+      executorModel: 'gemini-4-hydrogen-high',
+      status: 'approved',
+      iteration: 1,
+      maxIterations: 3,
+      completedAt: T_NEW_APPROVED,
+      cleanedAt: T_NEW_APPROVED,
+      reason: 'auto_immediate',
+      ideConversationsDeleted: false,
+      summary: 'Approved',
+    });
+    store._persist();
+
+    const passWithRepo = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(passWithRepo.status, 200);
+    assert.equal(passWithRepo.json.ok, true);
+
+    // (b2) legacy cleanedHistory entry WITHOUT repo field (repoName-only fallback)
+    store.state.cleanedHistory = [
+      {
+        id: 'cyc_clean_legacy_name_only',
+        title: 'Approved legacy',
+        repoName: 'repo-a',
+        executorModel: 'gemini-4-hydrogen-high',
+        status: 'approved',
+        iteration: 1,
+        maxIterations: 3,
+        completedAt: T_NEW_APPROVED,
+        cleanedAt: T_NEW_APPROVED,
+        reason: 'auto_immediate',
+        ideConversationsDeleted: false,
+        summary: 'Approved legacy',
+      },
+    ];
+    store._persist();
+
+    const passLegacy = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(passLegacy.status, 200);
+    assert.equal(passLegacy.json.ok, true);
+
+    // (c) Newer failed cycle (T3 > T2) in state.cycles after older approved entry (T2) in cleanedHistory MUST still block with 412
+    const T_NEWER_FAIL = '2026-12-24T11:10:00.000Z';
+    const cNewerFail = store.createCycle({ title: 'Newer Fail A', repo: repoA, plan: 'Regression', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(cNewerFail.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(cNewerFail.id, 1, { status: 'failed', error: 'Fresh failure' });
+    store.getCycle(cNewerFail.id).updatedAt = T_NEWER_FAIL;
+    store._persist();
+
+    const blockNewer = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(blockNewer.status, 412);
+    assert.equal(blockNewer.json.code, 'TEST_GATE_FAILED');
+    assert.equal(blockNewer.json.cycleId, cNewerFail.id);
+
+    // Immediate prune must also preserve cNewerFail (T3 > T2) while removing superseded cStaleFail (T1 <= T2)
+    const pruneFollowup = store.pruneCompletedCycles({ policy: 'immediate' });
+    assert.equal(pruneFollowup.removed, 1);
+    assert.equal(pruneFollowup.removedCycles[0].id, cStaleFail.id);
+    assert.ok(store.getCycle(cNewerFail.id), 'newer failed cycle (T3 > T2) must be preserved by immediate prune');
+
+    // (d) Manual clear of a failed cycle must unblock checkTestGate (reason === 'manual' is dismissed),
+    // while auto-pruned failed entries (e.g. auto_15m) still block and same-ms ties favor approved over failed.
+    const manualClear = store.clearTerminalCycles({ reason: 'manual' });
+    assert.ok(manualClear.removed >= 1);
+    const passAfterManualClear = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(passAfterManualClear.status, 200, 'manually cleared failed cycle must not trap test gate in 412');
+    const statusAfterManualClear = await getStatus();
+    assert.equal(
+      statusAfterManualClear.json.recentCycles.some((x) => x.id === cNewerFail.id || x.id === cOther.id),
+      false,
+      '/bridge/status recentCycles must omit manually cleared failed entries',
+    );
+
+    const T_TIE = '2026-12-24T12:00:00.000Z';
+    store.state.cleanedHistory = [
+      {
+        id: 'cyc_auto_fail_tie',
+        title: 'Auto fail tie',
+        repo: path.resolve(repoA),
+        repoName: 'repo-a',
+        status: 'failed',
+        completedAt: T_TIE,
+        cleanedAt: T_TIE,
+        reason: 'auto_15m',
+      },
+      {
+        id: 'cyc_auto_approved_tie',
+        title: 'Auto approved tie',
+        repo: path.resolve(repoA),
+        repoName: 'repo-a',
+        status: 'approved',
+        completedAt: T_TIE,
+        cleanedAt: T_TIE,
+        reason: 'auto_immediate',
+      },
+    ];
+    store._persist();
+    const passTieCleaned = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(passTieCleaned.status, 200, 'same-ms cleaned tie must favor approved over failed');
+
+    // Auto-pruned failed cycle alone (without same-ms/newer approved) still blocks with 412
+    store.state.cleanedHistory = [store.state.cleanedHistory[0]];
+    store._persist();
+    const blockAutoFail = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(blockAutoFail.status, 412);
+    assert.equal(blockAutoFail.json.code, 'TEST_GATE_FAILED');
+    assert.equal(blockAutoFail.json.cycleId, 'cyc_auto_fail_tie');
+
+    // Same-ms live approved cycle beats cleaned auto_15m failed cycle
+    const cTieLiveApproved = store.createCycle({ title: 'Live Approved Tie', repo: repoA, plan: 'Win tie', executorModel: 'gemini-4-hydrogen-high' });
+    store.beginRound(cTieLiveApproved.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+    store.finishRound(cTieLiveApproved.id, 1, { status: 'completed', response: 'ok' });
+    store.recordReview(cTieLiveApproved.id, { verdict: 'approved', summary: 'Approved at tie' });
+    store.getCycle(cTieLiveApproved.id).updatedAt = T_TIE;
+    store._persist();
+    const passLiveApprovedTie = await postGit({ repo: repoA, requireCleanTests: true, doCommit: false, doMerge: false });
+    assert.equal(passLiveApprovedTie.status, 200, 'same-ms live approved cycle must not be beaten by cleaned failed entry');
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('17. Auto-heal stale ERR_TEST_GATE / ERR_BRIDGE_OFFLINE, boundRepo switch clear, and 1-click HUD clearError', async () => {
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+
+  const chatId = 'chat_heal_01';
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      customSelectors: { composer: '', sendButton: '' },
+      chats: {
+        [chatId]: {
+          continuousMode: false,
+          autoReconnect: false,
+          boundRepo: 'c:\\src\\agy-toolkit',
+          lastUrl: `https://gemini.google.com/app/${chatId}`,
+        },
+      },
+      logs: [],
+    },
+    agy_bridge_runtime_v1: {
+      [chatId]: {
+        chatId,
+        tabId: 77,
+        lastPipelineErrorCode: 'ERR_TEST_GATE',
+        lastPipelineSummary: 'Latest cycle failed',
+        lastTurnHash: 'old_hash',
+      },
+    },
+  };
+
+  const openTabs = [
+    { id: 77, url: `https://gemini.google.com/app/${chatId}`, active: true, windowId: 1, status: 'complete' },
+  ];
+  const badgeUpdates = [];
+  const tabMessages = [];
+  const statusUrls = [];
+  let bgMessageListener = null;
+  let alarmListener = null;
+  let contentCtx = null;
+
+  let bridgeReachable = true;
+  let activeCycles = [];
+  let recentCycles = [
+    { id: 'c_fail', repoPath: 'C:\\src\\agy-toolkit', repoName: 'agy-toolkit', status: 'failed' },
+  ];
+
+  globalThis.chrome = {
+    runtime: {
+      id: 'bg-test-17',
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: {
+        addListener(fn) {
+          bgMessageListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = structuredClone(storageData[k]);
+          }
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) {
+            storageData[k] = structuredClone(v);
+          }
+        },
+      },
+    },
+    alarms: {
+      async get() {
+        return null;
+      },
+      async create() {},
+      async clear() {},
+      onAlarm: {
+        addListener(fn) {
+          alarmListener = fn;
+        },
+      },
+    },
+    tabs: {
+      async get(id) {
+        return openTabs.find((t) => t.id === id) || null;
+      },
+      async query(q) {
+        if (q?.active && q?.currentWindow) return openTabs.slice(0, 1);
+        return openTabs;
+      },
+      async update() {},
+      async sendMessage(tabId, msg) {
+        tabMessages.push({ tabId, msg });
+        if (msg.type === 'PULL_TAB_SNAPSHOT') {
+          return {
+            ok: true,
+            chatId,
+            url: openTabs[0].url,
+            isStreaming: false,
+            userTypingActive: false,
+            assistantText: '',
+            turnHash: '',
+          };
+        }
+        return { ok: true };
+      },
+    },
+    action: {
+      async setBadgeText(b) {
+        badgeUpdates.push(b);
+      },
+      async setBadgeBackgroundColor() {},
+    },
+    notifications: { async create() {} },
+    scripting: { async executeScript() {} },
+  };
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    statusUrls.push(u);
+    if (!bridgeReachable) {
+      throw new Error('ECONNREFUSED');
+    }
+    const isLight = u.includes('light=1');
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          light: isLight,
+          repos: [{ name: 'agy-toolkit', path: 'C:\\src\\agy-toolkit' }],
+          activeCycles,
+          recentCycles: isLight ? [] : recentCycles,
+          driveCandidates: [],
+          bridgeConfig: { stallTimeoutSec: 35 },
+        };
+      },
+    };
+  };
+
+  try {
+    await import(`../extension/background.js?test17=${Date.now()}`);
+    const callBg = (msg, sender = { tab: openTabs[0] }) =>
+      new Promise((resolve) => {
+        bgMessageListener(msg, sender, resolve);
+      });
+
+    // 1. While newest recentCycle for agy-toolkit is still 'failed', ERR_TEST_GATE stays latched
+    const snapStillFailed = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapStillFailed.activeTabRuntime.lastPipelineErrorCode, 'ERR_TEST_GATE');
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode, 'ERR_TEST_GATE');
+    assert.ok(statusUrls.some((u) => u.endsWith('/bridge/status') && !u.includes('light=1')), 'poll must query non-light status when tab holds ERR_TEST_GATE');
+
+    // 2. While an active executing cycle matches boundRepo, ERR_TEST_GATE stays latched even if recentCycles is empty
+    activeCycles = [{ id: 'c_exec', repoPath: 'C:\\src\\agy-toolkit', repoName: 'agy-toolkit', status: 'executing' }];
+    recentCycles = [];
+    const snapExecuting = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapExecuting.activeTabRuntime.lastPipelineErrorCode, 'ERR_TEST_GATE');
+
+    // 2b. While newest matching recentCycle is awaiting_review with verificationPassed === false, ERR_TEST_GATE stays latched
+    activeCycles = [];
+    recentCycles = [
+      { id: 'c_ver_fail', repoPath: 'C:\\src\\agy-toolkit', repoName: 'agy-toolkit', status: 'awaiting_review', verificationPassed: false },
+    ];
+    const snapVerFailed = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapVerFailed.activeTabRuntime.lastPipelineErrorCode, 'ERR_TEST_GATE');
+
+    // 2c. When recentCycles is full (12 items) for other repos, do not falsely heal ERR_TEST_GATE
+    recentCycles = Array.from({ length: 12 }, (_, idx) => ({
+      id: `c_other_${idx}`,
+      repoPath: 'C:\\src\\other-repo',
+      repoName: 'other-repo',
+      status: 'approved',
+    }));
+    const snapTruncated = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapTruncated.activeTabRuntime.lastPipelineErrorCode, 'ERR_TEST_GATE');
+
+    // 2d. Unbound chat with ERR_TEST_GATE stays latched and keeps ?light=1 during alarm poll
+    const savedChatCfg = structuredClone(storageData.agy_bridge_store_v1.chats[chatId]);
+    storageData.agy_bridge_store_v1.chats[chatId].boundRepo = '';
+    recentCycles = [];
+    statusUrls.length = 0;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode, 'ERR_TEST_GATE');
+    assert.ok(statusUrls.every((u) => u.includes('light=1')), 'unbound chat with ERR_TEST_GATE must not force non-light polling');
+    storageData.agy_bridge_store_v1.chats[chatId] = savedChatCfg;
+
+    // 3. When active executing cycle finishes and newest matching recentCycle is 'approved', POPUP_GET_STATE auto-heals
+    activeCycles = [];
+    recentCycles = [
+      { id: 'c_ok', repoPath: 'C:\\src\\agy-toolkit', repoName: 'agy-toolkit', status: 'approved' },
+      { id: 'c_fail', repoPath: 'C:\\src\\agy-toolkit', repoName: 'agy-toolkit', status: 'failed' },
+    ];
+    const snapHealed = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapHealed.activeTabRuntime.lastPipelineErrorCode, '');
+    assert.equal(snapHealed.activeTabRuntime.lastPipelineSummary, '');
+    assert.equal(snapHealed.runtimes[chatId].lastPipelineErrorCode, '');
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode, '');
+
+    // 4. When recentCycles is empty (cleaned/no failed cycles), background alarm poll auto-heals ERR_TEST_GATE and syncs tab
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode = 'ERR_TEST_GATE';
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary = 'Stale gate';
+    recentCycles = [];
+    tabMessages.length = 0;
+    statusUrls.length = 0;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.ok(statusUrls.some((u) => u.endsWith('/bridge/status') && !u.includes('light=1')));
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode, '');
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary, '');
+    assert.ok(tabMessages.some((m) => m.tabId === 77 && m.msg.type === 'STATE_SYNC' && m.msg.tabRuntime?.lastPipelineErrorCode === ''));
+
+    // 5. Normal turn (processSettledTurn) with ERR_TEST_GATE queries non-light status, heals, and syncs tab
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode = 'ERR_TEST_GATE';
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary = 'Stale gate';
+    tabMessages.length = 0;
+    statusUrls.length = 0;
+    const normalTurnRes = await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: 'Explicação normal sem handoff.',
+      turnHash: 'normal_turn_hash_1',
+    });
+    assert.equal(normalTurnRes.ok, true);
+    assert.ok(statusUrls.some((u) => u.endsWith('/bridge/status') && !u.includes('light=1')));
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode, '');
+    assert.ok(tabMessages.some((m) => m.tabId === 77 && m.msg.type === 'STATE_SYNC' && m.msg.tabRuntime?.lastPipelineErrorCode === ''));
+
+    // 6. ERR_BRIDGE_OFFLINE stays latched while offline and auto-heals once bridge becomes reachable
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode = 'ERR_BRIDGE_OFFLINE';
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary = 'Bridge offline';
+    bridgeReachable = false;
+    const snapOffline = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapOffline.activeTabRuntime.lastPipelineErrorCode, 'ERR_BRIDGE_OFFLINE');
+    bridgeReachable = true;
+    const snapOnline = await callBg({ type: 'POPUP_GET_STATE', activeTabId: 77 });
+    assert.equal(snapOnline.activeTabRuntime.lastPipelineErrorCode, '');
+
+    // 7. POPUP_SAVE_CHAT_CONFIG changing boundRepo clears old pipeline error
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode = 'ERR_TEST_GATE';
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary = 'Old repo error';
+    recentCycles = [{ id: 'c_fail', repoPath: 'C:\\src\\agy-toolkit', repoName: 'agy-toolkit', status: 'failed' }];
+    const savedSnap = await callBg({
+      type: 'POPUP_SAVE_CHAT_CONFIG',
+      chatId,
+      activeTabId: 77,
+      patch: { boundRepo: 'c:\\src\\other-repo' },
+    });
+    assert.equal(savedSnap.activeTabRuntime.lastPipelineErrorCode, '');
+    assert.equal(savedSnap.activeTabRuntime.lastPipelineSummary, '');
+
+    // 8. HUD_ACTION clearError immediately clears error, updates badge, and syncs tabs
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode = 'ERR_GIT_COMMIT';
+    storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary = 'Commit falhou';
+    tabMessages.length = 0;
+    badgeUpdates.length = 0;
+    const clearRes = await callBg({ type: 'HUD_ACTION', chatId, action: 'clearError' });
+    assert.equal(clearRes.ok, true);
+    assert.equal(clearRes.cleared, true);
+    assert.equal(clearRes.tabRuntime.lastPipelineErrorCode, '');
+    assert.equal(clearRes.tabRuntime.lastPipelineSummary, '');
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineErrorCode, '');
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastPipelineSummary, '');
+    assert.ok(badgeUpdates.some((b) => b.text === ''));
+    assert.ok(tabMessages.some((m) => m.tabId === 77 && m.msg.type === 'STATE_SYNC' && m.msg.tabRuntime?.lastPipelineErrorCode === ''));
+
+    // 9. content.js HUD renders Limpar alerta when lastPipelineErrorCode is set and clears it on click
+    const contentSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'content.js'), 'utf8');
+    const logicSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'logic.js'), 'utf8');
+    const sentHudMessages = [];
+    let shadowClickListener = null;
+    const fakeShadow = {
+      innerHTML: '',
+      addEventListener(type, fn) {
+        if (type === 'click') shadowClickListener = fn;
+      },
+    };
+    const fakeHost = {
+      id: '',
+      style: { cssText: '' },
+      isConnected: true,
+      attachShadow() {
+        return fakeShadow;
+      },
+      remove() {},
+    };
+    const ctx = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      URL,
+      location: { href: `https://gemini.google.com/app/${chatId}` },
+      document: {
+        hidden: false,
+        documentElement: null,
+        body: { appendChild() {} },
+        getElementById() {
+          return null;
+        },
+        createElement() {
+          return fakeHost;
+        },
+        querySelectorAll() {
+          return [];
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      chrome: {
+        runtime: {
+          id: 'content-test-17',
+          onMessage: { addListener() {} },
+          async sendMessage(msg) {
+            sentHudMessages.push(msg);
+            if (msg.type === 'CONTENT_INIT') {
+              return {
+                ok: true,
+                chatId,
+                chatConfig: { boundRepo: 'C:\\src\\agy-toolkit', continuousMode: false },
+                bridgeSummary: { ok: true, activeCycles: [] },
+                tabRuntime: { lastPipelineErrorCode: 'ERR_TEST_GATE', lastPipelineSummary: 'Falha <gate>' },
+              };
+            }
+            if (msg.type === 'HUD_ACTION' && msg.action === 'clearError') {
+              return { ok: true, cleared: true, tabRuntime: { lastPipelineErrorCode: '', lastPipelineSummary: '' } };
+            }
+            return { ok: true };
+          },
+        },
+      },
+    };
+    ctx.globalThis = ctx;
+    contentCtx = ctx;
+    vm.runInNewContext(logicSrc, ctx);
+    vm.runInNewContext(contentSrc, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(typeof shadowClickListener, 'function');
+
+    // Expand drawer
+    await shadowClickListener({
+      target: {
+        closest: () => ({ getAttribute: () => 'toggleExpand' }),
+      },
+    });
+    assert.ok(fakeShadow.innerHTML.includes('ERR_TEST_GATE'));
+    assert.ok(fakeShadow.innerHTML.includes('Falha &lt;gate&gt;'));
+    assert.ok(fakeShadow.innerHTML.includes('data-action="clearError"'));
+    assert.ok(fakeShadow.innerHTML.indexOf('data-action="clearError"') < fakeShadow.innerHTML.indexOf('data-action="copyDiagnostic"'));
+
+    // Click clearError
+    await shadowClickListener({
+      target: {
+        closest: () => ({ getAttribute: () => 'clearError' }),
+      },
+    });
+    assert.ok(sentHudMessages.some((m) => m.type === 'HUD_ACTION' && m.action === 'clearError'));
+    assert.equal(fakeShadow.innerHTML.includes('data-action="clearError"'), false);
+    assert.ok(fakeShadow.innerHTML.includes('Alerta limpo'));
+  } finally {
+    contentCtx?.__AGY_CARBON_BRIDGE_TEARDOWN__?.();
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('18. Closed-loop Antigravity session monitor, DOM association, waiting_antigravity, and continuous idle watchdog', async () => {
+  // Part A: GET /bridge/status & ?light=1 expose conversationId/conversationIds/antigravityRunning & recentTerminalCycles
+  const tmp = makeTempDir('bridge-watchdog-status-');
+  const repoA = path.join(tmp, 'repo-a');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repoA, 'main');
+
+  const config = loadConfig({
+    allowedRepos: [repoA],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const convExecUuid = '11111111-2222-4333-8444-555555555555';
+  const convFailUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const cExec = store.createCycle({ title: 'Executing Task', repo: repoA, plan: 'p1', executorModel: 'gemini-4-hydrogen-high' });
+  store.beginRound(cExec.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+  store.setConversationId(cExec.id, convExecUuid, 1);
+
+  const cFail = store.createCycle({ title: 'Failed Task', repo: repoA, plan: 'p2', executorModel: 'gemini-4-hydrogen-high' });
+  store.beginRound(cFail.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+  store.setConversationId(cFail.id, convFailUuid, 1);
+  store.finishRound(cFail.id, 1, { status: 'failed', response: 'boom' });
+  store.setCycleStatus(cFail.id, 'failed');
+
+  const cManualFail = store.createCycle({ title: 'Manual Cleaned Fail', repo: repoA, plan: 'p3', executorModel: 'gemini-4-hydrogen-high' });
+  store.setCycleStatus(cManualFail.id, 'failed');
+  store.state.cycles = store.state.cycles.filter((c) => c.id !== cManualFail.id);
+  store.state.cleanedHistory.unshift({
+    id: cManualFail.id,
+    title: cManualFail.title,
+    repo: repoA,
+    repoName: 'repo-a',
+    status: 'failed',
+    reason: 'manual',
+    completedAt: new Date().toISOString(),
+  });
+  store._persist();
+
+  const executor = new LoopExecutor({ store, config });
+  executor.activeRuns.set(cExec.id, { kind: 'implement' });
+  const { server } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const lightRes = await fetch(`${base}/bridge/status?light=1`, {
+      headers: { 'X-Agy-Bridge-Client': 'agy-local-test' },
+    });
+    assert.equal(lightRes.status, 200);
+    const lightJson = await lightRes.json();
+    assert.deepEqual(lightJson.recentCycles, []);
+    const activeExec = lightJson.activeCycles.find((c) => c.id === cExec.id);
+    assert.ok(activeExec);
+    assert.equal(activeExec.conversationId, convExecUuid);
+    assert.deepEqual(activeExec.conversationIds, [convExecUuid]);
+    assert.equal(activeExec.antigravityRunning, true);
+
+    assert.ok(Array.isArray(lightJson.recentTerminalCycles));
+    const termFail = lightJson.recentTerminalCycles.find((c) => c.id === cFail.id);
+    assert.ok(termFail);
+    assert.equal(termFail.conversationId, convFailUuid);
+    assert.deepEqual(termFail.conversationIds, [convFailUuid]);
+    assert.equal(lightJson.recentTerminalCycles.some((c) => c.id === cManualFail.id), false);
+
+    const fullRes = await fetch(`${base}/bridge/status`, {
+      headers: { 'X-Agy-Bridge-Client': 'agy-local-test' },
+    });
+    const fullJson = await fullRes.json();
+    const fullExec = fullJson.recentCycles.find((c) => c.id === cExec.id);
+    assert.equal(fullExec.conversationId, convExecUuid);
+    assert.deepEqual(fullExec.conversationIds, [convExecUuid]);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+
+  // Part B: extension/logic.js — expanded ALL_COMPLETE_RE, DOM cycle association, waiting_antigravity, failed wake, and continuous idle watchdog
+  assert.equal(Logic.classifyAssistantTurn('Todas as etapas foram concluídas com sucesso.').kind, 'ALL_COMPLETE');
+  assert.equal(Logic.classifyAssistantTurn('Plano 100% concluído, sem pendências.').kind, 'ALL_COMPLETE');
+  assert.equal(Logic.classifyAssistantTurn('Não há mais fases pendentes.').kind, 'ALL_COMPLETE');
+  assert.equal(Logic.classifyAssistantTurn('All steps are complete and verified.').kind, 'ALL_COMPLETE');
+  assert.equal(Logic.classifyAssistantTurn('No remaining phases in this project.').kind, 'ALL_COMPLETE');
+  assert.equal(
+    Logic.classifyAssistantTurn('[agy_no_handoff] Não há fases pendentes na Fase 1.').matchedRule,
+    'no_handoff_tag',
+  );
+
+  const now = 2_000_000;
+  const cycA = 'cyc_mm01abcd_111111';
+  const cycB = 'cyc_mm02efgh_222222';
+  const cycFail = 'cyc_mm03ijkl_333333';
+  const multiBridge = {
+    activeCycles: [
+      {
+        id: cycA,
+        title: 'Repo A Task',
+        repoName: 'RepoA',
+        repoPath: 'C:\\src\\RepoA',
+        status: 'executing',
+        antigravityRunning: true,
+        conversationId: convExecUuid,
+        conversationIds: [convExecUuid],
+        updatedAt: new Date(now - 5_000).toISOString(),
+      },
+      {
+        id: cycB,
+        title: 'Repo B Task',
+        repoName: 'RepoB',
+        repoPath: 'C:\\src\\RepoB',
+        status: 'awaiting_review',
+        antigravityRunning: false,
+        conversationId: '99999999-8888-4777-8666-555555555555',
+        conversationIds: ['99999999-8888-4777-8666-555555555555'],
+        updatedAt: new Date(now - 9_000).toISOString(),
+      },
+    ],
+    recentTerminalCycles: [
+      {
+        id: cycFail,
+        title: 'Failed RepoA Task',
+        repoName: 'RepoA',
+        repoPath: 'C:\\src\\RepoA',
+        status: 'failed',
+        conversationId: convFailUuid,
+        conversationIds: [convFailUuid],
+        updatedAt: new Date(now - 9_000).toISOString(),
+      },
+    ],
+    bridgeConfig: { stallTimeoutSec: 35 },
+  };
+
+  // Unbound continuous chat links safely via mentionedCycleIds (newest first) or mentionedConversationIds without hijacking RepoB
+  assert.equal(
+    Logic.findRelevantCycle(multiBridge, { boundRepo: '' }, { tabRuntime: { mentionedCycleIds: [cycB, cycA] } })?.id,
+    cycA,
+  );
+  assert.equal(
+    Logic.findRelevantCycle(multiBridge, { boundRepo: '' }, { tabRuntime: { mentionedConversationIds: [convExecUuid] } })?.id,
+    cycA,
+  );
+  // Newest-first order preserved for mentionedConversationIds too
+  assert.equal(
+    Logic.findRelevantCycle(
+      multiBridge,
+      { boundRepo: '' },
+      { tabRuntime: { mentionedConversationIds: ['99999999-8888-4777-8666-555555555555', convExecUuid] } },
+    )?.id,
+    cycA,
+  );
+  // boundRepo prevents matching a cycle from another repo even if mentioned in DOM
+  assert.equal(
+    Logic.findRelevantCycle(multiBridge, { boundRepo: 'C:\\src\\RepoA' }, { tabRuntime: { mentionedCycleIds: [cycB] } })?.id,
+    cycA,
+  );
+  assert.equal(
+    Logic.findRelevantCycle(multiBridge, { boundRepo: 'C:\\src\\RepoC' }, { tabRuntime: { mentionedCycleIds: [cycB] } }),
+    null,
+  );
+
+  // waiting_antigravity blocks disconnectSignal, stream drop, AND circuit breaker when Antigravity is executing
+  const waitingDecision = Logic.evaluateStallAndRecovery({
+    bridgeStatus: multiBridge,
+    chatConfig: { continuousMode: true, autoReconnect: false, boundRepo: '' },
+    tabRuntime: {
+      isStreaming: false,
+      mentionedCycleIds: [cycA],
+      disconnectSignal: { detected: true, reason: 'retry_prompted' },
+      lastStreamEndAt: now - 60_000,
+      consecutiveAutoRecoveries: 5,
+    },
+    nowMs: now,
+  });
+  assert.equal(waitingDecision.shouldRecover, false);
+  assert.equal(waitingDecision.reason, 'waiting_antigravity');
+  assert.equal(waitingDecision.waitingAntigravity, true);
+  assert.equal(waitingDecision.cycle.id, cycA);
+
+  // awaiting_review_stalled wakes promptly (~8s settle) when Gemini was stopped before Antigravity finished
+  const reviewWake = Logic.evaluateStallAndRecovery({
+    bridgeStatus: multiBridge,
+    chatConfig: { continuousMode: true, autoReconnect: false, boundRepo: 'C:\\src\\RepoB', stallTimeoutMs: 35_000 },
+    tabRuntime: { isStreaming: false, lastStreamEndAt: now - 120_000 },
+    nowMs: now,
+  });
+  assert.equal(reviewWake.shouldRecover, true);
+  assert.equal(reviewWake.reason, 'awaiting_review_stalled');
+  assert.equal(reviewWake.cycle.id, cycB);
+
+  // antigravity_cycle_failed wakes promptly when tracked/mentioned cycle failed (by cycle ID or conversation UUID)
+  const failedWake = Logic.evaluateStallAndRecovery({
+    bridgeStatus: multiBridge,
+    chatConfig: { continuousMode: true, autoReconnect: false, boundRepo: '' },
+    tabRuntime: { isStreaming: false, mentionedCycleIds: [cycFail], trackedCycleId: cycFail },
+    nowMs: now,
+  });
+  assert.equal(failedWake.shouldRecover, true);
+  assert.equal(failedWake.reason, 'antigravity_cycle_failed');
+  assert.equal(failedWake.cycle.id, cycFail);
+
+  const failedWakeByConv = Logic.evaluateStallAndRecovery({
+    bridgeStatus: multiBridge,
+    chatConfig: { continuousMode: true, autoReconnect: false, boundRepo: '' },
+    tabRuntime: { isStreaming: false, mentionedConversationIds: [convFailUuid] },
+    nowMs: now,
+  });
+  assert.equal(failedWakeByConv.shouldRecover, true);
+  assert.equal(failedWakeByConv.reason, 'antigravity_cycle_failed');
+  assert.equal(failedWakeByConv.cycle.id, cycFail);
+
+  // Suppressed once Carbon already spoke after the cycle failed
+  const failedAlreadyReplied = Logic.evaluateStallAndRecovery({
+    bridgeStatus: multiBridge,
+    chatConfig: { continuousMode: true, autoReconnect: false, boundRepo: '' },
+    tabRuntime: {
+      isStreaming: false,
+      mentionedCycleIds: [cycFail],
+      trackedCycleId: cycFail,
+      lastTurnSettledAt: now - 2_000,
+    },
+    nowMs: now,
+  });
+  assert.equal(failedAlreadyReplied.shouldRecover, false);
+
+  // user_turn_unanswered recovers when latestTurnRole === 'user' or when prompt was swallowed (turnHash unchanged)
+  const idleBridge = { activeCycles: [], recentTerminalCycles: [], bridgeConfig: { stallTimeoutSec: 35 } };
+  const unansweredUser = Logic.evaluateStallAndRecovery({
+    bridgeStatus: idleBridge,
+    chatConfig: { continuousMode: true, stallTimeoutMs: 35_000 },
+    tabRuntime: { isStreaming: false, latestTurnRole: 'user', lastUserTurnAt: now - 40_000 },
+    nowMs: now,
+  });
+  assert.equal(unansweredUser.shouldRecover, true);
+  assert.equal(unansweredUser.reason, 'user_turn_unanswered');
+
+  const swallowedHandoff = Logic.evaluateStallAndRecovery({
+    bridgeStatus: idleBridge,
+    chatConfig: { continuousMode: true, stallTimeoutMs: 35_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'assistant',
+      lastTurnHash: 'hash_abc',
+      lastPromptBaseTurnHash: 'hash_abc',
+      lastPromptSentAt: now - 40_000,
+      lastTurnSettledAt: now - 90_000,
+    },
+    nowMs: now,
+  });
+  assert.equal(swallowedHandoff.shouldRecover, true);
+  assert.equal(swallowedHandoff.reason, 'user_turn_unanswered');
+
+  // continuous_idle_stalled wakes idle mid-plan chats (35s with chip, 45s without), respects ALL_COMPLETE & [agy_no_handoff] & anti-loop
+  const chipIdle = Logic.evaluateStallAndRecovery({
+    bridgeStatus: idleBridge,
+    chatConfig: { continuousMode: true, stallTimeoutMs: 35_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'assistant',
+      lastTurnHash: 'hash_mid',
+      lastTurnSettledAt: now - 36_000,
+      lastTurnClassification: { kind: 'NORMAL' },
+      continueChipLabel: 'Continuar para Fase 2',
+    },
+    nowMs: now,
+  });
+  assert.equal(chipIdle.shouldRecover, true);
+  assert.equal(chipIdle.reason, 'continuous_idle_stalled');
+  assert.equal(chipIdle.probeTurnHash, 'hash_mid');
+  assert.equal(chipIdle.continueChipLabel, 'Continuar para Fase 2');
+
+  const alreadyProbedIdle = Logic.evaluateStallAndRecovery({
+    bridgeStatus: idleBridge,
+    chatConfig: { continuousMode: true, stallTimeoutMs: 35_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'assistant',
+      lastTurnHash: 'hash_mid',
+      lastIdleProbedTurnHash: 'hash_mid',
+      lastTurnSettledAt: now - 50_000,
+      lastTurnClassification: { kind: 'NORMAL' },
+    },
+    nowMs: now,
+  });
+  assert.equal(alreadyProbedIdle.shouldRecover, false);
+  assert.equal(alreadyProbedIdle.reason, 'healthy');
+
+  const completeIdle = Logic.evaluateStallAndRecovery({
+    bridgeStatus: idleBridge,
+    chatConfig: { continuousMode: true, stallTimeoutMs: 35_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'assistant',
+      lastTurnHash: 'hash_done',
+      lastTurnSettledAt: now - 100_000,
+      lastTurnClassification: { kind: 'ALL_COMPLETE' },
+    },
+    nowMs: now,
+  });
+  assert.equal(completeIdle.shouldRecover, false);
+  assert.equal(completeIdle.reason, 'plan_already_complete');
+
+  const noHandoffIdle = Logic.evaluateStallAndRecovery({
+    bridgeStatus: idleBridge,
+    chatConfig: { continuousMode: true, stallTimeoutMs: 35_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'assistant',
+      lastTurnHash: 'hash_noh',
+      lastTurnSettledAt: now - 100_000,
+      lastTurnHasNoHandoffTag: true,
+      lastTurnClassification: { kind: 'NORMAL' },
+    },
+    nowMs: now,
+  });
+  assert.equal(noHandoffIdle.shouldRecover, false);
+  assert.equal(noHandoffIdle.reason, 'plan_already_complete');
+
+  const forbiddenBridgeRe = /poll_cycle|submit_review|start_cycle|list_cycles/i;
+  for (const args of [
+    { reason: 'antigravity_cycle_failed', cycle: { id: cycFail, title: 'Fix' } },
+    { reason: 'user_turn_unanswered', cycle: { id: cycA, title: 'Task' } },
+    { reason: 'continuous_idle_stalled', continueChipLabel: 'Continuar Fase 3' },
+  ]) {
+    const p = Logic.buildRecoveryPrompt(args);
+    assert.ok(p.startsWith(Logic.ORCHESTRATOR_MENTION_PREFIX));
+    assert.ok(!forbiddenBridgeRe.test(p));
+    assert.ok(!p.includes('[AGY Carbon Bridge]'));
+  }
+
+  // Part C: extension/content.js DOM extraction & HUD waitingAntigravity display
+  const contentSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'content.js'), 'utf8');
+  const logicSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'logic.js'), 'utf8');
+  let contentMessageHandler = null;
+  let shadowClickListener = null;
+  const fakeShadow = {
+    innerHTML: '',
+    addEventListener(type, fn) {
+      if (type === 'click') shadowClickListener = fn;
+    },
+  };
+  const fakeHost = {
+    id: '',
+    style: { cssText: '' },
+    isConnected: true,
+    attachShadow() {
+      return fakeShadow;
+    },
+    remove() {},
+  };
+  const makeEl = ({ tagName, roleAttr = '', text = '', children = [], outer = null } = {}) => ({
+    tagName,
+    textContent: text,
+    innerText: text,
+    offsetParent: {},
+    style: {},
+    getAttribute(attr) {
+      if (attr === 'data-message-author-role') return roleAttr;
+      return null;
+    },
+    closest(sel) {
+      if (sel.includes('agy-carbon-bridge-host')) return null;
+      if (sel.includes('model-response') && outer) return outer;
+      return null;
+    },
+    contains(child) {
+      return children.includes(child);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    compareDocumentPosition() {
+      return 4;
+    },
+    getBoundingClientRect() {
+      return { width: 100, height: 20 };
+    },
+  });
+  const chipCopy = makeEl({ tagName: 'BUTTON', text: 'Copy' });
+  const chipContinue = makeEl({ tagName: 'BUTTON', text: 'Continuar para Fase 2' });
+  const turn1 = makeEl({
+    tagName: 'USER-QUERY',
+    text: `Iniciando ${cycA} com conversa ${convExecUuid}`,
+  });
+  const turn2 = makeEl({
+    tagName: 'MODEL-RESPONSE',
+    text: `Executando ${cycB} agora.`,
+    children: [chipCopy, chipContinue],
+  });
+  chipCopy.closest = (sel) => (sel.includes('model-response') ? turn2 : null);
+  chipContinue.closest = (sel) => (sel.includes('model-response') ? turn2 : null);
+
+  let currentTurns = [turn1, turn2];
+  let currentChips = [chipCopy, chipContinue];
+  const ctx = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+    Node: { DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_FOLLOWING: 4 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    location: { href: 'https://gemini.google.com/app/chat_dom_meta_1' },
+    document: {
+      hidden: false,
+      documentElement: null,
+      body: { appendChild() {} },
+      getElementById() {
+        return null;
+      },
+      createElement() {
+        return fakeHost;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('user-query')) return currentTurns;
+        if (sel.includes('follow-up-chip')) return currentChips;
+        if (sel.includes('model-response')) return currentTurns.filter((t) => t.tagName === 'MODEL-RESPONSE');
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    chrome: {
+      runtime: {
+        id: 'content-test-18',
+        onMessage: {
+          addListener(fn) {
+            contentMessageHandler = fn;
+          },
+        },
+        async sendMessage(msg) {
+          if (msg.type === 'CONTENT_INIT') {
+            return {
+              ok: true,
+              chatId: 'chat_dom_meta_1',
+              chatConfig: { continuousMode: true, boundRepo: '' },
+              bridgeSummary: { ok: true, activeCycles: [{ id: cycA, status: 'executing' }] },
+              tabRuntime: { waitingAntigravity: true, waitingAntigravityCycleId: cycA },
+            };
+          }
+          return { ok: true };
+        },
+      },
+    },
+  };
+  ctx.globalThis = ctx;
+  try {
+    vm.runInNewContext(logicSrc, ctx);
+    vm.runInNewContext(contentSrc, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    let snap = null;
+    contentMessageHandler({ type: 'PULL_TAB_SNAPSHOT' }, {}, (res) => {
+      snap = res;
+    });
+    assert.equal(snap.ok, true);
+    assert.equal(snap.latestTurnRole, 'assistant');
+    assert.deepEqual(Array.from(snap.mentionedCycleIds), [cycA, cycB]);
+    assert.deepEqual(Array.from(snap.mentionedConversationIds), [convExecUuid]);
+    assert.equal(snap.continueChipLabel, 'Continuar para Fase 2');
+
+    // Expand HUD and verify waitingAntigravityCycleId displays in .meta
+    await shadowClickListener({
+      target: { closest: () => ({ getAttribute: () => 'toggleExpand' }) },
+    });
+    assert.ok(fakeShadow.innerHTML.includes(`Aguardando Antigravity (${cycA})`));
+
+    // Switch latest turn to user -> latestTurnRole becomes 'user' and continueChipLabel is ''
+    currentTurns = [...currentTurns, makeEl({ tagName: 'USER-QUERY', text: 'Pode seguir?' })];
+    let snapUser = null;
+    contentMessageHandler({ type: 'PULL_TAB_SNAPSHOT' }, {}, (res) => {
+      snapUser = res;
+    });
+    assert.equal(snapUser.latestTurnRole, 'user');
+    assert.equal(snapUser.continueChipLabel, '');
+  } finally {
+    ctx.__AGY_CARBON_BRIDGE_TEARDOWN__?.();
+  }
+
+  // Part D: extension/background.js end-to-end closed-loop watchdog
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const chatId = 'chat_closed_loop_18';
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      theme: 'dark',
+      backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
+      chats: {
+        [chatId]: {
+          ...Logic.DEFAULT_CHAT_CONFIG,
+          continuousMode: true,
+          autoReconnect: false,
+          boundRepo: '',
+          stallTimeoutMs: 10_000,
+          lastUrl: `https://gemini.google.com/app/${chatId}`,
+        },
+      },
+      logs: [],
+    },
+    agy_bridge_runtime_v1: {
+      [chatId]: {
+        chatId,
+        consecutiveAutoRecoveries: 2,
+        lastTurnHash: 'prev_hash_18',
+        lastTurnSettledAt: Date.now() - 20_000,
+        lastTurnClassification: { kind: 'NORMAL' },
+      },
+    },
+  };
+  let bgMessageListener = null;
+  let alarmListener = null;
+  const sentPrompts = [];
+  const syncedPayloads = [];
+  const openTabs = [
+    { id: 181, windowId: 1, active: true, status: 'complete', url: `https://gemini.google.com/app/${chatId}`, autoDiscardable: false },
+  ];
+  let mockSnap = {
+    ok: true,
+    chatId,
+    url: openTabs[0].url,
+    hidden: false,
+    isStreaming: false,
+    userTypingActive: false,
+    selectorAudit: { composer: { found: true, empty: true }, sendButton: { found: false, idleHidden: true }, stopButton: { found: false } },
+    disconnectSignal: { detected: true, reason: 'retry_prompted', matchedPhrase: 'try again', source: 'snackbar' },
+    latestTurnRole: 'assistant',
+    mentionedCycleIds: [cycA],
+    mentionedConversationIds: [convExecUuid],
+    continueChipLabel: '',
+    assistantText: 'Aguardando execução.',
+    turnHash: 'prev_hash_18',
+  };
+  let mockBridgeStatus = {
+    ok: true,
+    light: true,
+    repos: [],
+    activeCycles: [
+      {
+        id: cycA,
+        title: 'Executing Task',
+        repoName: 'RepoA',
+        repoPath: 'C:\\src\\RepoA',
+        status: 'executing',
+        antigravityRunning: true,
+        conversationId: convExecUuid,
+        conversationIds: [convExecUuid],
+        updatedAt: new Date(Date.now() - 5_000).toISOString(),
+      },
+    ],
+    recentCycles: [],
+    recentTerminalCycles: [],
+    driveCandidates: [],
+    bridgeConfig: { stallTimeoutSec: 35 },
+  };
+
+  globalThis.chrome = {
+    runtime: {
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: {
+        addListener(fn) {
+          bgMessageListener = fn;
+        },
+      },
+      onConnect: { addListener() {} },
+    },
+    alarms: {
+      async get() {
+        return { name: 'agy_bridge_poll' };
+      },
+      async create() {},
+      async clear() {},
+      onAlarm: {
+        addListener(fn) {
+          alarmListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = structuredClone(storageData[k]);
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storageData, structuredClone(obj));
+        },
+      },
+    },
+    windows: {
+      async get() {
+        return { id: 1, state: 'normal', focused: true };
+      },
+      onRemoved: { addListener() {} },
+    },
+    tabs: {
+      async get(id) {
+        return openTabs.find((t) => t.id === id) || null;
+      },
+      async query() {
+        return openTabs;
+      },
+      async update() {},
+      async sendMessage(tabId, msg) {
+        if (msg.type === 'PULL_TAB_SNAPSHOT') return mockSnap;
+        if (msg.type === 'STEP_INSERT_PROMPT') {
+          sentPrompts.push(msg.prompt);
+          return { ok: true, inserted: true };
+        }
+        if (msg.type === 'STEP_RESOLVE_MENTION') return { ok: true, resolvedChip: false };
+        if (msg.type === 'STEP_SUBMIT_PROMPT') return { ok: true, immediateVerified: true };
+        if (msg.type === 'STEP_VERIFY_PROMPT') return { ok: true, sent: true, verified: true };
+        if (msg.type === 'STATE_SYNC') {
+          syncedPayloads.push(msg);
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+      onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
+    },
+    action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+    notifications: { async create() {} },
+    scripting: { async executeScript() {} },
+  };
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return mockBridgeStatus;
+    },
+  });
+
+  try {
+    await import(`../extension/background.js?test18=${Date.now()}`);
+    assert.equal(typeof bgMessageListener, 'function');
+
+    // 1. While Antigravity is executing, disconnectSignal is ignored, consecutiveAutoRecoveries resets to 0, and waitingAntigravity is synced
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 0);
+    const rt1 = storageData.agy_bridge_runtime_v1[chatId];
+    assert.equal(rt1.consecutiveAutoRecoveries, 0);
+    assert.equal(rt1.waitingAntigravity, true);
+    assert.equal(rt1.waitingAntigravityCycleId, cycA);
+    assert.equal(rt1.trackedCycleId, cycA);
+    assert.deepEqual(rt1.mentionedCycleIds, [cycA]);
+    assert.equal(rt1.latestTurnRole, 'assistant');
+    assert.ok(syncedPayloads.some((p) => p.tabRuntime?.waitingAntigravityCycleId === cycA));
+
+    // 2. When cycle transitions to awaiting_review (>8s ago) and disconnect clears, background wakes Gemini and records lastPromptSentAt/BaseTurnHash
+    mockSnap.disconnectSignal = { detected: false, reason: null, matchedPhrase: null, source: null };
+    mockBridgeStatus.activeCycles = [
+      {
+        ...mockBridgeStatus.activeCycles[0],
+        status: 'awaiting_review',
+        antigravityRunning: false,
+        updatedAt: new Date(Date.now() - 12_000).toISOString(),
+      },
+    ];
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 1);
+    assert.ok(sentPrompts[0].includes(cycA));
+    const rt2 = storageData.agy_bridge_runtime_v1[chatId];
+    assert.equal(rt2.waitingAntigravity, false);
+    assert.equal(rt2.waitingAntigravityCycleId, '');
+    assert.ok(rt2.lastPromptSentAt > 0);
+    assert.equal(rt2.lastPromptBaseTurnHash, 'prev_hash_18');
+
+    // 3. Simulate swallowed prompt (turnHash never changed, >10s stallTimeoutMs & >50s backoff elapsed) -> retries cleanly
+    mockBridgeStatus.activeCycles = [];
+    storageData.agy_bridge_runtime_v1[chatId].lastAutoRecoveryAt = Date.now() - 60_000;
+    storageData.agy_bridge_runtime_v1[chatId].lastPromptSentAt = Date.now() - 60_000;
+    storageData.agy_bridge_runtime_v1[chatId].lastTurnSettledAt = Date.now() - 120_000;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 2);
+
+    // 4. Unsettled turn / quiescencePending suppresses premature idle recovery before TURN_SETTLED
+    mockSnap.assistantText = 'Fase 2 concluída! Quer seguir para a Fase 3?';
+    mockSnap.turnHash = Logic.fnv1aHash(`${chatId}:${mockSnap.assistantText}`);
+    storageData.agy_bridge_runtime_v1[chatId].lastAutoRecoveryAt = Date.now() - 120_000;
+    storageData.agy_bridge_runtime_v1[chatId].lastPromptSentAt = Date.now() - 120_000;
+    storageData.agy_bridge_runtime_v1[chatId].lastTurnSettledAt = Date.now() - 180_000;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 2);
+
+    const callBg = (msg, sender = { tab: openTabs[0] }) =>
+      new Promise((resolve) => {
+        bgMessageListener(msg, sender, resolve);
+      });
+    const hbPending = await callBg({
+      type: 'CONTENT_HEARTBEAT',
+      chatId,
+      url: openTabs[0].url,
+      isStreaming: false,
+      userTypingActive: false,
+      quiescencePending: true,
+      latestTurnRole: 'assistant',
+      mentionedCycleIds: [cycA],
+      mentionedConversationIds: [convExecUuid],
+    });
+    assert.equal(hbPending.ok, true);
+    assert.equal(sentPrompts.length, 2);
+
+    // 5. When ALL_COMPLETE turn settles, continuous idle watchdog stops cleanly with 0 extra prompts
+    const completeText = 'Plano 100% concluído e todas as etapas foram concluídas.';
+    const completeHash = Logic.fnv1aHash(`${chatId}:${completeText}`);
+    await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: completeText,
+      turnHash: completeHash,
+    });
+    mockSnap.assistantText = completeText;
+    mockSnap.turnHash = completeHash;
+    storageData.agy_bridge_runtime_v1[chatId].lastTurnSettledAt = Date.now() - 120_000;
+    storageData.agy_bridge_runtime_v1[chatId].lastAutoRecoveryAt = Date.now() - 120_000;
+    storageData.agy_bridge_runtime_v1[chatId].lastPromptSentAt = 0;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 2);
+  } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('19. 3-Layer User Decision Shield (DOM choice cards, multi-option classifier, typing shield & auto-resume)', async () => {
+  // Part A: Logic.classifyAssistantTurn & Logic.evaluateStallAndRecovery
+  const cardOverridesHandoff = Logic.classifyAssistantTurn('Fase 1 concluída! Quer ir para a Fase 2?', {
+    hasDecisionCard: true,
+    decisionCardReason: 'radio_or_checkbox_options',
+  });
+  assert.equal(cardOverridesHandoff.kind, 'WAITING_USER_DECISION');
+  assert.equal(cardOverridesHandoff.matchedRule, 'radio_or_checkbox_options');
+
+  const cardOverridesEmpty = Logic.classifyAssistantTurn('', {
+    hasDecisionCard: true,
+    decisionCardReason: 'decision_custom_card',
+  });
+  assert.equal(cardOverridesEmpty.kind, 'WAITING_USER_DECISION');
+
+  for (const promptText of [
+    'Fase 1 concluída. Antes da Fase 2, qual dessas 3 opções você prefere?',
+    'Escolha entre a abordagem A ou B para prosseguir.',
+    'Which option do you prefer?',
+    '[agy_wait_decision] Aguardando definição.',
+  ]) {
+    const cls = Logic.classifyAssistantTurn(promptText);
+    assert.equal(cls.kind, 'WAITING_USER_DECISION', `Expected WAITING_USER_DECISION for: ${promptText}`);
+  }
+
+  for (const handoffText of [
+    'Fase 1 concluída! Quer ir para a Fase 2?',
+    'Fase 2 concluída. Podemos avançar para a Fase 3?',
+    'Fase 1 concluída! Atualizei o router para escolher qual modelo usar. Quer ir para a Fase 2?',
+    'Phase 1 complete. Updated selector to choose between A and B. Shall I proceed to Phase 2?',
+  ]) {
+    const cls = Logic.classifyAssistantTurn(handoffText);
+    assert.equal(cls.kind, 'PHASE_HANDOFF', `Expected PHASE_HANDOFF for: ${handoffText}`);
+  }
+
+  const now = Date.now();
+  const pausedByCard = Logic.evaluateStallAndRecovery({
+    bridgeStatus: {
+      ok: true,
+      activeCycles: [{ id: 'cyc_dec_1', status: 'awaiting_review', updatedAt: new Date(now - 60_000).toISOString() }],
+    },
+    chatConfig: { continuousMode: true, stallTimeoutMs: 10_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'assistant',
+      awaitingUserDecisionCard: true,
+      lastTurnSettledAt: now - 120_000,
+      disconnectSignal: { detected: true, reason: 'retry_prompted', matchedPhrase: 'try again', source: 'snackbar' },
+      lastTurnClassification: { kind: 'NORMAL' },
+    },
+    nowMs: now,
+  });
+  assert.equal(pausedByCard.shouldRecover, false);
+  assert.equal(pausedByCard.reason, 'waiting_user_decision');
+  assert.equal(pausedByCard.waitingUserDecision, true);
+
+  const resumedOnUserSubmit = Logic.evaluateStallAndRecovery({
+    bridgeStatus: { ok: true, activeCycles: [] },
+    chatConfig: { continuousMode: true, stallTimeoutMs: 10_000 },
+    tabRuntime: {
+      isStreaming: false,
+      latestTurnRole: 'user',
+      awaitingUserDecisionCard: false,
+      lastUserTurnAt: now - 20_000,
+      lastTurnClassification: { kind: 'WAITING_USER_DECISION' },
+    },
+    nowMs: now,
+  });
+  assert.equal(resumedOnUserSubmit.shouldRecover, true);
+  assert.equal(resumedOnUserSubmit.reason, 'user_turn_unanswered');
+
+  // Part B: content.js DOM decision detectors, typing shield, false-positive guards, and HUD status
+  const contentSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'content.js'), 'utf8');
+  const logicSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'logic.js'), 'utf8');
+
+  const NodeConst = {
+    ELEMENT_NODE: 1,
+    TEXT_NODE: 3,
+    DOCUMENT_POSITION_DISCONNECTED: 1,
+    DOCUMENT_POSITION_PRECEDING: 2,
+    DOCUMENT_POSITION_FOLLOWING: 4,
+    DOCUMENT_POSITION_CONTAINS: 8,
+    DOCUMENT_POSITION_CONTAINED_BY: 16,
+  };
+
+  function makeEl({
+    tagName = 'DIV',
+    attrs = {},
+    text = '',
+    order = 0,
+    disabled = false,
+    readOnly = false,
+    visible = true,
+    children = [],
+    ancestors = [],
+  } = {}) {
+    const el = {
+      tagName: tagName.toUpperCase(),
+      attrs: { ...attrs },
+      type: attrs.type || '',
+      disabled,
+      readOnly,
+      hidden: false,
+      textContent: text,
+      innerText: text,
+      children,
+      parentElement: ancestors[0] || null,
+      _order: order,
+      _ancestors: ancestors,
+      isConnected: true,
+      getAttribute(k) {
+        return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
+      },
+      getBoundingClientRect() {
+        return visible ? { width: 120, height: 28 } : { width: 0, height: 0 };
+      },
+      matches(sel) {
+        return sel.split(',').some((part) => {
+          const s = part.trim().toLowerCase();
+          if (s === 'followup-suggestion button' || s === 'suggestion-chip button') {
+            return this.tagName === 'BUTTON' && this._ancestors.some((a) => a.tagName === s.split(' ')[0].toUpperCase());
+          }
+          if (s === '.follow-up-chip') return String(this.attrs.class || '').includes('follow-up-chip');
+          return false;
+        });
+      },
+      closest(sel) {
+        const parts = sel.split(',').map((p) => p.trim().toLowerCase());
+        const chain = [this, ...this._ancestors];
+        for (const node of chain) {
+          for (const p of parts) {
+            if (p.startsWith('#') && node.id === p.slice(1)) return node;
+            if (p === 'model-response' && node.tagName === 'MODEL-RESPONSE') return node;
+            if (p === 'user-query' && node.tagName === 'USER-QUERY') return node;
+            if (p === '[data-message-author-role]' && node.getAttribute?.('data-message-author-role')) return node;
+            if (p === '[data-message-author-role="model"]' && node.getAttribute?.('data-message-author-role') === 'model') {
+              return node;
+            }
+            if (p === 'rich-textarea' && node.tagName === 'RICH-TEXTAREA') return node;
+            if ((p === 'nav' || p === 'aside' || p === 'mat-sidenav' || p === 'header') && node.tagName === p.toUpperCase()) {
+              return node;
+            }
+            if (p === 'mat-radio-button' && node.tagName === 'MAT-RADIO-BUTTON') return node;
+            if (p === 'clarification-card' && node.tagName === 'CLARIFICATION-CARD') return node;
+            if (p === 'elicitations-group' && node.tagName === 'ELICITATIONS-GROUP') return node;
+            if (p === 'input[type="radio"]' && node.tagName === 'INPUT' && node.type === 'radio') return node;
+            if (p === 'followup-suggestion' && node.tagName === 'FOLLOWUP-SUGGESTION') return node;
+            if (p === 'suggestion-chip' && node.tagName === 'SUGGESTION-CHIP') return node;
+            if (p === '.follow-up-chip' && String(node.attrs?.class || '').includes('follow-up-chip')) return node;
+          }
+        }
+        return null;
+      },
+      contains(other) {
+        if (!other) return false;
+        if (this === other) return true;
+        if (other._ancestors?.includes(this)) return true;
+        return this.children.some((c) => c === other || c.contains?.(other));
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (matchesSimpleSelector(ch, sel)) res.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return res;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      compareDocumentPosition(other) {
+        if (!other || !other.isConnected) return NodeConst.DOCUMENT_POSITION_DISCONNECTED;
+        if (this === other) return 0;
+        if (this.contains(other)) return NodeConst.DOCUMENT_POSITION_CONTAINED_BY;
+        return other._order > this._order ? NodeConst.DOCUMENT_POSITION_FOLLOWING : NodeConst.DOCUMENT_POSITION_PRECEDING;
+      },
+    };
+    return el;
+  }
+
+  function matchesSimpleSelector(el, sel) {
+    const tag = el.tagName.toLowerCase();
+    return sel.split(',').some((rawPart) => {
+      const part = rawPart.trim().toLowerCase();
+      if (!part) return false;
+      if (part === tag) return true;
+      if (part.startsWith('input') && tag === 'input') {
+        if (part.includes('[type="radio"]') && el.type === 'radio') return true;
+        if (part.includes('[type="checkbox"]') && el.type === 'checkbox') return true;
+        if (part.includes(':not([type="hidden"])') && !['hidden', 'radio', 'checkbox'].includes(el.type)) return true;
+      }
+      if (part === '[role="radio"]' && el.getAttribute('role') === 'radio') return true;
+      if (part === '[role="checkbox"]' && el.getAttribute('role') === 'checkbox') return true;
+      if (part === '[role="button"]' && el.getAttribute('role') === 'button') return true;
+      if (part === '[role="option"]' && el.getAttribute('role') === 'option') return true;
+      if (part === 'div[contenteditable="true"][role="textbox"]' && tag === 'div' && el.getAttribute('contenteditable') === 'true') {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  let contentMessageHandler = null;
+  let shadowClickListener = null;
+  const docListeners = {};
+  const fakeShadow = {
+    innerHTML: '',
+    addEventListener(type, fn) {
+      if (type === 'click') shadowClickListener = fn;
+    },
+  };
+  const fakeHost = {
+    id: '',
+    style: { cssText: '' },
+    isConnected: true,
+    attachShadow() {
+      return fakeShadow;
+    },
+    remove() {},
+  };
+
+  const composerEl = makeEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 500 });
+  const composerRoot = makeEl({ tagName: 'RICH-TEXTAREA', order: 499, children: [composerEl] });
+  composerEl._ancestors = [composerRoot];
+  composerEl.parentElement = composerRoot;
+
+  let activeNodes = [];
+  const ctx = {
+    console,
+    Date,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+    Node: NodeConst,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    location: { href: 'https://gemini.google.com/app/chat_decision_19' },
+    document: {
+      hidden: false,
+      documentElement: null,
+      body: { appendChild() {} },
+      getElementById: () => null,
+      createElement: () => fakeHost,
+      querySelectorAll(sel) {
+        return activeNodes.filter((n) => matchesSimpleSelector(n, sel));
+      },
+      addEventListener(ev, fn) {
+        (docListeners[ev] ||= []).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        docListeners[ev] = (docListeners[ev] || []).filter((f) => f !== fn);
+      },
+    },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    chrome: {
+      runtime: {
+        id: 'content-test-19',
+        onMessage: {
+          addListener(fn) {
+            contentMessageHandler = fn;
+          },
+        },
+        async sendMessage(msg) {
+          if (msg.type === 'CONTENT_INIT') {
+            return {
+              ok: true,
+              chatId: 'chat_decision_19',
+              chatConfig: { continuousMode: true, boundRepo: '' },
+              bridgeSummary: { ok: true, activeCycles: [] },
+              tabRuntime: { waitingUserDecision: true },
+            };
+          }
+          return { ok: true };
+        },
+      },
+    },
+  };
+  ctx.globalThis = ctx;
+
+  const pullSnap = () => {
+    let snap = null;
+    contentMessageHandler({ type: 'PULL_TAB_SNAPSHOT' }, {}, (res) => {
+      snap = res;
+    });
+    return snap;
+  };
+
+  try {
+    vm.runInNewContext(logicSrc, ctx);
+    vm.runInNewContext(contentSrc, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 1. Radio card (mat-radio-button wrapping input[type="radio"]) inside latest model-response
+    const rTurn = makeEl({ tagName: 'MODEL-RESPONSE', text: 'Escolha uma opção', order: 100 });
+    const radioOpts = [1, 2, 3].map((idx) => {
+      const wrap = makeEl({ tagName: 'MAT-RADIO-BUTTON', text: `Opção ${idx}`, order: 101 + idx * 2, ancestors: [rTurn] });
+      const inp = makeEl({
+        tagName: 'INPUT',
+        attrs: { type: 'radio' },
+        order: 102 + idx * 2,
+        ancestors: [wrap, rTurn],
+      });
+      wrap.children.push(inp);
+      return [wrap, inp];
+    });
+    rTurn.children.push(...radioOpts.map(([w]) => w));
+    activeNodes = [rTurn, ...radioOpts.flat(), composerRoot, composerEl];
+
+    let snap = pullSnap();
+    assert.equal(snap.awaitingUserDecisionCard, true);
+    assert.equal(snap.decisionCardReason, 'radio_or_checkbox_options');
+
+    // Deduplication check: 1 single mat-radio-button wrapping 1 inner <input type="radio"> must NOT count as 2!
+    rTurn.children = [radioOpts[0][0]];
+    activeNodes = [rTurn, radioOpts[0][0], radioOpts[0][1], composerRoot, composerEl];
+    snap = pullSnap();
+    assert.equal(snap.awaitingUserDecisionCard, false);
+
+    // 2. Sibling <elicitations-group> mounted between model-response and rich-textarea
+    const msgOnly = makeEl({ tagName: 'MODEL-RESPONSE', text: 'Preciso da sua escolha.', order: 100 });
+    const card = makeEl({ tagName: 'ELICITATIONS-GROUP', order: 150 });
+    const btnA = makeEl({ tagName: 'BUTTON', text: 'A', order: 151, ancestors: [card] });
+    const btnB = makeEl({ tagName: 'BUTTON', text: 'B', order: 152, ancestors: [card] });
+    card.children.push(btnA, btnB);
+    activeNodes = [msgOnly, card, btnA, btnB, composerRoot, composerEl];
+    snap = pullSnap();
+    assert.equal(snap.awaitingUserDecisionCard, true);
+    assert.equal(snap.decisionCardReason, 'decision_custom_card');
+
+    // 3. In-turn "Outro" <input type="text"> + typing/pointerdown activity shield
+    const otherTurn = makeEl({ tagName: 'MODEL-RESPONSE', text: 'Digite outra opção:', order: 100 });
+    const otherInput = makeEl({
+      tagName: 'INPUT',
+      attrs: { type: 'text', placeholder: 'Outro' },
+      order: 110,
+      ancestors: [otherTurn],
+    });
+    otherTurn.children.push(otherInput);
+    activeNodes = [otherTurn, otherInput, composerRoot, composerEl];
+    snap = pullSnap();
+    assert.equal(snap.awaitingUserDecisionCard, true);
+    assert.equal(snap.decisionCardReason, 'in_turn_text_input');
+
+    // Typing into <input type="text"> sets userTypingActive = true
+    for (const fn of docListeners.input || []) {
+      fn({ isTrusted: true, target: otherInput });
+    }
+    assert.equal(pullSnap().userTypingActive, true);
+
+    // Waiting or switching to radio pointerdown/change also sets userTypingActive = true
+    for (const fn of docListeners.pointerdown || []) {
+      fn({ isTrusted: true, target: radioOpts[0][0] });
+    }
+    assert.equal(pullSnap().userTypingActive, true);
+
+    // 4. Confirmation buttons inside turn (Confirmar + Cancelar)
+    const confirmTurn = makeEl({ tagName: 'MODEL-RESPONSE', text: 'Executar comando?', order: 100 });
+    const cBtn1 = makeEl({ tagName: 'BUTTON', text: 'Confirmar', order: 110, ancestors: [confirmTurn] });
+    const cBtn2 = makeEl({ tagName: 'BUTTON', text: 'Cancelar', order: 111, ancestors: [confirmTurn] });
+    confirmTurn.children.push(cBtn1, cBtn2);
+    activeNodes = [confirmTurn, cBtn1, cBtn2, composerRoot, composerEl];
+    snap = pullSnap();
+    assert.equal(snap.awaitingUserDecisionCard, true);
+    assert.equal(snap.decisionCardReason, 'confirm_or_choice_buttons');
+
+    // 5. False-positive guards: composer <input>, <input type="file">, Material disabled mat-radio-button, old-turn answered radio card, and trailing user turn
+    const oldTurn = makeEl({ tagName: 'MODEL-RESPONSE', text: 'Pergunta antiga', order: 10 });
+    const oldR1 = makeEl({ tagName: 'MAT-RADIO-BUTTON', text: 'A', order: 11, ancestors: [oldTurn] });
+    const oldR2 = makeEl({ tagName: 'MAT-RADIO-BUTTON', text: 'B', order: 12, ancestors: [oldTurn] });
+    oldTurn.children.push(oldR1, oldR2);
+    const latestCleanTurn = makeEl({ tagName: 'MODEL-RESPONSE', text: 'Fase 1 concluída.', order: 200 });
+    const fileUploadInput = makeEl({
+      tagName: 'INPUT',
+      attrs: { type: 'file' },
+      order: 205,
+      ancestors: [latestCleanTurn],
+    });
+    const matDisabled1 = makeEl({
+      tagName: 'MAT-RADIO-BUTTON',
+      text: 'Done A',
+      order: 206,
+      ancestors: [latestCleanTurn],
+    });
+    matDisabled1.classList = { contains: (c) => c === 'mat-mdc-radio-disabled' };
+    const matDisabled2 = makeEl({
+      tagName: 'MAT-RADIO-BUTTON',
+      text: 'Done B',
+      order: 207,
+      ancestors: [latestCleanTurn],
+    });
+    const matDisabledInner = makeEl({
+      tagName: 'INPUT',
+      attrs: { type: 'radio' },
+      disabled: true,
+      order: 208,
+      ancestors: [matDisabled2, latestCleanTurn],
+    });
+    matDisabled2.children.push(matDisabledInner);
+    latestCleanTurn.children.push(fileUploadInput, matDisabled1, matDisabled2);
+    const composerHiddenInput = makeEl({
+      tagName: 'INPUT',
+      attrs: { type: 'text' },
+      order: 501,
+      ancestors: [composerRoot],
+    });
+    composerRoot.children.push(composerHiddenInput);
+    activeNodes = [
+      oldTurn,
+      oldR1,
+      oldR2,
+      latestCleanTurn,
+      fileUploadInput,
+      matDisabled1,
+      matDisabled2,
+      matDisabledInner,
+      composerRoot,
+      composerEl,
+      composerHiddenInput,
+    ];
+    snap = pullSnap();
+    assert.equal(snap.awaitingUserDecisionCard, false);
+
+    // Trailing user-query after decision card -> awaitingUserDecisionCard is false
+    const userTurn = makeEl({ tagName: 'USER-QUERY', text: 'Opção 2', order: 300 });
+    activeNodes = [rTurn, ...radioOpts.flat(), userTurn, composerRoot, composerEl];
+    rTurn.children = radioOpts.map(([w]) => w);
+    snap = pullSnap();
+    assert.equal(snap.latestTurnRole, 'user');
+    assert.equal(snap.awaitingUserDecisionCard, false);
+
+    // 6. Mini-HUD displays 'Aguardando sua decisão no chat' when waitingUserDecision is true
+    await shadowClickListener({
+      target: { closest: () => ({ getAttribute: () => 'toggleExpand' }) },
+    });
+    assert.ok(fakeShadow.innerHTML.includes('Aguardando sua decisão no chat'));
+  } finally {
+    ctx.__AGY_CARBON_BRIDGE_TEARDOWN__?.();
+  }
+
+  // Part C: End-to-end Pause & Auto-Resume in extension/background.js
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const chatId = 'chat_decision_e2e_19';
+  const repoDir = makeTempDir('decision-test-');
+  initRepo(repoDir);
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      theme: 'dark',
+      backgroundPolicy: { ...Logic.DEFAULT_BACKGROUND_POLICY },
+      chats: {
+        [chatId]: {
+          ...Logic.DEFAULT_CHAT_CONFIG,
+          continuousMode: true,
+          autoReconnect: false,
+          boundRepo: repoDir,
+          stallTimeoutMs: 10_000,
+          lastUrl: `https://gemini.google.com/app/${chatId}`,
+        },
+      },
+      logs: [],
+    },
+    agy_bridge_runtime_v1: {
+      [chatId]: {
+        chatId,
+        consecutiveAutoRecoveries: 2,
+        pendingNextPhasePrompt: {
+          prompt: 'stale prompt',
+          phaseLabel: 'Fase 1',
+          nextPhase: '2',
+          turnHash: 'old_hash_19',
+          createdAt: Date.now(),
+        },
+      },
+    },
+  };
+  let bgMessageListener = null;
+  let alarmListener = null;
+  const sentPrompts = [];
+  let gitPipelineCalls = 0;
+  const openTabs = [
+    { id: 191, windowId: 1, active: true, status: 'complete', url: `https://gemini.google.com/app/${chatId}`, autoDiscardable: false },
+  ];
+  const decisionText = 'Escolha uma das 4 opções:\n1) A\n2) B\n3) C\n4) D';
+  const decisionHash = Logic.fnv1aHash(`${chatId}:${decisionText}`);
+  let mockSnap = {
+    ok: true,
+    chatId,
+    url: openTabs[0].url,
+    hidden: false,
+    isStreaming: false,
+    userTypingActive: false,
+    selectorAudit: { composer: { found: true, empty: true }, sendButton: { found: false, idleHidden: true }, stopButton: { found: false } },
+    disconnectSignal: null,
+    latestTurnRole: 'assistant',
+    mentionedCycleIds: [],
+    mentionedConversationIds: [],
+    continueChipLabel: '',
+    awaitingUserDecisionCard: true,
+    decisionCardReason: 'radio_or_checkbox_options',
+    assistantText: decisionText,
+    turnHash: decisionHash,
+  };
+
+  globalThis.chrome = {
+    runtime: {
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onMessage: {
+        addListener(fn) {
+          bgMessageListener = fn;
+        },
+      },
+      onConnect: { addListener() {} },
+    },
+    alarms: {
+      async get() {
+        return { name: 'agy_bridge_poll' };
+      },
+      async create() {},
+      async clear() {},
+      onAlarm: {
+        addListener(fn) {
+          alarmListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = structuredClone(storageData[k]);
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storageData, structuredClone(obj));
+        },
+      },
+    },
+    windows: {
+      async get() {
+        return { id: 1, state: 'normal', focused: true };
+      },
+      onRemoved: { addListener() {} },
+    },
+    tabs: {
+      async get(id) {
+        return openTabs.find((t) => t.id === id) || null;
+      },
+      async query() {
+        return openTabs;
+      },
+      async update() {},
+      async sendMessage(tabId, msg) {
+        if (msg.type === 'PULL_TAB_SNAPSHOT') return mockSnap;
+        if (msg.type === 'STEP_INSERT_PROMPT') {
+          sentPrompts.push(msg.prompt);
+          return { ok: true, inserted: true };
+        }
+        if (msg.type === 'STEP_RESOLVE_MENTION') return { ok: true, resolvedChip: false };
+        if (msg.type === 'STEP_SUBMIT_PROMPT') return { ok: true, immediateVerified: true };
+        if (msg.type === 'STEP_VERIFY_PROMPT') return { ok: true, sent: true, verified: true };
+        return { ok: true };
+      },
+      onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
+    },
+    action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+    notifications: { async create() {} },
+    scripting: { async executeScript() {} },
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/bridge/git-pipeline')) {
+      gitPipelineCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            repoName: path.basename(repoDir),
+            branch: 'main',
+            headSha: 'abcdef1234567',
+            steps: { commit: { status: 'clean_noop' }, merge: { status: 'skipped' }, push: { status: 'skipped' } },
+          };
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          light: true,
+          repos: [{ name: path.basename(repoDir), path: repoDir }],
+          activeCycles: [],
+          recentCycles: [],
+          recentTerminalCycles: [],
+          driveCandidates: [],
+          bridgeConfig: { stallTimeoutSec: 35 },
+        };
+      },
+    };
+  };
+
+  try {
+    await import(`../extension/background.js?test19=${Date.now()}`);
+    const callBg = (msg, sender = { tab: openTabs[0] }) =>
+      new Promise((resolve) => {
+        bgMessageListener(msg, sender, resolve);
+      });
+
+    // 1. Decision card settles -> logs WAITING_USER_DECISION once, clears pendingNextPhasePrompt, sends 0 prompts
+    const settledRes = await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: decisionText,
+      turnHash: decisionHash,
+      awaitingUserDecisionCard: true,
+      decisionCardReason: 'radio_or_checkbox_options',
+    });
+    assert.equal(settledRes.ok, true);
+    assert.equal(settledRes.classification.kind, 'WAITING_USER_DECISION');
+    assert.equal(sentPrompts.length, 0);
+    assert.equal(gitPipelineCalls, 0);
+
+    // Duplicate TURN_SETTLED with same hash (including forceRecheck: true) does not duplicate log
+    await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: decisionText,
+      turnHash: decisionHash,
+      forceRecheck: true,
+      awaitingUserDecisionCard: true,
+      decisionCardReason: 'radio_or_checkbox_options',
+    });
+    const decisionLogs = storageData.agy_bridge_store_v1.logs.filter((l) => l.code === 'WAITING_USER_DECISION');
+    assert.equal(decisionLogs.length, 1);
+
+    const rtPaused = storageData.agy_bridge_runtime_v1[chatId];
+    assert.equal(rtPaused.waitingUserDecision, true);
+    assert.equal(rtPaused.pendingNextPhasePrompt, null);
+    assert.equal(rtPaused.consecutiveAutoRecoveries, 0);
+
+    // 2. Subsequent watchdog polls (even after 120s idle + disconnect banner) send 0 prompts and keep consecutiveAutoRecoveries at 0
+    storageData.agy_bridge_runtime_v1[chatId].lastTurnSettledAt = Date.now() - 120_000;
+    storageData.agy_bridge_runtime_v1[chatId].consecutiveAutoRecoveries = 1;
+    mockSnap.disconnectSignal = { detected: true, reason: 'retry_prompted', matchedPhrase: 'try again', source: 'snackbar' };
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 0);
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].waitingUserDecision, true);
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].consecutiveAutoRecoveries, 0);
+
+    // 3. User clicks option & Gemini responds with Phase 2 completion -> Continuous Mode auto-resumes!
+    mockSnap.disconnectSignal = null;
+    mockSnap.latestTurnRole = 'user';
+    mockSnap.awaitingUserDecisionCard = false;
+    mockSnap.decisionCardReason = '';
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].waitingUserDecision, false);
+
+    const resumeText = 'Opção 2 aplicada. Fase 2 concluída! Quer ir para a Fase 3?';
+    const resumeHash = Logic.fnv1aHash(`${chatId}:${resumeText}`);
+    mockSnap.latestTurnRole = 'assistant';
+    mockSnap.assistantText = resumeText;
+    mockSnap.turnHash = resumeHash;
+    const resumeRes = await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: resumeText,
+      turnHash: resumeHash,
+      awaitingUserDecisionCard: false,
+      decisionCardReason: '',
+    });
+    assert.equal(resumeRes.ok, true);
+    assert.equal(resumeRes.classification.kind, 'PHASE_HANDOFF');
+    assert.equal(gitPipelineCalls, 1);
+    assert.equal(sentPrompts.length, 1);
+    assert.ok(sentPrompts[0].includes('Fase 3'));
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].waitingUserDecision, false);
+
+    // 4. Late-mounting decision card after a NORMAL turn settles -> pollAllMonitoredTabs upgrades runtime to WAITING_USER_DECISION
+    // Also test in-place dismissal without a <user-query>, and Turn 2 streaming/disconnect clearing stale WAITING_USER_DECISION
+    const lateText = 'Veja abaixo a configuração sugerida.';
+    const lateHash = Logic.fnv1aHash(`${chatId}:${lateText}`);
+    mockSnap.latestTurnRole = 'assistant';
+    mockSnap.assistantText = lateText;
+    mockSnap.turnHash = lateHash;
+    mockSnap.awaitingUserDecisionCard = false;
+    mockSnap.decisionCardReason = '';
+    const lateInitialRes = await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: lateText,
+      turnHash: lateHash,
+      awaitingUserDecisionCard: false,
+      decisionCardReason: '',
+    });
+    assert.equal(lateInitialRes.classification.kind, 'NORMAL');
+
+    mockSnap.awaitingUserDecisionCard = true;
+    mockSnap.decisionCardReason = 'decision_custom_card';
+    // First poll records swTurnObservation; advance second poll past SW_QUIESCENCE_MS (2500ms) or wait
+    await alarmListener({ name: 'agy_bridge_poll' });
+    await new Promise((r) => setTimeout(r, 2600));
+    await alarmListener({ name: 'agy_bridge_poll' });
+    const rtLate = storageData.agy_bridge_runtime_v1[chatId];
+    assert.equal(rtLate.lastTurnClassification?.kind, 'WAITING_USER_DECISION');
+    assert.equal(rtLate.waitingUserDecision, true);
+    assert.equal(sentPrompts.length, 1);
+
+    // 4b. In-place card dismissal (awaitingUserDecisionCard becomes false without user-query) clears stale WAITING_USER_DECISION
+    mockSnap.awaitingUserDecisionCard = false;
+    mockSnap.decisionCardReason = '';
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].waitingUserDecision, false);
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastTurnClassification, null);
+
+    // 4c. Turn 2 streaming start clears stale text-classified WAITING_USER_DECISION so mid-stream disconnect can recover
+    const textDecision = 'Qual dessas opções você prefere?';
+    const textDecisionHash = Logic.fnv1aHash(`${chatId}:${textDecision}`);
+    await callBg({
+      type: 'TURN_SETTLED',
+      chatId,
+      url: openTabs[0].url,
+      text: textDecision,
+      turnHash: textDecisionHash,
+      awaitingUserDecisionCard: false,
+    });
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].waitingUserDecision, true);
+    mockSnap.isStreaming = true;
+    mockSnap.assistantText = '';
+    mockSnap.turnHash = '';
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].waitingUserDecision, false);
+    assert.equal(storageData.agy_bridge_runtime_v1[chatId].lastTurnClassification, null);
+    mockSnap.isStreaming = false;
+    mockSnap.disconnectSignal = { detected: true, reason: 'stream_interrupted', matchedPhrase: 'stream interrupted', source: 'snackbar' };
+    storageData.agy_bridge_runtime_v1[chatId].lastAutoRecoveryAt = 0;
+    await alarmListener({ name: 'agy_bridge_poll' });
+    assert.equal(sentPrompts.length, 2);
+  } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
