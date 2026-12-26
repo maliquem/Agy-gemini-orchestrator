@@ -86,7 +86,7 @@ import {
   createMcpDispatcher,
   summarizeCycleForPoll,
 } from '../src/mcp.mjs';
-import { OAuth2Server } from '../src/oauth.mjs';
+import { DEFAULT_REFRESH_GRACE_MS, OAuth2Server } from '../src/oauth.mjs';
 import {
   MAX_READ_LINES,
   buildPreFlightContextPack,
@@ -2460,11 +2460,12 @@ test('13. post-session /analise gate: single master session with in-session same
     ).structuredContent;
 
     const deadline = Date.now() + 5000;
-    while (createdReqs.length < 1 && Date.now() < deadline) {
+    while ((createdReqs.length < 1 || !store.getCycle(startC.cycle_id)?.conversationId) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 30));
     }
     assert.equal(createdReqs.length, 1);
     const masterConvId = store.getCycle(startC.cycle_id).conversationId;
+    assert.ok(masterConvId, 'Master conversationId must be recorded before stopping');
     const stopRes = (await mcp.callTool('control_cycle', { cycle_id: startC.cycle_id, action: 'stop' })).structuredContent;
     assert.equal(stopRes.ok, true);
     const afterStop = await executor.waitForCycle(startC.cycle_id, 5);
@@ -7929,6 +7930,301 @@ test('37. fileCfg.allowedRepos filters os.tmpdir() when homeDir is outside tmpDi
     else process.env.AGY_ORCHESTRATOR_CONFIG = prevCfg;
     if (prevData === undefined) delete process.env.AGY_ORCHESTRATOR_DATA_DIR;
     else process.env.AGY_ORCHESTRATOR_DATA_DIR = prevData;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('38. 10-minute OAuth refresh grace idempotency (concurrent + multi-hop) and live MCP telemetry + mcp_activity emission', async () => {
+  assert.ok(DEFAULT_REFRESH_GRACE_MS >= 10 * 60 * 1000, 'DEFAULT_REFRESH_GRACE_MS must be >= 10 minutes');
+
+  const tmp = makeTempDir('orch-cycle1-oauth-mcp-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  initGitRepo(repo);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: false,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+    sseKeepaliveMs: 60,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, oauth, bridgeEvents, getMcpTelemetry } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    assert.equal(oauth.refreshGraceMs, 10 * 60 * 1000);
+
+    // 1. Register & authorize client
+    const redirectUri = 'https://gemini.google.com/oauth/cb';
+    const reg = oauth.registerClient({ client_name: 'Gemini Multi-Tab', redirect_uris: [redirectUri] });
+    const verifier = 'v'.repeat(40);
+    const challenge = sha256Base64url(verifier);
+    const page = oauth.renderAuthorizePage(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: reg.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    );
+    const csrf = page.html.match(/name="csrf"\s+value="([^"]+)"/)[1];
+    const approved = oauth.handleAuthorizePost(
+      new URLSearchParams({
+        csrf,
+        client_id: reg.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        response_type: 'code',
+        pairing_code: oauth.pairingCode,
+      }),
+    );
+    const code = new URL(approved.redirect).searchParams.get('code');
+
+    const initTokRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: reg.client_id,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(initTokRes.status, 200);
+    const tok1 = await initTokRes.json();
+
+    // 2. 3 concurrent refreshes with rt1 converge cleanly on rt2 without revoking family
+    const concurrentRes = await Promise.all(
+      [0, 1, 2].map(() =>
+        fetch(`${base}/oauth/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: reg.client_id,
+            refresh_token: tok1.refresh_token,
+          }),
+        }),
+      ),
+    );
+    const concurrentJson = await Promise.all(concurrentRes.map((r) => r.json()));
+    for (const r of concurrentRes) assert.equal(r.status, 200);
+    const rt2 = concurrentJson[0].refresh_token;
+    assert.notEqual(rt2, tok1.refresh_token);
+    assert.equal(concurrentJson[1].refresh_token, rt2);
+    assert.equal(concurrentJson[2].refresh_token, rt2);
+
+    // 3. Multi-hop rotation within 10-min grace: rt2 -> rt3, then delayed tab refreshing with rt1 receives rt3!
+    const hop2Res = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: reg.client_id,
+        refresh_token: rt2,
+      }),
+    });
+    assert.equal(hop2Res.status, 200);
+    const tok3 = await hop2Res.json();
+    assert.notEqual(tok3.refresh_token, rt2);
+
+    const lateTabRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: reg.client_id,
+        refresh_token: tok1.refresh_token,
+      }),
+    });
+    assert.equal(lateTabRes.status, 200);
+    const lateTabJson = await lateTabRes.json();
+    assert.equal(lateTabJson.refresh_token, tok3.refresh_token);
+    const bearer = lateTabJson.access_token;
+
+    // 4. Initial MCP telemetry is cold
+    const coldTel = getMcpTelemetry();
+    assert.equal(coldTel.lastMcpActivityAt, null);
+    assert.equal(coldTel.lastMcpMethod, null);
+    assert.equal(coldTel.lastMcpToolName, null);
+    assert.equal(coldTel.totalMcpCalls, 0);
+    assert.equal(coldTel.activeSseStreams, 0);
+    assert.equal(coldTel.connectorWarm, false);
+
+    // 5. POST /mcp initialize, tools/list, tools/call updates telemetry and emits mcp_activity events
+    const mcpPost = (body, sid = null) =>
+      fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearer}`,
+          ...(sid ? { 'Mcp-Session-Id': sid } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    const initMcp = await mcpPost({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18' },
+    });
+    assert.equal(initMcp.status, 200);
+    const sid = initMcp.headers.get('mcp-session-id');
+
+    const listTools = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, sid);
+    assert.equal(listTools.status, 200);
+
+    const callRepos = await mcpPost(
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_repos', arguments: {} } },
+      sid,
+    );
+    assert.equal(callRepos.status, 200);
+
+    const warmTel = getMcpTelemetry();
+    assert.ok(warmTel.lastMcpActivityAt);
+    assert.equal(warmTel.lastMcpMethod, 'tools/call');
+    assert.equal(warmTel.lastMcpToolName, 'list_repos');
+    assert.equal(warmTel.totalMcpCalls, 3);
+    assert.equal(warmTel.connectorWarm, true);
+
+    const mcpEvents = bridgeEvents.getRecent(20).filter((e) => e.type === 'mcp_activity');
+    assert.equal(mcpEvents.length, 3);
+    assert.deepEqual(
+      mcpEvents.map((e) => ({ method: e.data.method, toolName: e.data.toolName })),
+      [
+        { method: 'initialize', toolName: null },
+        { method: 'tools/list', toolName: null },
+        { method: 'tools/call', toolName: 'list_repos' },
+      ],
+    );
+
+    // 6. GET /mcp SSE stream increments activeSseStreams and exposes warm status via /bridge/status
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${base}/mcp`, {
+      method: 'GET',
+      headers: {
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${bearer}`,
+        'Mcp-Session-Id': sid,
+      },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    await reader.read(); // read initial : keepalive
+
+    const statusJson = await (
+      await fetch(`${base}/bridge/status`, {
+        headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      })
+    ).json();
+    assert.equal(statusJson.mcpTelemetry.activeSseStreams, 1);
+    assert.equal(statusJson.mcpTelemetry.connectorWarm, true);
+    assert.equal(statusJson.mcpTelemetry.lastMcpToolName, 'list_repos');
+    assert.equal(statusJson.mcpTelemetry.totalMcpCalls, 3);
+
+    sseAbort.abort();
+    await reader.cancel().catch(() => {});
+  } finally {
+    executor.shutdown();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('readLsBridge falls back to live primary ~/.gemini/antigravity/daemon/hub_*.json when default ls-bridge.json is missing or dead while preserving custom dataDir behavior', () => {
+  const tmp = makeTempDir('orch-daemon-fallback-');
+  const prevDataDir = process.env.AGY_ORCHESTRATOR_DATA_DIR;
+  try {
+    const defaultDataDir = path.join(tmp, 'default-data');
+    const customDataDir = path.join(tmp, 'custom-data');
+    const fakeHome = path.join(tmp, 'home');
+    const daemonDir = path.join(fakeHome, '.gemini', 'antigravity', 'daemon');
+    fs.mkdirSync(defaultDataDir, { recursive: true });
+    fs.mkdirSync(customDataDir, { recursive: true });
+    fs.mkdirSync(daemonDir, { recursive: true });
+    process.env.AGY_ORCHESTRATOR_DATA_DIR = defaultDataDir;
+
+    // 1. Custom dataDir still returns dead-PID bridge unchanged (exact existing contract)
+    fs.writeFileSync(
+      getLsBridgePath(customDataDir),
+      JSON.stringify({
+        lsAddress: '127.0.0.1:51234',
+        csrfToken: 'custom_dead_pid_tok',
+        projectId: 'proj_custom',
+        pid: 9999999,
+        updatedAt: '2026-12-25T10:00:00Z',
+      }),
+      'utf8',
+    );
+    const customRes = readLsBridge(customDataDir, { homeDir: fakeHome });
+    assert.equal(customRes?.lsAddress, '127.0.0.1:51234');
+    assert.equal(customRes?.csrfToken, 'custom_dead_pid_tok');
+
+    // 2. Write dead daemon hub + alive daemon hub (using process.pid) in fakeHome
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_55001.json'),
+      JSON.stringify({ pid: 9999998, httpPort: 55001, csrfToken: 'dead_daemon_tok' }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(daemonDir, 'hub_64612.json'),
+      JSON.stringify({ pid: process.pid, httpPort: 64612, csrfToken: 'live_primary_tok' }),
+      'utf8',
+    );
+
+    // 3. Default dataDir with missing ls-bridge.json falls back to live daemon hub
+    const missingRes = readLsBridge(defaultDataDir, { homeDir: fakeHome });
+    assert.equal(missingRes?.lsAddress, '127.0.0.1:64612');
+    assert.equal(missingRes?.csrfToken, 'live_primary_tok');
+    assert.equal(missingRes?.pid, process.pid);
+
+    // 4. Default dataDir with dead-PID ls-bridge.json also falls back to live daemon hub
+    fs.writeFileSync(
+      getLsBridgePath(defaultDataDir),
+      JSON.stringify({
+        lsAddress: '127.0.0.1:4400',
+        csrfToken: 'stale_cli_tok',
+        projectId: '',
+        pid: 9999997,
+        updatedAt: '2026-12-25T10:00:00Z',
+      }),
+      'utf8',
+    );
+    const deadDefaultRes = readLsBridge(defaultDataDir, { homeDir: fakeHome });
+    assert.equal(deadDefaultRes?.lsAddress, '127.0.0.1:64612');
+    assert.equal(deadDefaultRes?.csrfToken, 'live_primary_tok');
+
+    // 5. Default dataDir with alive-PID ls-bridge.json returns ls-bridge.json directly
+    fs.writeFileSync(
+      getLsBridgePath(defaultDataDir),
+      JSON.stringify({
+        lsAddress: '127.0.0.1:61234',
+        csrfToken: 'live_bridge_tok',
+        projectId: 'proj_live',
+        pid: process.pid,
+        updatedAt: '2026-12-25T11:00:00Z',
+      }),
+      'utf8',
+    );
+    const aliveDefaultRes = readLsBridge(defaultDataDir, { homeDir: fakeHome });
+    assert.equal(aliveDefaultRes?.lsAddress, '127.0.0.1:61234');
+    assert.equal(aliveDefaultRes?.csrfToken, 'live_bridge_tok');
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGY_ORCHESTRATOR_DATA_DIR;
+    else process.env.AGY_ORCHESTRATOR_DATA_DIR = prevDataDir;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

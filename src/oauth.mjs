@@ -7,7 +7,8 @@ import { stripBom } from './config.mjs';
 const CODE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_TOKEN_TTL_SEC = 30 * 24 * 3600;
 const REFRESH_TTL_MS = 90 * 24 * 3600 * 1000;
-const DEFAULT_REFRESH_GRACE_MS = 60 * 1000;
+export const DEFAULT_REFRESH_GRACE_MS = 10 * 60 * 1000;
+const MAX_REFRESH_CHAIN_HOPS = 8;
 const MAX_CLIENTS = 50;
 const MAX_ACCESS_TOKENS = 500;
 const MAX_REFRESH_TOKENS = 200;
@@ -437,16 +438,49 @@ export class OAuth2Server {
       }
 
       if (rec.rotatedRefreshToken) {
-        const activeNext = this.refreshTokens.get(rec.rotatedRefreshToken);
-        const inGrace = typeof rec.graceExpiresAt === 'number' && now <= rec.graceExpiresAt;
-        if (
-          inGrace &&
-          activeNext &&
-          !activeNext.rotatedRefreshToken &&
-          typeof activeNext.expiresAt === 'number' &&
-          activeNext.expiresAt >= now &&
-          activeNext.clientId === rec.clientId
-        ) {
+        const visited = new Set([rt]);
+        let currRec = rec;
+        let hops = 0;
+        let headToken = null;
+
+        while (currRec && currRec.rotatedRefreshToken) {
+          if (
+            hops >= MAX_REFRESH_CHAIN_HOPS ||
+            currRec.clientId !== rec.clientId ||
+            typeof currRec.expiresAt !== 'number' ||
+            currRec.expiresAt < now ||
+            typeof currRec.graceExpiresAt !== 'number' ||
+            now > currRec.graceExpiresAt
+          ) {
+            headToken = null;
+            break;
+          }
+          const nextToken = typeof currRec.rotatedRefreshToken === 'string' ? currRec.rotatedRefreshToken : '';
+          if (!nextToken || visited.has(nextToken)) {
+            headToken = null;
+            break;
+          }
+          visited.add(nextToken);
+          const nextRec = this.refreshTokens.get(nextToken);
+          hops += 1;
+          if (!nextRec) {
+            headToken = null;
+            break;
+          }
+          if (!nextRec.rotatedRefreshToken) {
+            if (
+              nextRec.clientId === rec.clientId &&
+              typeof nextRec.expiresAt === 'number' &&
+              nextRec.expiresAt >= now
+            ) {
+              headToken = nextToken;
+            }
+            break;
+          }
+          currRec = nextRec;
+        }
+
+        if (headToken) {
           const graceAccessToken = this._signAccessToken(rec.clientId, now);
           this._registerAccessToken(graceAccessToken, rec.clientId, now);
           this._persist(now);
@@ -456,7 +490,7 @@ export class OAuth2Server {
               access_token: graceAccessToken,
               token_type: 'Bearer',
               expires_in: this.tokenTtlSec,
-              refresh_token: rec.rotatedRefreshToken,
+              refresh_token: headToken,
               scope: 'mcp',
             },
           };

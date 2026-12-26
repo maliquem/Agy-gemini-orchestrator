@@ -24,15 +24,269 @@ const PROXY_FORBIDDEN_HEADERS = [
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
 const CHROME_EXT_ORIGIN_RE = /^(?:chrome-extension|edge-extension):\/\/[a-p0-9-]{16,64}$/i;
+const TAURI_ORIGIN_RE = /^(?:tauri:\/\/localhost|https?:\/\/tauri\.localhost)(?::\d+)?$/i;
+const SAFE_REMOTE_HOST_RE = /^[a-z0-9.\-:\[\]]+$/i;
 const SAFE_GIT_REF_RE = /^(?!-)(?!.*\.\.)(?!.*[\x00-\x1f\x7f ~^:?*\[\\])[^\s]+$/;
 const SMALL_HASH_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const PARTIAL_HASH_CHUNK_BYTES = 64 * 1024;
+const SSE_BACKPRESSURE_LIMIT_BYTES = 64 * 1024;
 const activeGitPipelines = new Set();
 const activeDriveBackups = new Set();
 const DRIVE_CANDIDATES_TTL_MS = 300_000;
 const REPOS_INFO_TTL_MS = 30_000;
 const driveCandidatesCache = { key: 'drive', ts: 0, value: [], inFlight: null, epoch: 0 };
 const reposInfoCache = { key: '', ts: 0, value: [], inFlight: null, epoch: 0 };
+
+export class BridgeEventHub {
+  constructor({ maxEvents = 120, maxSubscribers = 64, heartbeatMs = 15_000, getHeartbeatPayload = null } = {}) {
+    const parsedMaxEvents = Number(maxEvents);
+    this.maxEvents =
+      maxEvents !== undefined && maxEvents !== null && Number.isFinite(parsedMaxEvents)
+        ? Math.max(1, Math.floor(parsedMaxEvents))
+        : 120;
+
+    const parsedMaxSubs = Number(maxSubscribers);
+    this.maxSubscribers =
+      maxSubscribers !== undefined && maxSubscribers !== null && Number.isFinite(parsedMaxSubs) && parsedMaxSubs > 0
+        ? Math.max(1, Math.floor(parsedMaxSubs))
+        : 64;
+
+    const parsedHeartbeat = Number(heartbeatMs);
+    this.heartbeatMs =
+      heartbeatMs !== undefined && heartbeatMs !== null && Number.isFinite(parsedHeartbeat) && parsedHeartbeat >= 0
+        ? parsedHeartbeat === 0
+          ? 0
+          : Math.max(10, Math.floor(parsedHeartbeat))
+        : 15_000;
+
+    this._getHeartbeatPayload = typeof getHeartbeatPayload === 'function' ? getHeartbeatPayload : null;
+    this._buffer = new Array(this.maxEvents);
+    this._head = 0;
+    this._count = 0;
+    this._seq = 0;
+    this._subscribers = new Map(); // ServerResponse -> { cleanup, server }
+    this._heartbeatTimer = null;
+  }
+
+  get latestSeq() {
+    return this._seq;
+  }
+
+  get subscriberCount() {
+    return this._subscribers.size;
+  }
+
+  _stopHeartbeat() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+  }
+
+  _ensureHeartbeat() {
+    if (this._heartbeatTimer || this._subscribers.size === 0 || this.heartbeatMs <= 0) return;
+    this._heartbeatTimer = setInterval(() => {
+      if (this._subscribers.size === 0) {
+        this._stopHeartbeat();
+        return;
+      }
+      let pulse = {};
+      if (this._getHeartbeatPayload) {
+        try {
+          const raw = this._getHeartbeatPayload();
+          if (raw && typeof raw === 'object') pulse = raw;
+        } catch {
+          pulse = {};
+        }
+      }
+      const frame = `: keepalive\n\nevent: heartbeat\ndata: ${JSON.stringify({
+        seq: this._seq,
+        type: 'heartbeat',
+        ts: new Date().toISOString(),
+        data: pulse,
+      })}\n\n`;
+      for (const subRes of [...this._subscribers.keys()]) {
+        this._writeToSubscriber(subRes, frame);
+      }
+    }, this.heartbeatMs);
+    this._heartbeatTimer.unref?.();
+  }
+
+  _removeSubscriber(res, { endResponse = false, closingServer = false, server = null } = {}) {
+    const entry = this._subscribers.get(res);
+    if (entry) {
+      this._subscribers.delete(res);
+      try {
+        entry.cleanup();
+      } catch {
+        // non-fatal cleanup error
+      }
+    }
+    if (this._subscribers.size === 0) {
+      this._stopHeartbeat();
+    }
+    if (endResponse) {
+      const targetServer = server || entry?.server || null;
+      try {
+        if (!res.writableEnded && !res.destroyed) {
+          if (closingServer && targetServer) {
+            res.once?.('finish', () => {
+              setImmediate(() => {
+                if (!targetServer.listening) {
+                  targetServer.closeIdleConnections?.();
+                }
+              });
+            });
+          }
+          res.end();
+        }
+      } catch {
+        // socket already closed
+      }
+    }
+  }
+
+  _writeToSubscriber(res, frame) {
+    if (!res || res.writableEnded || res.destroyed) {
+      this._removeSubscriber(res, { endResponse: false });
+      return false;
+    }
+    if (res.writableNeedDrain && res.writableLength > SSE_BACKPRESSURE_LIMIT_BYTES) {
+      this._removeSubscriber(res, { endResponse: true });
+      return false;
+    }
+    try {
+      res.write(frame);
+      return true;
+    } catch {
+      this._removeSubscriber(res, { endResponse: true });
+      return false;
+    }
+  }
+
+  emit(type, data = {}, { ts = new Date().toISOString() } = {}) {
+    this._seq += 1;
+    const safeType = String(type ?? '').replace(/[\r\n]+/g, ' ').trim() || 'event';
+    const ev = {
+      seq: this._seq,
+      type: safeType,
+      ts: typeof ts === 'string' && ts ? ts : new Date().toISOString(),
+      data: data && typeof data === 'object' ? data : {},
+    };
+    this._buffer[this._head] = ev;
+    this._head = (this._head + 1) % this.maxEvents;
+    if (this._count < this.maxEvents) this._count += 1;
+
+    if (this._subscribers.size > 0) {
+      const frame = `id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`;
+      for (const subRes of [...this._subscribers.keys()]) {
+        this._writeToSubscriber(subRes, frame);
+      }
+    }
+    return ev;
+  }
+
+  getRecent(limit = 25) {
+    if (this._count === 0) return [];
+    const parsedLimit = Number(limit);
+    const n = Math.max(0, Math.min(this._count, Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : 25));
+    if (n === 0) return [];
+    const start = this._count < this.maxEvents ? 0 : this._head;
+    const offset = this._count - n;
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      out[i] = this._buffer[(start + offset + i) % this.maxEvents];
+    }
+    return out;
+  }
+
+  getEventsSince(sinceSeq = 0) {
+    if (this._count === 0) return [];
+    const parsed = Number(sinceSeq);
+    const since = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    if (since >= this._seq) return [];
+    const start = this._count < this.maxEvents ? 0 : this._head;
+    const oldestSeq = this._seq - this._count + 1;
+    const offset = Math.max(0, since - oldestSeq + 1);
+    const count = this._count - offset;
+    if (count <= 0) return [];
+    const out = new Array(count);
+    for (let i = 0; i < count; i++) {
+      out[i] = this._buffer[(start + offset + i) % this.maxEvents];
+    }
+    return out;
+  }
+
+  attachSubscriber(req, res, { sinceSeq = 0, replay = false, helloPayload = null, corsHeaders = {}, server = null } = {}) {
+    if (!res || res.writableEnded || res.destroyed) return;
+
+    while (this._subscribers.size >= this.maxSubscribers) {
+      const oldest = this._subscribers.keys().next().value;
+      if (!oldest) break;
+      this._removeSubscriber(oldest, { endResponse: true });
+    }
+
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        ...corsHeaders,
+      });
+      res.flushHeaders?.();
+    } catch {
+      return;
+    }
+
+    const onDisconnect = () => this._removeSubscriber(res, { endResponse: false });
+    const cleanup = () => {
+      req?.off?.('aborted', onDisconnect);
+      res?.off?.('close', onDisconnect);
+      res?.off?.('finish', onDisconnect);
+      res?.off?.('error', onDisconnect);
+    };
+
+    this._subscribers.set(res, { cleanup, server });
+    req?.on?.('aborted', onDisconnect);
+    res?.on?.('close', onDisconnect);
+    res?.on?.('finish', onDisconnect);
+    res?.on?.('error', onDisconnect);
+
+    const parsedSince = Number(sinceSeq);
+    const effectiveSince = Number.isFinite(parsedSince) && parsedSince > 0 ? Math.floor(parsedSince) : 0;
+    const missed = replay || effectiveSince > 0 ? this.getEventsSince(effectiveSince) : [];
+
+    const helloIdLine = missed.length > 0 ? '' : `id: ${this._seq}\n`;
+    const helloFrame = `${helloIdLine}event: bridge_hello\ndata: ${JSON.stringify({
+      seq: this._seq,
+      type: 'bridge_hello',
+      ts: new Date().toISOString(),
+      data: helloPayload && typeof helloPayload === 'object' ? helloPayload : {},
+    })}\n\n`;
+    if (!this._writeToSubscriber(res, helloFrame)) return;
+
+    if (missed.length > 0) {
+      for (const ev of missed) {
+        if (!this._subscribers.has(res)) return;
+        const frame = `id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`;
+        if (!this._writeToSubscriber(res, frame)) return;
+      }
+    }
+
+    if (this._subscribers.has(res)) {
+      this._ensureHeartbeat();
+    }
+  }
+
+  closeAll({ closingServer = false, server = null } = {}) {
+    this._stopHeartbeat();
+    for (const subRes of [...this._subscribers.keys()]) {
+      this._removeSubscriber(subRes, { endResponse: true, closingServer, server });
+    }
+    this._subscribers.clear();
+  }
+}
 
 export function invalidateReposInfoCache() {
   reposInfoCache.ts = 0;
@@ -168,7 +422,47 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   defaultPushRemote: 'origin',
   stallTimeoutSec: 35,
   backupScheduleMinutes: 0,
+  allowRemoteBridge: false,
+  remoteBridgeToken: '',
+  antigravityHubUrl: 'http://127.0.0.1:4400',
+  antigravityRemoteUrl: 'https://antigravity.google.com',
 });
+
+export function generateRemoteBridgeToken() {
+  return `agy_rt_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+export function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a ?? ''), 'utf8');
+  const bufB = Buffer.from(String(b ?? ''), 'utf8');
+  const hashA = crypto.createHash('sha256').update(bufA).digest();
+  const hashB = crypto.createHash('sha256').update(bufB).digest();
+  return crypto.timingSafeEqual(hashA, hashB) && bufA.length === bufB.length;
+}
+
+export function resolveEffectiveRemoteToken(bridgeConfig = null, config = null) {
+  const envToken = String(process.env.AGY_BRIDGE_REMOTE_TOKEN || '').trim();
+  if (envToken) return envToken;
+  const cfgToken = String(config?.remoteBridgeToken || '').trim();
+  if (cfgToken) return cfgToken;
+  return String(bridgeConfig?.remoteBridgeToken || '').trim();
+}
+
+export function sanitizeBridgeConfigForResponse(
+  bridgeConfig,
+  { isLoopback = false, client = '', effectiveToken = '' } = {},
+) {
+  const base = bridgeConfig && typeof bridgeConfig === 'object' ? { ...bridgeConfig } : { ...DEFAULT_BRIDGE_CONFIG };
+  const canExposeToken =
+    Boolean(isLoopback) &&
+    (client === 'agy-tauri-app' || client === 'agy-chrome-ext' || client === 'agy-local-test');
+  const configured = Boolean(String(effectiveToken || base.remoteBridgeToken || '').trim());
+  return {
+    ...base,
+    remoteBridgeToken: canExposeToken ? String(base.remoteBridgeToken || '') : '',
+    remoteBridgeTokenConfigured: configured,
+  };
+}
 
 export function isLoopbackRemote(addr) {
   const a = String(addr || '').trim();
@@ -187,16 +481,10 @@ function isInsideRoot(targetPath, rootPath) {
   return t.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
 }
 
-export function verifyBridgeAccess(req) {
-  if (!isLoopbackRemote(req.socket?.remoteAddress)) {
-    return {
-      ok: false,
-      status: 403,
-      code: 'NON_LOOPBACK_REMOTE',
-      message: 'Bridge API accepts loopback connections only.',
-    };
-  }
-
+export function verifyBridgeAccess(
+  req,
+  { bridgeConfig = null, config = null, pathname = '', searchParams = null } = {},
+) {
   for (const h of PROXY_FORBIDDEN_HEADERS) {
     if (Object.prototype.hasOwnProperty.call(req.headers || {}, h)) {
       return {
@@ -208,22 +496,96 @@ export function verifyBridgeAccess(req) {
     }
   }
 
+  const isLoopback = isLoopbackRemote(req.socket?.remoteAddress);
+  const allowRemote = Boolean(bridgeConfig?.allowRemoteBridge || config?.allowRemoteBridge);
+  const expectedToken = resolveEffectiveRemoteToken(bridgeConfig, config);
+  const reqPath = pathname || String(req.url || '').split('?')[0];
+  const isSseEventsGet = req.method === 'GET' && reqPath === '/bridge/events';
+
+  const headerToken = String(req.headers?.['x-agy-bridge-token'] || '').trim();
+  let queryToken = '';
+  if (isSseEventsGet) {
+    if (searchParams && typeof searchParams.get === 'function') {
+      queryToken = String(searchParams.get('token') || '').trim();
+    } else {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      if (qIdx !== -1) {
+        try {
+          queryToken = String(new URLSearchParams(rawUrl.slice(qIdx + 1)).get('token') || '').trim();
+        } catch {
+          queryToken = '';
+        }
+      }
+    }
+  }
+  const providedToken = headerToken || (isSseEventsGet ? queryToken : '');
+  const hasValidRemoteToken = Boolean(
+    allowRemote && expectedToken && providedToken && timingSafeEqualStr(providedToken, expectedToken),
+  );
+
+  const hasOriginHeader = Object.prototype.hasOwnProperty.call(req.headers || {}, 'origin');
+  const origin = hasOriginHeader ? String(req.headers.origin || '').trim() : '';
+  const isAllowedOrigin = hasOriginHeader && (CHROME_EXT_ORIGIN_RE.test(origin) || TAURI_ORIGIN_RE.test(origin));
+
+  if (!isLoopback) {
+    if (!allowRemote || !expectedToken) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'NON_LOOPBACK_REMOTE',
+        message: 'Bridge API accepts loopback connections only.',
+      };
+    }
+    if (req.method === 'OPTIONS') {
+      if (hasOriginHeader && !isAllowedOrigin) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'INVALID_ORIGIN',
+          message: 'Web/non-extension Origin is forbidden on Bridge API.',
+        };
+      }
+      if (!hasOriginHeader) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'INVALID_BRIDGE_TOKEN',
+          message: 'Remote Bridge API preflight requires an allowed extension or Tauri Origin.',
+        };
+      }
+    } else if (!hasValidRemoteToken) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'INVALID_BRIDGE_TOKEN',
+        message: 'Remote Bridge API requires a valid X-Agy-Bridge-Token.',
+      };
+    }
+  }
+
   const host = String(req.headers?.host || '').trim();
-  if (!LOOPBACK_HOST_RE.test(host)) {
+  if (isLoopback && !hasValidRemoteToken) {
+    if (!LOOPBACK_HOST_RE.test(host)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'INVALID_HOST',
+        message: 'Host header must be a loopback address (127.0.0.1, localhost, or [::1]).',
+      };
+    }
+  } else if (!host || !SAFE_REMOTE_HOST_RE.test(host)) {
     return {
       ok: false,
       status: 403,
       code: 'INVALID_HOST',
-      message: 'Host header must be a loopback address (127.0.0.1, localhost, or [::1]).',
+      message: 'Host header contains invalid characters for remote Bridge API.',
     };
   }
 
-  const hasOriginHeader = Object.prototype.hasOwnProperty.call(req.headers || {}, 'origin');
-  const origin = hasOriginHeader ? String(req.headers.origin || '').trim() : '';
   const corsHeaders = {};
-
   if (hasOriginHeader) {
-    if (!CHROME_EXT_ORIGIN_RE.test(origin)) {
+    if (!isAllowedOrigin) {
       return {
         ok: false,
         status: 403,
@@ -234,36 +596,57 @@ export function verifyBridgeAccess(req) {
     corsHeaders['Access-Control-Allow-Origin'] = origin;
     corsHeaders['Vary'] = 'Origin';
     corsHeaders['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
-    corsHeaders['Access-Control-Allow-Headers'] = 'Content-Type, X-Agy-Bridge-Client, X-Agy-Bridge-Token';
+    corsHeaders['Access-Control-Allow-Headers'] =
+      'Content-Type, X-Agy-Bridge-Client, X-Agy-Bridge-Token, Last-Event-ID';
     corsHeaders['Access-Control-Allow-Private-Network'] = 'true';
   }
 
   if (req.method === 'OPTIONS') {
-    return { ok: true, isPreflight: true, corsHeaders, origin, client: '' };
+    return {
+      ok: true,
+      isPreflight: true,
+      corsHeaders,
+      origin,
+      client: '',
+      isLoopback,
+      isRemoteAuthenticated: hasValidRemoteToken,
+    };
   }
 
   const client = String(req.headers?.['x-agy-bridge-client'] || '').trim();
   if (req.method === 'POST') {
-    if (client !== 'agy-chrome-ext') {
+    if (client !== 'agy-chrome-ext' && client !== 'agy-tauri-app') {
       return {
         ok: false,
         status: 403,
         code: 'MISSING_BRIDGE_CLIENT',
-        message: 'POST /bridge/* requires X-Agy-Bridge-Client: agy-chrome-ext.',
+        message: 'POST /bridge/* requires X-Agy-Bridge-Client: agy-chrome-ext or agy-tauri-app.',
       };
     }
   } else if (!hasOriginHeader) {
-    if (client !== 'agy-chrome-ext' && client !== 'agy-local-test') {
+    const allowedGetClient =
+      client === 'agy-chrome-ext' || client === 'agy-tauri-app' || client === 'agy-local-test';
+    const allowedRemoteEventSource = isSseEventsGet && hasValidRemoteToken && !client;
+    if (!allowedGetClient && !allowedRemoteEventSource) {
       return {
         ok: false,
         status: 403,
         code: 'MISSING_BRIDGE_CLIENT',
-        message: 'Requests without Origin require X-Agy-Bridge-Client: agy-chrome-ext or agy-local-test.',
+        message:
+          'Requests without Origin require X-Agy-Bridge-Client: agy-chrome-ext, agy-tauri-app, or agy-local-test.',
       };
     }
   }
 
-  return { ok: true, isPreflight: false, corsHeaders, origin, client };
+  return {
+    ok: true,
+    isPreflight: false,
+    corsHeaders,
+    origin,
+    client,
+    isLoopback,
+    isRemoteAuthenticated: hasValidRemoteToken,
+  };
 }
 
 function buildDriveCandidatePaths(extraHomeDir = os.homedir()) {
@@ -432,6 +815,39 @@ export function normalizeBridgeConfig(raw = {}, base = DEFAULT_BRIDGE_CONFIG) {
     ? Math.max(0, Math.min(1440, Math.round(rawSchedule)))
     : 0;
 
+  const normalizeHttpUrl = (val, fallback) => {
+    const trimmed = String(val ?? '').trim();
+    if (!trimmed) return fallback;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // invalid URL -> fallback
+    }
+    return fallback;
+  };
+
+  const allowRemoteBridge =
+    raw.allowRemoteBridge !== undefined ? Boolean(raw.allowRemoteBridge) : Boolean(merged.allowRemoteBridge);
+
+  const remoteBridgeToken = (
+    raw.remoteBridgeToken !== undefined
+      ? String(raw.remoteBridgeToken ?? '').trim()
+      : String(merged.remoteBridgeToken ?? '').trim()
+  ).slice(0, 256);
+
+  const antigravityHubUrl = normalizeHttpUrl(
+    raw.antigravityHubUrl !== undefined ? raw.antigravityHubUrl : merged.antigravityHubUrl,
+    DEFAULT_BRIDGE_CONFIG.antigravityHubUrl,
+  );
+
+  const antigravityRemoteUrl = normalizeHttpUrl(
+    raw.antigravityRemoteUrl !== undefined ? raw.antigravityRemoteUrl : merged.antigravityRemoteUrl,
+    DEFAULT_BRIDGE_CONFIG.antigravityRemoteUrl,
+  );
+
   return {
     driveBackupRoot,
     artifactExtensions: normalizeExtList(raw.artifactExtensions, merged.artifactExtensions),
@@ -440,6 +856,10 @@ export function normalizeBridgeConfig(raw = {}, base = DEFAULT_BRIDGE_CONFIG) {
     defaultPushRemote,
     stallTimeoutSec,
     backupScheduleMinutes,
+    allowRemoteBridge,
+    remoteBridgeToken,
+    antigravityHubUrl,
+    antigravityRemoteUrl,
   };
 }
 
@@ -456,7 +876,21 @@ export function loadBridgeConfig(dataDir) {
 export function saveBridgeConfig(dataDir, patch) {
   const current = loadBridgeConfig(dataDir);
   const next = normalizeBridgeConfig(patch, current);
-  writeJsonAtomic(getBridgeConfigPath(dataDir), next);
+  const envToken = String(process.env.AGY_BRIDGE_REMOTE_TOKEN || '').trim();
+  if (patch?.rotateRemoteBridgeToken === true) {
+    next.remoteBridgeToken = generateRemoteBridgeToken();
+  } else if (next.allowRemoteBridge === true && !next.remoteBridgeToken) {
+    if (current.remoteBridgeToken) {
+      next.remoteBridgeToken = current.remoteBridgeToken;
+    } else if (!envToken) {
+      next.remoteBridgeToken = generateRemoteBridgeToken();
+    }
+  }
+  writeJsonAtomic(
+    getBridgeConfigPath(dataDir),
+    next,
+    next.remoteBridgeToken ? { mode: 0o600 } : undefined,
+  );
   return next;
 }
 
@@ -1378,9 +1812,24 @@ export async function runBridgeDriveBackup(input = {}, { config, store }) {
 export async function handleBridgeRequest(
   req,
   res,
-  { pathname, searchParams = null, config, store, executor, readBody, sendJson, listReposFn, detectDriveFn },
+  {
+    pathname,
+    searchParams = null,
+    config,
+    store,
+    executor,
+    readBody,
+    sendJson,
+    listReposFn,
+    detectDriveFn,
+    bridgeEvents = null,
+    getMcpTelemetry = null,
+    server = null,
+  },
 ) {
-  const access = verifyBridgeAccess(req);
+  const bridgeConfig = loadBridgeConfig(store.dataDir);
+  const effectiveRemoteToken = resolveEffectiveRemoteToken(bridgeConfig, config);
+  const access = verifyBridgeAccess(req, { bridgeConfig, config, pathname, searchParams });
   if (!access.ok) {
     return sendJson(res, access.status, { ok: false, code: access.code, message: access.message });
   }
@@ -1394,7 +1843,116 @@ export async function handleBridgeRequest(
     return res.end();
   }
 
-  const respond = (status, data) => sendJson(res, status, data, access.corsHeaders);
+  const respond = (status, data, extraHeaders = {}) =>
+    sendJson(res, status, data, { ...access.corsHeaders, ...extraHeaders });
+
+  const sanitizeConfig = (cfg) =>
+    sanitizeBridgeConfigForResponse(cfg, {
+      isLoopback: access.isLoopback,
+      client: access.client,
+      effectiveToken: resolveEffectiveRemoteToken(cfg, config),
+    });
+
+  const readMcpTelemetry = () => {
+    const fallback = {
+      lastMcpActivityAt: null,
+      lastMcpMethod: null,
+      lastMcpToolName: null,
+      totalMcpCalls: 0,
+      activeSseStreams: 0,
+      connectorWarm: false,
+    };
+    if (typeof getMcpTelemetry !== 'function') return fallback;
+    try {
+      const raw = getMcpTelemetry();
+      return raw && typeof raw === 'object' ? { ...fallback, ...raw } : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  if (req.method === 'GET' && pathname === '/bridge/events') {
+    if (server && server.listening === false) {
+      return respond(
+        503,
+        { ok: false, code: 'SERVER_CLOSING', message: 'Server is shutting down.' },
+        { Connection: 'close' },
+      );
+    }
+
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+
+    const rawSinceParam = queryParams.get('since');
+    const rawLastEventId = req.headers?.['last-event-id'];
+    const rawSince =
+      rawSinceParam !== null && String(rawSinceParam).trim() !== ''
+        ? String(rawSinceParam).trim()
+        : rawLastEventId !== undefined && String(rawLastEventId).trim() !== ''
+          ? String(rawLastEventId).trim()
+          : '';
+    const hasSince = rawSince !== '' && /^\d+$/.test(rawSince);
+    const sinceSeq = hasSince ? Math.max(0, Number.parseInt(rawSince, 10) || 0) : 0;
+
+    const accept = String(req.headers?.accept || '').trim();
+    const forceStream = queryParams.get('stream') === '1';
+    const rejectsEventStream = /\btext\/event-stream(?:[^,]*);\s*q=0(?:\.0+)?(?:\s*[,;]|$)/i.test(accept);
+    const acceptsEventStream = /\btext\/event-stream\b(?![^,]*;\s*q=0(?:\.0+)?(?:\s*[,;]|$))/i.test(accept);
+    const acceptsJson = /\bapplication\/json\b(?![^,]*;\s*q=0(?:\.0+)?(?:\s*[,;]|$))/i.test(accept);
+    const acceptsWildcard = /\*\/\*(?![^,]*;\s*q=0(?:\.0+)?(?:\s*[,;]|$))/.test(accept);
+
+    if (rejectsEventStream && (forceStream || !acceptsJson)) {
+      return respond(406, {
+        ok: false,
+        code: 'NOT_ACCEPTABLE',
+        message: 'Accept header rejects text/event-stream.',
+      });
+    }
+
+    if (!forceStream && acceptsJson && !acceptsEventStream && !acceptsWildcard) {
+      return respond(200, {
+        ok: true,
+        latestEventSeq: bridgeEvents ? bridgeEvents.latestSeq : 0,
+        events: bridgeEvents
+          ? hasSince
+            ? bridgeEvents.getEventsSince(sinceSeq)
+            : bridgeEvents.getRecent(50)
+          : [],
+      });
+    }
+
+    if (!bridgeEvents) {
+      return respond(503, {
+        ok: false,
+        code: 'EVENT_HUB_UNAVAILABLE',
+        message: 'Bridge event stream is unavailable.',
+      });
+    }
+
+    store.reloadIfChanged();
+    const activeCyclesCount = store.listCycles(30).filter((c) => !TERMINAL_STATUSES.has(c.status)).length;
+    const helloPayload = {
+      bridgeVersion: BRIDGE_VERSION,
+      now: new Date().toISOString(),
+      activeCyclesCount,
+      lsConnected: executor.hasConversationService(),
+      mcpTelemetry: readMcpTelemetry(),
+      latestEventSeq: bridgeEvents.latestSeq,
+    };
+
+    bridgeEvents.attachSubscriber(req, res, {
+      sinceSeq,
+      replay: hasSince,
+      corsHeaders: access.corsHeaders,
+      server,
+      helloPayload,
+    });
+    return;
+  }
 
   if (req.method === 'GET' && pathname === '/bridge/status') {
     store.reloadIfChanged();
@@ -1503,20 +2061,39 @@ export async function handleBridgeRequest(
         activeRuns: executor.activeRuns.size,
         autoAnalise: Boolean(config.autoAnalise),
       },
+      antigravity: {
+        lsConnected,
+        execBackend: lsConnected ? 'conversation' : 'cli',
+        hubUrl: bridgeConfig.antigravityHubUrl,
+        remoteUrl: bridgeConfig.antigravityRemoteUrl,
+      },
+      mcpTelemetry: readMcpTelemetry(),
+      latestEventSeq: bridgeEvents ? bridgeEvents.latestSeq : 0,
+      recentEvents: isLight ? [] : bridgeEvents ? bridgeEvents.getRecent(25) : [],
       repos,
       activeCycles,
       recentCycles,
       recentTerminalCycles,
       driveCandidates,
-      bridgeConfig: loadBridgeConfig(store.dataDir),
+      bridgeConfig: sanitizeBridgeConfigForResponse(bridgeConfig, {
+        isLoopback: access.isLoopback,
+        client: access.client,
+        effectiveToken: effectiveRemoteToken,
+      }),
     });
   }
 
   if (req.method === 'GET' && pathname === '/bridge/config') {
-    return respond(200, { ok: true, config: loadBridgeConfig(store.dataDir) });
+    return respond(200, { ok: true, config: sanitizeConfig(bridgeConfig) });
   }
 
-  if (req.method === 'POST' && (pathname === '/bridge/config' || pathname === '/bridge/git-pipeline' || pathname === '/bridge/drive-backup')) {
+  if (
+    req.method === 'POST' &&
+    (pathname === '/bridge/config' ||
+      pathname === '/bridge/git-pipeline' ||
+      pathname === '/bridge/drive-backup' ||
+      pathname === '/bridge/cycle-control')
+  ) {
     const raw = await readBody(req);
     let body = {};
     if (raw && raw.trim()) {
@@ -1531,21 +2108,118 @@ export async function handleBridgeRequest(
     }
 
     if (pathname === '/bridge/config') {
-      const saved = saveBridgeConfig(store.dataDir, body);
-      return respond(200, { ok: true, config: saved });
+      const effectivePatch = access.isLoopback
+        ? body
+        : (() => {
+            const {
+              allowRemoteBridge: _a,
+              remoteBridgeToken: _t,
+              rotateRemoteBridgeToken: _r,
+              ...rest
+            } = body;
+            return rest;
+          })();
+      const saved = saveBridgeConfig(store.dataDir, effectivePatch);
+      return respond(200, { ok: true, config: sanitizeConfig(saved) });
+    }
+    if (pathname === '/bridge/cycle-control') {
+      const cycleId = String(body.cycleId ?? body.cycle_id ?? '').trim();
+      const action = String(body.action || '').trim().toLowerCase();
+      if (!cycleId) {
+        return respond(400, { ok: false, code: 'INVALID_CYCLE_ID', message: 'cycleId is required.' });
+      }
+      if (!['pause', 'resume', 'stop'].includes(action)) {
+        return respond(400, {
+          ok: false,
+          code: 'INVALID_ACTION',
+          message: 'action must be one of: pause, resume, stop.',
+        });
+      }
+      const ctrl = executor.applyControl(cycleId, action);
+      if (!ctrl?.ok) {
+        const status = /not found/i.test(ctrl?.error || '') ? 404 : 409;
+        return respond(status, {
+          ok: false,
+          code: 'CYCLE_CONTROL_FAILED',
+          message: ctrl?.error || 'Control action failed.',
+        });
+      }
+      const cycle = store.getCycle(cycleId);
+      bridgeEvents?.emit('pipeline_event', {
+        pipeline: 'cycle_control',
+        phase: 'success',
+        cycleId,
+        action,
+        status: cycle?.status || ctrl.status || null,
+      });
+      if ((action === 'pause' || action === 'resume') && cycle?.status === 'executing') {
+        bridgeEvents?.emit('cycle_updated', {
+          cycleId,
+          title: cycle.title,
+          repoName: cycle.repoName,
+          repoPath: cycle.repo,
+          status: cycle.status,
+          pauseRequested: action === 'pause',
+          action: action === 'pause' ? 'pause_requested' : 'pause_cleared',
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      return respond(200, { ok: true, action, cycleId, result: ctrl, cycle });
     }
     if (pathname === '/bridge/git-pipeline') {
+      bridgeEvents?.emit('pipeline_event', {
+        pipeline: 'git',
+        phase: 'start',
+        repo: String(body.repo || ''),
+      });
       const result = await runBridgeGitPipeline(body, { config, store, executor });
+      bridgeEvents?.emit('pipeline_event', {
+        pipeline: 'git',
+        phase: result.body?.ok ? 'success' : 'error',
+        statusCode: result.statusCode,
+        code: result.body?.code || null,
+        repo: result.body?.repoName || String(body.repo || ''),
+        ...(result.body?.ok
+          ? {
+              ...(result.body.branch !== undefined ? { branch: result.body.branch } : {}),
+              ...(result.body.headSha !== undefined ? { headSha: result.body.headSha } : {}),
+            }
+          : { message: result.body?.message }),
+      });
       return respond(result.statusCode, result.body);
     }
     if (pathname === '/bridge/drive-backup') {
+      bridgeEvents?.emit('pipeline_event', {
+        pipeline: 'drive_backup',
+        phase: 'start',
+        repo: String(body.repo || ''),
+      });
       const result = await runBridgeDriveBackup(body, { config, store });
+      bridgeEvents?.emit('pipeline_event', {
+        pipeline: 'drive_backup',
+        phase: result.body?.ok ? 'success' : 'error',
+        statusCode: result.statusCode,
+        code: result.body?.code || null,
+        repo: result.body?.repoName || String(body.repo || ''),
+        ...(result.body?.ok
+          ? {
+              ...(result.body.copiedCount !== undefined ? { copiedCount: result.body.copiedCount } : {}),
+            }
+          : { message: result.body?.message }),
+      });
       return respond(result.statusCode, result.body);
     }
   }
 
   if (pathname.startsWith('/bridge/')) {
-    const knownRoutes = new Set(['/bridge/status', '/bridge/config', '/bridge/git-pipeline', '/bridge/drive-backup']);
+    const knownRoutes = new Set([
+      '/bridge/status',
+      '/bridge/config',
+      '/bridge/git-pipeline',
+      '/bridge/drive-backup',
+      '/bridge/events',
+      '/bridge/cycle-control',
+    ]);
     if (knownRoutes.has(pathname)) {
       return respond(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed for ${pathname}.` });
     }

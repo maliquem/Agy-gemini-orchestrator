@@ -76,7 +76,36 @@ Na inicialização, o servidor exibe o endpoint MCP e o **Pairing Code** (`XXXX-
 
 ```powershell
 npm test
+npm run desktop:test
 ```
+
+## AGY Desktop (`desktop/`)
+
+Aplicativo nativo Windows (Tauri v2 + WebView2) que unifica o **Carbon Loop**, o **Antigravity** e o **AGY Toolkit** em um único workspace 24/7 com anti-throttling.
+
+### Como iniciar ou compilar
+
+```powershell
+# Compilar binário release (gera desktop/src-tauri/target/release/agy-desktop.exe)
+npm run desktop:build
+
+# Iniciar em modo release
+npm run desktop:run
+```
+
+Você também pode abrir diretamente `desktop/src-tauri/target/release/agy-desktop.exe` após o build.
+
+### Recursos integrados
+
+- **Login Google Persistente (WebView2 compartilhado):** todas as abas Gemini e Antigravity Remoto compartilham um único perfil em `%LOCALAPPDATA%\AGYDesktop\webview2-profile`, mantendo sessões autenticadas com `--disable-background-timer-throttling` e hibernação manual de abas para economizar RAM.
+- **Central AGY Fixa & Feed ao Vivo:** dock redimensionável à esquerda com cartões interativos de decisão (responda direto no dock sem alternar de aba), filtro por **Decisões / Ciclos / Sistema**, chamadas MCP em tempo real, controles de ciclo e composer com menção `@Agy`.
+- **Antigravity Hub em 3 Camadas com Sessões Reais:** conecta-se às sessões existentes do usuário em `~/.gemini/antigravity` via proxy autenticado do daemon/LS ao vivo (com fallback standalone `agy --hub --app_data_dir=antigravity`), mantendo histórico e trajetórias reais sem sobrescrever o bridge local.
+- **Host Nativo ao Vivo do AGY Toolkit (`127.0.0.1:4878`):** serve o painel web do **AGY Toolkit** diretamente em loopback com RPC `monitor_snapshot` protegido por CSRF por boot e telemetria real da máquina, fila e Carbon Loop (sem dados demonstrativos).
+- **Modo Tela Dividida Dual-Stage:** organize duas abas lado a lado (Centro e Direita) com o botão **Dividir**, troca rápida em 1 clique (**Inverter painéis**) e divisor arrastável entre os painéis.
+- **Menu Consolidado de Conversas Gemini & Abas Arrastáveis:** botão único de conversas Gemini na barra superior com auto-nomeação pelo DOM, renomeação personalizada com restauração imediata, associação por repositório e reordenação por arrastar e soltar nas abas e na lista de conversas.
+- **Instalador Inteligente de Plugins de Terceiros:** o modal **Plugins** instala, atualiza e remove repositórios GitHub ou pastas locais em `~/.gemini/config/plugins/`, roteando automaticamente hooks, MCP, skills, cápsula superior e painéis web.
+- **Cápsula Usage Monitor na Barra Superior:** exibe `tokens/s`, cota `5h` e cota `Semanal` em tempo real com alertas automáticos de cota e acesso em 1 clique ao painel web (ou instalação em 1 clique quando ausente).
+- **Modo Multi-PC Remoto:** no modal **Host**, alterne entre **Local 24/7** e **PC Remoto** apontando para a URL do servidor remoto (requer `"allowRemoteBridge": true` no servidor e autenticação via cabeçalho `X-Agy-Bridge-Token`).
 
 ## AGY Carbon Bridge (Extensão Chrome + Esteira Contínua)
 

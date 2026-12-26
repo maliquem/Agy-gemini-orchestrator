@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Local shell capability for AGY Desktop main UI and local tool tabs.",
+  "local": true,
+  "windows": ["main"],
+  "webviews": ["main", "agy-*", "toolkit-*", "usage-*", "plugin-*"],
+  "permissions": [
+    "core:default",
+    "notification:default"
+  ]
+}

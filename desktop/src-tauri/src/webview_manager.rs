@@ -1,0 +1,661 @@
+use crate::telemetry::local_app_data_dir;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl};
+use url::Url;
+
+pub const TOP_BAR_HEIGHT: f64 = 48.0;
+pub const DEFAULT_DOCK_WIDTH: f64 = 388.0;
+pub const MIN_DOCK_WIDTH: f64 = 320.0;
+pub const MAX_DOCK_WIDTH: f64 = 520.0;
+pub const DEFAULT_SPLIT_RATIO: f64 = 0.54;
+pub const MIN_SPLIT_RATIO: f64 = 0.28;
+pub const MAX_SPLIT_RATIO: f64 = 0.72;
+pub const SPLIT_GAP_WIDTH: f64 = 4.0;
+pub const PARK_POS_X: f64 = -20_000.0;
+pub const PARK_SIZE_W: f64 = 960.0;
+pub const PARK_SIZE_H: f64 = 700.0;
+
+#[cfg(target_os = "windows")]
+pub const ANTI_THROTTLE_BROWSER_ARGS: &str =
+    "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
+const GEMINI_DOM_BRIDGE_SOURCE: &str = include_str!("../../shared/gemini_dom_bridge.js");
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabKind {
+    Gemini,
+    AgyHub,
+    AgyRemote,
+    AgyToolkit,
+    UsagePanel,
+    PluginPanel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TabStatus {
+    Idle,
+    Streaming,
+    WaitingDecision,
+    Complete,
+    Error,
+    Hibernated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionOption {
+    pub index: usize,
+    pub label: String,
+    pub kind: String,
+    pub checked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionCardPayload {
+    pub reason: String,
+    pub question_text: String,
+    pub multi_select: bool,
+    pub options: Vec<DecisionOption>,
+    pub has_free_text_input: bool,
+    pub free_text_placeholder: String,
+    pub submit_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionActuationRequest {
+    #[serde(default = "default_actuate_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub option_indices: Vec<usize>,
+    #[serde(default)]
+    pub option_labels: Vec<String>,
+    #[serde(default)]
+    pub free_text: String,
+    #[serde(default)]
+    pub prompt_text: String,
+    #[serde(default = "default_true")]
+    pub ensure_mention: bool,
+    #[serde(default = "default_true")]
+    pub force: bool,
+}
+
+fn default_actuate_mode() -> String {
+    "card_option".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TabEntry {
+    pub label: String,
+    pub kind: TabKind,
+    pub title: String,
+    #[serde(default)]
+    pub custom_title: bool,
+    #[serde(default)]
+    pub detected_title: Option<String>,
+    pub url: String,
+    pub chat_id: Option<String>,
+    pub bound_repo: Option<String>,
+    pub status: TabStatus,
+    pub hibernated: bool,
+    #[serde(default)]
+    pub user_typing_active: bool,
+    pub active_decision_card: Option<DecisionCardPayload>,
+    pub mentioned_cycle_ids: Vec<String>,
+    #[serde(default)]
+    pub mentioned_conversation_ids: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageBounds {
+    pub dock_width: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualStageBounds {
+    pub primary: StageBounds,
+    pub secondary: Option<StageBounds>,
+    pub splitter_x: Option<f64>,
+}
+
+pub fn clamp_dock_width(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return DEFAULT_DOCK_WIDTH;
+    }
+    raw.clamp(MIN_DOCK_WIDTH, MAX_DOCK_WIDTH)
+}
+
+pub fn clamp_split_ratio(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return DEFAULT_SPLIT_RATIO;
+    }
+    raw.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+}
+
+/// Compute exact logical coordinates for the right native child WebView stage.
+pub fn compute_stage_bounds(win_w: f64, win_h: f64, dock_width: f64) -> StageBounds {
+    let clamped_dock = clamp_dock_width(dock_width);
+    let stage_w = (win_w - clamped_dock).max(320.0);
+    let stage_h = (win_h - TOP_BAR_HEIGHT).max(240.0);
+    StageBounds {
+        dock_width: clamped_dock,
+        x: clamped_dock,
+        y: TOP_BAR_HEIGHT,
+        width: stage_w,
+        height: stage_h,
+    }
+}
+
+/// Compute exact logical coordinates for dual-stage split mode (Center primary + 4px gap + Right secondary).
+pub fn compute_dual_stage_bounds(
+    win_w: f64,
+    win_h: f64,
+    dock_width: f64,
+    split_enabled: bool,
+    split_ratio: f64,
+) -> DualStageBounds {
+    if !split_enabled {
+        return DualStageBounds {
+            primary: compute_stage_bounds(win_w, win_h, dock_width),
+            secondary: None,
+            splitter_x: None,
+        };
+    }
+    let clamped_dock = clamp_dock_width(dock_width);
+    let clamped_ratio = clamp_split_ratio(split_ratio);
+    let stage_total_w = (win_w - clamped_dock).max(320.0);
+    let stage_h = (win_h - TOP_BAR_HEIGHT).max(240.0);
+    let usable_w = (stage_total_w - SPLIT_GAP_WIDTH).max(240.0);
+    let min_pane = 180.0_f64.min(usable_w / 2.0);
+    let primary_w = (usable_w * clamped_ratio)
+        .round()
+        .clamp(min_pane, (usable_w - min_pane).max(min_pane));
+    let secondary_w = (usable_w - primary_w).max(min_pane);
+    let splitter_x = clamped_dock + primary_w;
+    DualStageBounds {
+        primary: StageBounds {
+            dock_width: clamped_dock,
+            x: clamped_dock,
+            y: TOP_BAR_HEIGHT,
+            width: primary_w,
+            height: stage_h,
+        },
+        secondary: Some(StageBounds {
+            dock_width: clamped_dock,
+            x: splitter_x + SPLIT_GAP_WIDTH,
+            y: TOP_BAR_HEIGHT,
+            width: secondary_w,
+            height: stage_h,
+        }),
+        splitter_x: Some(splitter_x),
+    }
+}
+
+/// Single persistent shared WebView2 profile directory so Google Login authenticates all Gemini + Remote tabs.
+pub fn shared_webview2_profile_dir() -> PathBuf {
+    local_app_data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AGYDesktop")
+        .join("webview2-profile")
+}
+
+/// Validate a child WebView URL (allowing https, local loopback http, or local html file:// URLs).
+pub fn validate_child_url(raw: &str, allow_file: bool) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL '{trimmed}': {e}"))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" => {
+            let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+            if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+                Ok(parsed)
+            } else {
+                Err("Non-loopback HTTP URLs are blocked; use HTTPS.".into())
+            }
+        }
+        "file" if allow_file => Ok(parsed),
+        other => Err(format!("Unsupported URL scheme '{other}' for child WebView.")),
+    }
+}
+
+/// Build the initialization script injected into every `gemini-*` child WebView.
+/// Wraps `desktop/shared/gemini_dom_bridge.js` with `__AGY_WEBVIEW_LABEL__` and `__AGY_DESKTOP_EMIT__`.
+pub fn build_gemini_init_script(label: &str) -> String {
+    let label_json = serde_json::to_string(label).unwrap_or_else(|_| "\"gemini\"".into());
+    format!(
+        r#"(function () {{
+  window.__AGY_WEBVIEW_LABEL__ = {label_json};
+  window.__AGY_DESKTOP_EMIT__ = function (eventName, payload) {{
+    try {{
+      var internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === 'function') {{
+        Promise.resolve(internals.invoke('gemini_dom_event', {{
+          label: window.__AGY_WEBVIEW_LABEL__,
+          event: String(eventName || ''),
+          payload: payload == null ? {{}} : payload
+        }})).catch(function () {{}});
+      }}
+    }} catch (_e) {{}}
+  }};
+}})();
+{GEMINI_DOM_BRIDGE_SOURCE}"#
+    )
+}
+
+fn current_main_dual_stage_bounds(
+    app: &AppHandle,
+    dock_width: f64,
+    split_enabled: bool,
+    split_ratio: f64,
+) -> Result<DualStageBounds, String> {
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let scale = main_win.scale_factor().unwrap_or(1.0).max(0.5);
+    let phys = main_win
+        .inner_size()
+        .map_err(|e| format!("Failed reading window size: {e}"))?;
+    let win_w = (phys.width as f64) / scale;
+    let win_h = (phys.height as f64) / scale;
+    Ok(compute_dual_stage_bounds(
+        win_w,
+        win_h,
+        dock_width,
+        split_enabled,
+        split_ratio,
+    ))
+}
+
+fn current_main_stage_bounds(app: &AppHandle, dock_width: f64) -> Result<StageBounds, String> {
+    Ok(current_main_dual_stage_bounds(app, dock_width, false, DEFAULT_SPLIT_RATIO)?.primary)
+}
+
+/// Park a live child WebView off-screen at a non-zero viewport size so DOM observers stay live.
+pub fn park_webview(app: &AppHandle, label: &str) {
+    if let Some(wv) = app.get_webview(label) {
+        let _ = wv.set_position(LogicalPosition::new(PARK_POS_X, TOP_BAR_HEIGHT));
+        let _ = wv.set_size(LogicalSize::new(PARK_SIZE_W, PARK_SIZE_H));
+    }
+}
+
+/// Position a live child WebView cleanly into the right stage rectangle.
+pub fn position_webview(app: &AppHandle, label: &str, bounds: StageBounds) {
+    if let Some(wv) = app.get_webview(label) {
+        let _ = wv.set_position(LogicalPosition::new(bounds.x, bounds.y));
+        let _ = wv.set_size(LogicalSize::new(bounds.width, bounds.height));
+    }
+}
+
+/// Build a loopback-scoped one-shot initialization script that seeds `agy_session_csrf_token` for local Antigravity Hub
+/// when `agy --hub` exposes its session token via `hub_<port>.json` instead of `#t=<bootstrapToken>` on stdout.
+/// Uses a `sessionStorage` once-guard so reloads/F5 never overwrite a fresher `/auth`-exchanged or refreshed token.
+pub fn build_hub_csrf_init_script(expected_origin: &str, csrf_token: &str) -> String {
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into());
+    let token_json = serde_json::to_string(csrf_token).unwrap_or_else(|_| "\"\"".into());
+    let expected_port = Url::parse(expected_origin)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .map(|p| p.to_string())
+        .unwrap_or_default();
+    let port_json = serde_json::to_string(&expected_port).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function () {{
+  try {{
+    if (!window.location) return;
+    var isLoopback = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+    var sameOrigin = window.location.origin === {origin_json} || (isLoopback && (!{port_json} || window.location.port === {port_json}));
+    if (!sameOrigin) return;
+    if (window.location.hash && window.location.hash.indexOf('t=') !== -1) return;
+    if (window.sessionStorage.getItem('__agy_hub_csrf_seeded') === '1') return;
+    window.sessionStorage.setItem('__agy_hub_csrf_seeded', '1');
+    window.localStorage.setItem('agy_session_csrf_token', {token_json});
+    if (window.__APP_CONFIG__ && !window.__APP_CONFIG__.csrfToken) {{
+      window.__APP_CONFIG__.csrfToken = {token_json};
+    }}
+  }} catch (_e) {{}}
+}})();"#
+    )
+}
+
+/// Open (or focus if already live) a native child WebView inside window `"main"`.
+/// MUST be called from an `async` command / non-UI thread on Windows to avoid WebView2 deadlocks.
+pub fn open_or_focus_child_webview(
+    app: &AppHandle,
+    label: &str,
+    kind: TabKind,
+    raw_url: &str,
+    dock_width: f64,
+    overlay_open: bool,
+    previous_active: Option<&str>,
+) -> Result<(), String> {
+    open_or_focus_child_webview_with_csrf(
+        app,
+        label,
+        kind,
+        raw_url,
+        dock_width,
+        overlay_open,
+        previous_active,
+        None,
+    )
+}
+
+/// Variant of `open_or_focus_child_webview` that also seeds an origin-scoped CSRF token for `TabKind::AgyHub`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_or_focus_child_webview_with_csrf(
+    app: &AppHandle,
+    label: &str,
+    kind: TabKind,
+    raw_url: &str,
+    dock_width: f64,
+    overlay_open: bool,
+    previous_active: Option<&str>,
+    hub_csrf_token: Option<&str>,
+) -> Result<(), String> {
+    let bounds = current_main_stage_bounds(app, dock_width)?;
+    if let Some(prev) = previous_active {
+        if prev != label {
+            park_webview(app, prev);
+        }
+    }
+    open_or_focus_child_webview_in_bounds(
+        app,
+        label,
+        kind,
+        raw_url,
+        bounds,
+        overlay_open,
+        hub_csrf_token,
+    )
+}
+
+/// Open or reuse a native child WebView positioned inside explicit `StageBounds` (supporting single or dual-stage split).
+/// Uses in-place `existing.navigate(parsed_url)` on origin transitions for `AgyHub` / `AgyToolkit` to avoid
+/// `existing.close()` + `add_child` duplicate-label races in WebView2.
+#[allow(clippy::too_many_arguments)]
+pub fn open_or_focus_child_webview_in_bounds(
+    app: &AppHandle,
+    label: &str,
+    kind: TabKind,
+    raw_url: &str,
+    bounds: StageBounds,
+    overlay_open: bool,
+    hub_csrf_token: Option<&str>,
+) -> Result<(), String> {
+    let allow_file = matches!(kind, TabKind::AgyToolkit | TabKind::PluginPanel);
+    let parsed_url = validate_child_url(raw_url, allow_file)?;
+    let expected_origin = parsed_url.origin().ascii_serialization();
+
+    if let Some(existing) = app.get_webview(label) {
+        if matches!(kind, TabKind::AgyHub | TabKind::AgyToolkit) {
+            let current_origin = existing
+                .url()
+                .ok()
+                .map(|u| u.origin().ascii_serialization());
+            let has_bootstrap_fragment = parsed_url
+                .fragment()
+                .map(|f| f.contains("t="))
+                .unwrap_or(false);
+            let origin_changed = current_origin
+                .as_deref()
+                .map(|o| o != expected_origin)
+                .unwrap_or(true);
+
+            if origin_changed || has_bootstrap_fragment {
+                let _ = existing.navigate(parsed_url.clone());
+            }
+            if kind == TabKind::AgyHub {
+                if let Some(token) = hub_csrf_token.filter(|t| !t.trim().is_empty()) {
+                    let origin_json =
+                        serde_json::to_string(&expected_origin).unwrap_or_else(|_| "\"\"".into());
+                    let token_json =
+                        serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+                    let refresh_js = format!(
+                        "(function(){{ try {{ if (window.location.origin === {origin_json} && window.localStorage.getItem('agy_session_csrf_token') !== {token_json}) {{ window.sessionStorage.setItem('__agy_hub_csrf_seeded', '1'); window.localStorage.setItem('agy_session_csrf_token', {token_json}); if (window.__APP_CONFIG__) window.__APP_CONFIG__.csrfToken = {token_json}; window.location.reload(); }} }} catch(_e) {{}} }})();"
+                    );
+                    let _ = existing.eval(&refresh_js);
+                    if origin_changed {
+                        let app_clone = app.clone();
+                        let label_owned = label.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            for delay_ms in [450u64, 1200u64] {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                                if let Some(wv) = app_clone.get_webview(&label_owned) {
+                                    let _ = wv.eval(&refresh_js);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        if overlay_open {
+            park_webview(app, label);
+        } else {
+            position_webview(app, label, bounds);
+        }
+        return Ok(());
+    }
+
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+
+    let profile_dir = shared_webview2_profile_dir();
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    // Keep native Edge WebView2 User-Agent completely unmodified (no `.user_agent(...)` call)
+    // so Google Sign-In (`accounts.google.com`) Sec-CH-UA Client Hints match seamlessly.
+    let mut builder = WebviewBuilder::new(label, WebviewUrl::External(parsed_url))
+        .data_directory(profile_dir);
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(ANTI_THROTTLE_BROWSER_ARGS);
+    }
+
+    if kind == TabKind::Gemini {
+        builder = builder.initialization_script(&build_gemini_init_script(label));
+    } else if kind == TabKind::AgyHub {
+        if let Some(token) = hub_csrf_token.filter(|t| !t.trim().is_empty()) {
+            builder =
+                builder.initialization_script(&build_hub_csrf_init_script(&expected_origin, token));
+        }
+    }
+
+    let (pos, size) = if overlay_open {
+        (
+            LogicalPosition::new(PARK_POS_X, TOP_BAR_HEIGHT),
+            LogicalSize::new(PARK_SIZE_W, PARK_SIZE_H),
+        )
+    } else {
+        (
+            LogicalPosition::new(bounds.x, bounds.y),
+            LogicalSize::new(bounds.width, bounds.height),
+        )
+    };
+
+    main_win
+        .add_child(builder, pos, size)
+        .map_err(|e| format!("Failed creating child WebView '{label}': {e}"))?;
+
+    Ok(())
+}
+
+/// Re-apply single or dual-stage geometry across all live child WebViews (resize, splitter drag, split toggle, or overlay).
+#[allow(clippy::too_many_arguments)]
+pub fn relayout_all_children(
+    app: &AppHandle,
+    all_tab_labels: &[String],
+    active_label: Option<&str>,
+    secondary_label: Option<&str>,
+    dock_width: f64,
+    split_enabled: bool,
+    split_ratio: f64,
+    overlay_open: bool,
+) {
+    let effective_split = split_enabled
+        && secondary_label.is_some()
+        && secondary_label != active_label;
+    let Ok(dual) =
+        current_main_dual_stage_bounds(app, dock_width, effective_split, split_ratio)
+    else {
+        return;
+    };
+    for label in all_tab_labels {
+        if !overlay_open && active_label == Some(label.as_str()) {
+            position_webview(app, label, dual.primary);
+        } else if !overlay_open
+            && effective_split
+            && secondary_label == Some(label.as_str())
+        {
+            if let Some(sec_bounds) = dual.secondary {
+                position_webview(app, label, sec_bounds);
+            } else {
+                park_webview(app, label);
+            }
+        } else {
+            park_webview(app, label);
+        }
+    }
+}
+
+/// Compute target StageBounds for opening a primary or secondary tab inside current layout.
+pub fn resolve_pane_bounds(
+    app: &AppHandle,
+    dock_width: f64,
+    split_enabled: bool,
+    split_ratio: f64,
+    is_secondary: bool,
+) -> Result<StageBounds, String> {
+    let dual = current_main_dual_stage_bounds(app, dock_width, split_enabled, split_ratio)?;
+    if is_secondary {
+        Ok(dual.secondary.unwrap_or(dual.primary))
+    } else {
+        Ok(dual.primary)
+    }
+}
+
+/// Hibernate or close a child WebView to reclaim 100% of its WebView2 renderer RAM.
+pub fn close_child_webview(app: &AppHandle, label: &str) {
+    if let Some(wv) = app.get_webview(label) {
+        let _ = wv.close();
+    }
+}
+
+/// Dispatch an actuation payload to `window.__AGY_GEMINI_BRIDGE__?.actuateDecision(...)` inside a live Gemini child WebView.
+pub fn eval_actuate_decision(
+    app: &AppHandle,
+    label: &str,
+    request: &DecisionActuationRequest,
+) -> Result<(), String> {
+    let wv = app
+        .get_webview(label)
+        .ok_or_else(|| format!("Gemini WebView '{label}' is not active (hibernated or closed)."))?;
+    let payload_json =
+        serde_json::to_string(request).map_err(|e| format!("Failed serializing request: {e}"))?;
+    let script = format!(
+        "(function(){{ try {{ var b = window.__AGY_GEMINI_BRIDGE__; if (b && typeof b.actuateDecision === 'function') {{ Promise.resolve(b.actuateDecision({payload_json})).catch(function(){{}}); }} }} catch(_e) {{}} }})();"
+    );
+    wv.eval(&script)
+        .map_err(|e| format!("Failed evaluating decision actuation in '{label}': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_stage_bounds_and_clamps_extremes() {
+        let b = compute_stage_bounds(1440.0, 900.0, 388.0);
+        assert_eq!(b.dock_width, 388.0);
+        assert_eq!(b.x, 388.0);
+        assert_eq!(b.y, 48.0);
+        assert_eq!(b.width, 1052.0);
+        assert_eq!(b.height, 852.0);
+
+        // Extreme narrow/wide dock clamps cleanly
+        let b_low = compute_stage_bounds(1366.0, 768.0, 100.0);
+        assert_eq!(b_low.dock_width, 320.0);
+        assert_eq!(b_low.width, 1046.0);
+
+        let b_high = compute_stage_bounds(1366.0, 768.0, 900.0);
+        assert_eq!(b_high.dock_width, 520.0);
+        assert_eq!(b_high.width, 846.0);
+
+        // Tiny window enforces minimum safe stage size
+        let b_tiny = compute_stage_bounds(500.0, 200.0, 388.0);
+        assert_eq!(b_tiny.width, 320.0);
+        assert_eq!(b_tiny.height, 240.0);
+    }
+
+    #[test]
+    fn builds_gemini_init_script_embedding_cycle1_bridge() {
+        let script = build_gemini_init_script("gemini-42");
+        assert!(script.contains("\"gemini-42\""));
+        assert!(script.contains("__AGY_DESKTOP_EMIT__"));
+        assert!(script.contains("gemini_dom_event"));
+        assert!(script.contains("__AGY_GEMINI_BRIDGE__"));
+        assert!(script.contains("@Agy Gemini Orchestrator"));
+    }
+
+    #[test]
+    fn validates_child_urls_and_blocks_unsafe_schemes() {
+        assert!(validate_child_url("https://gemini.google.com/app", false).is_ok());
+        assert!(validate_child_url("http://127.0.0.1:4400/#t=abc", false).is_ok());
+        assert!(validate_child_url("http://example.com/", false).is_err());
+        assert!(validate_child_url("javascript:alert(1)", false).is_err());
+        assert!(validate_child_url("file:///C:/monitor.html", false).is_err());
+        assert!(validate_child_url("file:///C:/monitor.html", true).is_ok());
+    }
+
+    #[test]
+    fn builds_origin_scoped_hub_csrf_init_script() {
+        let script = build_hub_csrf_init_script("http://127.0.0.1:4400", "tok-abc-123");
+        assert!(script.contains("\"http://127.0.0.1:4400\""));
+        assert!(script.contains("\"tok-abc-123\""));
+        assert!(script.contains("agy_session_csrf_token"));
+        assert!(script.contains("__agy_hub_csrf_seeded"));
+        assert!(script.contains("window.location.origin ==="));
+        assert!(script.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn computes_dual_stage_bounds_with_clamped_ratio_and_splitter() {
+        let single = compute_dual_stage_bounds(1366.0, 768.0, 388.0, false, 0.54);
+        assert_eq!(single.primary.x, 388.0);
+        assert_eq!(single.primary.width, 978.0);
+        assert!(single.secondary.is_none());
+        assert!(single.splitter_x.is_none());
+
+        let dual = compute_dual_stage_bounds(1366.0, 768.0, 388.0, true, 0.54);
+        let sec = dual.secondary.expect("secondary bounds");
+        let sx = dual.splitter_x.expect("splitter_x");
+        assert_eq!(dual.primary.x, 388.0);
+        assert_eq!(sx, dual.primary.x + dual.primary.width);
+        assert_eq!(sec.x, sx + SPLIT_GAP_WIDTH);
+        assert_eq!(
+            dual.primary.width + SPLIT_GAP_WIDTH + sec.width,
+            1366.0 - 388.0
+        );
+
+        // Ratio clamps cleanly to 0.28..=0.72
+        assert_eq!(clamp_split_ratio(0.05), MIN_SPLIT_RATIO);
+        assert_eq!(clamp_split_ratio(0.95), MAX_SPLIT_RATIO);
+        assert_eq!(clamp_split_ratio(f64::NAN), DEFAULT_SPLIT_RATIO);
+    }
+}

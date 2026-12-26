@@ -27,13 +27,17 @@ import { OrchestratorStore } from '../src/store.mjs';
 import { LoopExecutor } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import {
+  BridgeEventHub,
   detectDriveCandidates,
   detectDriveCandidatesAsync,
+  generateRemoteBridgeToken,
   getCachedReposInfo,
   handleBridgeRequest,
   invalidateReposInfoCache,
+  loadBridgeConfig,
   resetBridgeStatusCaches,
   runBridgeDriveBackup,
+  saveBridgeConfig,
   verifyBridgeAccess,
 } from '../src/browser_bridge.mjs';
 
@@ -5026,5 +5030,1069 @@ test('19. 3-Layer User Decision Shield (DOM choice cards, multi-option classifie
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
     fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('20. Tauri client/origin auth, remote multi-PC X-Agy-Bridge-Token access control, and token redaction', async () => {
+  const tmp = makeTempDir('bridge-remote-auth-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repo);
+
+  const prevEnvTok = process.env.AGY_BRIDGE_REMOTE_TOKEN;
+  delete process.env.AGY_BRIDGE_REMOTE_TOKEN;
+
+  try {
+    // 1. Loopback Tauri origins and agy-tauri-app client
+    for (const origin of ['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost', 'http://tauri.localhost:1420']) {
+      const res = verifyBridgeAccess({
+        method: 'GET',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:4877', origin },
+      });
+      assert.equal(res.ok, true, `Expected Tauri origin allowed: ${origin}`);
+      assert.equal(res.corsHeaders['Access-Control-Allow-Origin'], origin);
+      assert.ok(res.corsHeaders['Access-Control-Allow-Headers'].includes('Last-Event-ID'));
+    }
+
+    // Null origin and web origin remain rejected
+    assert.equal(
+      verifyBridgeAccess({
+        method: 'GET',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:4877', origin: 'null', 'x-agy-bridge-client': 'agy-tauri-app' },
+      }).code,
+      'INVALID_ORIGIN',
+    );
+    assert.equal(
+      verifyBridgeAccess({
+        method: 'POST',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:4877', 'x-agy-bridge-client': 'agy-tauri-app' },
+      }).ok,
+      true,
+    );
+
+    // 2. saveBridgeConfig auto-mints 48-hex agy_rt_ token when enabling allowRemoteBridge
+    const generated = generateRemoteBridgeToken();
+    assert.match(generated, /^agy_rt_[0-9a-f]{48}$/);
+
+    const savedRemoteCfg = saveBridgeConfig(dataDir, { allowRemoteBridge: true });
+    assert.equal(savedRemoteCfg.allowRemoteBridge, true);
+    assert.match(savedRemoteCfg.remoteBridgeToken, /^agy_rt_[0-9a-f]{48}$/);
+    assert.equal(savedRemoteCfg.antigravityHubUrl, 'http://127.0.0.1:4400');
+    assert.equal(savedRemoteCfg.antigravityRemoteUrl, 'https://antigravity.google.com');
+
+    // Saving unrelated config field with empty remoteBridgeToken does not wipe/rotate existing token
+    const preserved = saveBridgeConfig(dataDir, { stallTimeoutSec: 50, remoteBridgeToken: '' });
+    assert.equal(preserved.remoteBridgeToken, savedRemoteCfg.remoteBridgeToken);
+
+    // Explicit rotateRemoteBridgeToken rotates cleanly
+    const rotated = saveBridgeConfig(dataDir, { rotateRemoteBridgeToken: true });
+    assert.notEqual(rotated.remoteBridgeToken, savedRemoteCfg.remoteBridgeToken);
+    const activeToken = rotated.remoteBridgeToken;
+
+    // 3. Remote non-loopback checks
+    const disabledCfg = { allowRemoteBridge: false, remoteBridgeToken: activeToken };
+    const disabledRes = verifyBridgeAccess(
+      {
+        method: 'GET',
+        url: '/bridge/status',
+        socket: { remoteAddress: '100.64.0.12' },
+        headers: {
+          host: 'desktop-pc.ts.net:4877',
+          'x-agy-bridge-client': 'agy-tauri-app',
+          'x-agy-bridge-token': activeToken,
+        },
+      },
+      { bridgeConfig: disabledCfg, pathname: '/bridge/status' },
+    );
+    assert.equal(disabledRes.ok, false);
+    assert.equal(disabledRes.status, 403);
+    assert.equal(disabledRes.code, 'NON_LOOPBACK_REMOTE');
+
+    // Mismatched token rejected with 403
+    const badTokRes = verifyBridgeAccess(
+      {
+        method: 'GET',
+        url: '/bridge/status',
+        socket: { remoteAddress: '100.64.0.12' },
+        headers: {
+          host: 'desktop-pc.ts.net:4877',
+          'x-agy-bridge-client': 'agy-tauri-app',
+          'x-agy-bridge-token': 'agy_rt_wrong_token',
+        },
+      },
+      { bridgeConfig: rotated, pathname: '/bridge/status' },
+    );
+    assert.equal(badTokRes.ok, false);
+    assert.equal(badTokRes.status, 403);
+    assert.equal(badTokRes.code, 'INVALID_BRIDGE_TOKEN');
+
+    // Proxy header still forbidden even with valid remote token
+    const proxyRemoteRes = verifyBridgeAccess(
+      {
+        method: 'GET',
+        url: '/bridge/status',
+        socket: { remoteAddress: '100.64.0.12' },
+        headers: {
+          host: 'desktop-pc.ts.net:4877',
+          'x-forwarded-for': '1.2.3.4',
+          'x-agy-bridge-client': 'agy-tauri-app',
+          'x-agy-bridge-token': activeToken,
+        },
+      },
+      { bridgeConfig: rotated, pathname: '/bridge/status' },
+    );
+    assert.equal(proxyRemoteRes.ok, false);
+    assert.equal(proxyRemoteRes.code, 'PROXY_HEADER_FORBIDDEN');
+
+    // Query ?token=... rejected on /bridge/status, allowed ONLY on GET /bridge/events
+    const queryOnStatus = verifyBridgeAccess(
+      {
+        method: 'GET',
+        url: `/bridge/status?token=${activeToken}`,
+        socket: { remoteAddress: '100.64.0.12' },
+        headers: { host: 'desktop-pc.ts.net:4877', 'x-agy-bridge-client': 'agy-tauri-app' },
+      },
+      { bridgeConfig: rotated, pathname: '/bridge/status', searchParams: new URLSearchParams({ token: activeToken }) },
+    );
+    assert.equal(queryOnStatus.ok, false);
+    assert.equal(queryOnStatus.code, 'INVALID_BRIDGE_TOKEN');
+
+    const queryOnEvents = verifyBridgeAccess(
+      {
+        method: 'GET',
+        url: `/bridge/events?token=${activeToken}`,
+        socket: { remoteAddress: '100.64.0.12' },
+        headers: { host: 'desktop-pc.ts.net:4877' },
+      },
+      { bridgeConfig: rotated, pathname: '/bridge/events', searchParams: new URLSearchParams({ token: activeToken }) },
+    );
+    assert.equal(queryOnEvents.ok, true);
+    assert.equal(queryOnEvents.isRemoteAuthenticated, true);
+
+    // Valid remote header + agy-tauri-app allowed; remote responses mask remoteBridgeToken and block token overwrite
+    const config = loadConfig({ allowedRepos: [repo], host: '127.0.0.1', port: 0, noAuth: true, ignoreConfigFile: true });
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config });
+    const callSynthetic = (req, pathname, bodyStr = '') =>
+      new Promise((resolve) => {
+        const res = { writeHead() {}, end() {} };
+        void handleBridgeRequest(req, res, {
+          pathname,
+          searchParams: new URLSearchParams(),
+          config,
+          store,
+          executor,
+          readBody: async () => bodyStr,
+          sendJson: (_r, status, data) => resolve({ status, data }),
+        });
+      });
+
+    try {
+      const remoteStatus = await callSynthetic(
+        {
+          method: 'GET',
+          url: '/bridge/status',
+          socket: { remoteAddress: '100.64.0.12' },
+          headers: {
+            host: 'desktop-pc.ts.net:4877',
+            'x-agy-bridge-client': 'agy-tauri-app',
+            'x-agy-bridge-token': activeToken,
+          },
+        },
+        '/bridge/status',
+      );
+      assert.equal(remoteStatus.status, 200);
+      assert.equal(remoteStatus.data.bridgeConfig.remoteBridgeToken, '');
+      assert.equal(remoteStatus.data.bridgeConfig.remoteBridgeTokenConfigured, true);
+
+      // Remote POST /bridge/config cannot disable allowRemoteBridge or wipe remoteBridgeToken
+      const remoteSave = await callSynthetic(
+        {
+          method: 'POST',
+          url: '/bridge/config',
+          socket: { remoteAddress: '100.64.0.12' },
+          headers: {
+            host: 'desktop-pc.ts.net:4877',
+            'x-agy-bridge-client': 'agy-tauri-app',
+            'x-agy-bridge-token': activeToken,
+          },
+        },
+        '/bridge/config',
+        JSON.stringify({ stallTimeoutSec: 65, allowRemoteBridge: false, remoteBridgeToken: '' }),
+      );
+      assert.equal(remoteSave.status, 200);
+      assert.equal(remoteSave.data.config.stallTimeoutSec, 65);
+      assert.equal(remoteSave.data.config.remoteBridgeToken, '');
+      const persisted = loadBridgeConfig(dataDir);
+      assert.equal(persisted.allowRemoteBridge, true);
+      assert.equal(persisted.remoteBridgeToken, activeToken);
+
+      // Loopback with valid client header CAN read remoteBridgeToken
+      const localCfg = await callSynthetic(
+        {
+          method: 'GET',
+          url: '/bridge/config',
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: { host: '127.0.0.1:4877', 'x-agy-bridge-client': 'agy-tauri-app' },
+        },
+        '/bridge/config',
+      );
+      assert.equal(localCfg.status, 200);
+      assert.equal(localCfg.data.config.remoteBridgeToken, activeToken);
+
+      // 4. loadConfig forwards allowRemoteBridge, remoteBridgeToken, and bridgeHeartbeatMs from overrides & env
+      const cfgFromOverrides = loadConfig({
+        allowedRepos: [repo],
+        allowRemoteBridge: true,
+        remoteBridgeToken: 'agy_rt_from_override_1234',
+        bridgeHeartbeatMs: 75,
+        ignoreConfigFile: true,
+      });
+      assert.equal(cfgFromOverrides.allowRemoteBridge, true);
+      assert.equal(cfgFromOverrides.remoteBridgeToken, 'agy_rt_from_override_1234');
+      assert.equal(cfgFromOverrides.bridgeHeartbeatMs, 75);
+
+      process.env.AGY_BRIDGE_REMOTE_TOKEN = 'agy_rt_from_env_5678';
+      const cfgFromEnv = loadConfig({ allowedRepos: [repo], ignoreConfigFile: true });
+      assert.equal(cfgFromEnv.remoteBridgeToken, 'agy_rt_from_env_5678');
+      delete process.env.AGY_BRIDGE_REMOTE_TOKEN;
+    } finally {
+      executor.shutdown();
+    }
+  } finally {
+    if (prevEnvTok === undefined) delete process.env.AGY_BRIDGE_REMOTE_TOKEN;
+    else process.env.AGY_BRIDGE_REMOTE_TOKEN = prevEnvTok;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('21. GET /bridge/events SSE live push + since/Last-Event-ID replay + heartbeat + POST /bridge/cycle-control + clean close', async () => {
+  const tmp = makeTempDir('bridge-sse-ctrl-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repo);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  config.bridgeHeartbeatMs = 60;
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, bridgeEvents } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const parseSseFrames = (buf) => {
+    const out = [];
+    const blocks = buf.split('\n\n');
+    const rest = blocks.pop() || '';
+    for (const block of blocks) {
+      if (!block.trim() || block.trim().startsWith(':')) continue;
+      let id = null;
+      let event = 'message';
+      let dataStr = '';
+      for (const line of block.split('\n')) {
+        if (line.startsWith('id:')) id = line.slice(3).trim();
+        else if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+      }
+      if (dataStr) {
+        out.push({ id, event, data: JSON.parse(dataStr) });
+      }
+    }
+    return { frames: out, rest };
+  };
+
+  try {
+    // 1. Open live SSE stream to /bridge/events
+    const ac1 = new AbortController();
+    const sseRes1 = await fetch(`${base}/bridge/events?stream=1`, {
+      headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app', Accept: 'text/event-stream' },
+      signal: ac1.signal,
+    });
+    assert.equal(sseRes1.status, 200);
+    assert.match(sseRes1.headers.get('content-type') || '', /text\/event-stream/i);
+
+    const received1 = [];
+    let rawBuf1 = '';
+    const reader1 = sseRes1.body.getReader();
+    const decoder = new TextDecoder();
+    const readUntil = async (predicate, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate(received1)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const chunk = await Promise.race([
+          reader1.read(),
+          new Promise((r) => setTimeout(() => r({ timeout: true }), remaining)),
+        ]);
+        if (chunk?.timeout || chunk?.done) break;
+        rawBuf1 += decoder.decode(chunk.value, { stream: true });
+        const parsed = parseSseFrames(rawBuf1);
+        rawBuf1 = parsed.rest;
+        received1.push(...parsed.frames);
+      }
+    };
+
+    // Expect bridge_hello + heartbeat
+    await readUntil((evs) => evs.some((e) => e.event === 'bridge_hello') && evs.some((e) => e.event === 'heartbeat'));
+    const hello = received1.find((e) => e.event === 'bridge_hello');
+    assert.ok(hello);
+    assert.equal(hello.data.data.bridgeVersion, '1.0.0');
+    assert.ok(hello.data.data.mcpTelemetry);
+
+    // 2. Mutate store & invoke POST /bridge/cycle-control (pause, resume, stop) + invalid checks
+    const cyc = store.createCycle({
+      title: 'Cycle SSE Test',
+      repo,
+      plan: 'Test plan',
+      executorModel: 'gemini-4-hydrogen-high',
+    });
+    store.beginRound(cyc.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+    store.setConversationId(cyc.id, 'conv-sse-1111', 1);
+    store.pushLiveStep(cyc.id, 1, 'Running /analise clean code reviewer');
+
+    // Pause + Resume while executing emits cycle_updated (pause_requested + pause_cleared)
+    const execCycle = store.createCycle({
+      title: 'Executing Pause Clear Test',
+      repo,
+      plan: 'Test executing resume',
+      executorModel: 'gemini-4-hydrogen-high',
+    });
+    store.beginRound(execCycle.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-hydrogen-high' });
+    executor.activeRuns.set(execCycle.id, { repo, iteration: 1 });
+    try {
+      const pauseExec = await fetch(`${base}/bridge/cycle-control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+        body: JSON.stringify({ cycleId: execCycle.id, action: 'pause' }),
+      });
+      assert.equal(pauseExec.status, 200);
+      const resumeExec = await fetch(`${base}/bridge/cycle-control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+        body: JSON.stringify({ cycleId: execCycle.id, action: 'resume' }),
+      });
+      assert.equal(resumeExec.status, 200);
+    } finally {
+      executor.activeRuns.delete(execCycle.id);
+      store.finishRound(execCycle.id, 1, { status: 'stopped' });
+    }
+
+    store.finishRound(cyc.id, 1, { status: 'completed', response: 'Done' });
+
+    const postCtrl = async (body) => {
+      const r = await fetch(`${base}/bridge/cycle-control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+        body: JSON.stringify(body),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+
+    assert.equal((await postCtrl({ cycleId: '', action: 'pause' })).status, 400);
+    assert.equal((await postCtrl({ cycleId: cyc.id, action: 'clear' })).status, 400);
+    assert.equal((await postCtrl({ cycleId: 'cyc_missing', action: 'stop' })).status, 404);
+
+    const paused = await postCtrl({ cycleId: cyc.id, action: 'pause' });
+    assert.equal(paused.status, 200);
+    assert.equal(paused.json.ok, true);
+    assert.equal(paused.json.cycle.status, 'paused');
+
+    const resumed = await postCtrl({ cycleId: cyc.id, action: 'resume' });
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.json.cycle.status, 'awaiting_review');
+
+    const stopped = await postCtrl({ cycleId: cyc.id, action: 'stop' });
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.json.cycle.status, 'stopped');
+
+    // Trigger /bridge/git-pipeline to emit pipeline_event start + success
+    const gitRes = await fetch(`${base}/bridge/git-pipeline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      body: JSON.stringify({ repo: 'repo', requireCleanTests: false, doCommit: true, doMerge: false }),
+    });
+    assert.equal(gitRes.status, 200);
+
+    await readUntil((evs) =>
+      evs.some((e) => e.event === 'cycle_step' && e.data.data.isAnaliseTransition === true) &&
+      evs.some((e) => e.event === 'pipeline_event' && e.data.data.pipeline === 'git' && e.data.data.phase === 'success'),
+    );
+
+    assert.ok(received1.some((e) => e.event === 'cycle_updated' && e.data.data.status === 'stopped'));
+    assert.ok(received1.some((e) => e.event === 'cycle_updated' && e.data.data.action === 'conversation_bound' && e.data.data.conversationId === 'conv-sse-1111'));
+    assert.ok(received1.some((e) => e.event === 'cycle_updated' && e.data.data.action === 'pause_requested' && e.data.data.pauseRequested === true));
+    assert.ok(received1.some((e) => e.event === 'cycle_updated' && e.data.data.action === 'pause_cleared' && e.data.data.pauseRequested === false));
+    assert.ok(received1.some((e) => e.event === 'cycle_step' && e.data.data.isAnaliseTransition === true));
+    assert.ok(received1.some((e) => e.event === 'pipeline_event' && e.data.data.pipeline === 'cycle_control'));
+    assert.ok(received1.some((e) => e.event === 'pipeline_event' && e.data.data.pipeline === 'git' && e.data.data.phase === 'start'));
+    assert.ok(received1.some((e) => e.event === 'pipeline_event' && e.data.data.pipeline === 'git' && e.data.data.phase === 'success'));
+
+    // 3. Replay via ?since=<seq> and Last-Event-ID
+    const latestSeq = bridgeEvents.latestSeq;
+    assert.ok(latestSeq >= 5);
+    const replaySince = latestSeq - 2;
+
+    const ac2 = new AbortController();
+    const replayRes = await fetch(`${base}/bridge/events?since=${replaySince}`, {
+      headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app', Accept: 'text/event-stream' },
+      signal: ac2.signal,
+    });
+    assert.equal(replayRes.status, 200);
+    const reader2 = replayRes.body.getReader();
+    let replayBuf = '';
+    const replayed = [];
+    const deadline2 = Date.now() + 2000;
+    while (replayed.filter((e) => e.event !== 'bridge_hello' && e.event !== 'heartbeat').length < 2 && Date.now() < deadline2) {
+      const ch = await reader2.read();
+      if (ch.done) break;
+      replayBuf += decoder.decode(ch.value, { stream: true });
+      const p = parseSseFrames(replayBuf);
+      replayBuf = p.rest;
+      replayed.push(...p.frames);
+    }
+    const replayHello = replayed.find((e) => e.event === 'bridge_hello');
+    assert.ok(replayHello);
+    assert.equal(replayHello.id, null, 'bridge_hello must omit id: when missed events follow so EventSource lastEventId stays monotonic');
+    const missedEvents = replayed.filter((e) => e.event !== 'bridge_hello' && e.event !== 'heartbeat');
+    assert.equal(missedEvents.length, 2);
+    assert.equal(missedEvents[0].data.seq, replaySince + 1);
+    assert.equal(missedEvents[1].data.seq, replaySince + 2);
+
+    // JSON fallback on explicit Accept: application/json with Last-Event-ID
+    const jsonEventsRes = await fetch(`${base}/bridge/events`, {
+      headers: {
+        'X-Agy-Bridge-Client': 'agy-tauri-app',
+        Accept: 'application/json',
+        'Last-Event-ID': String(replaySince),
+      },
+    });
+    assert.equal(jsonEventsRes.status, 200);
+    const jsonEvents = await jsonEventsRes.json();
+    assert.equal(jsonEvents.events.length, 2);
+    assert.equal(jsonEvents.events[0].seq, replaySince + 1);
+
+    // 4. Enriched GET /bridge/status (full & light=1)
+    const fullStatus = await (
+      await fetch(`${base}/bridge/status`, { headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app' } })
+    ).json();
+    assert.equal(fullStatus.antigravity.hubUrl, 'http://127.0.0.1:4400');
+    assert.equal(fullStatus.antigravity.remoteUrl, 'https://antigravity.google.com');
+    assert.equal(typeof fullStatus.antigravity.lsConnected, 'boolean');
+    assert.equal(fullStatus.latestEventSeq, latestSeq);
+    assert.ok(Array.isArray(fullStatus.recentEvents) && fullStatus.recentEvents.length >= 2);
+    assert.ok(fullStatus.mcpTelemetry);
+
+    const lightStatus = await (
+      await fetch(`${base}/bridge/status?light=1`, { headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app' } })
+    ).json();
+    assert.equal(lightStatus.latestEventSeq, latestSeq);
+    assert.deepEqual(lightStatus.recentEvents, []);
+
+    // 5. Ring buffer wrap-around unit check on BridgeEventHub
+    const smallHub = new BridgeEventHub({ maxEvents: 3 });
+    for (let i = 1; i <= 5; i++) smallHub.emit('test_ev', { n: i });
+    assert.equal(smallHub.latestSeq, 5);
+    assert.deepEqual(
+      smallHub.getRecent(10).map((e) => e.seq),
+      [3, 4, 5],
+    );
+    assert.deepEqual(
+      smallHub.getEventsSince(3).map((e) => e.seq),
+      [4, 5],
+    );
+
+    // 6. Clean server.close() tears down open SSE streams promptly without hanging
+    const closeStart = Date.now();
+    await new Promise((r) => server.close(r));
+    assert.ok(Date.now() - closeStart < 1500, 'server.close() must tear down active /bridge/events streams cleanly');
+    ac1.abort();
+    ac2.abort();
+    await reader1.cancel().catch(() => {});
+    await reader2.cancel().catch(() => {});
+  } finally {
+    executor.shutdown();
+    if (server.listening) {
+      await new Promise((r) => server.close(r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('22. desktop/shared/gemini_dom_bridge.js Trusted-Types safety, structured decision extraction, and card/composer actuation', async () => {
+  const bridgeScriptPath = path.resolve(import.meta.dirname, '..', 'desktop', 'shared', 'gemini_dom_bridge.js');
+  const contentScriptPath = path.resolve(import.meta.dirname, '..', 'extension', 'content.js');
+  const bridgeSrc = fs.readFileSync(bridgeScriptPath, 'utf8');
+  const contentSrc = fs.readFileSync(contentScriptPath, 'utf8');
+
+  // 1. Strict Trusted-Types & zero-chrome.runtime static assertions on desktop/shared/gemini_dom_bridge.js
+  assert.equal(/\binnerHTML\b/i.test(bridgeSrc), false, 'gemini_dom_bridge.js must have ZERO innerHTML references');
+  assert.equal(/\bouterHTML\b/i.test(bridgeSrc), false, 'gemini_dom_bridge.js must have ZERO outerHTML references');
+  assert.equal(/\binsertAdjacentHTML\b/i.test(bridgeSrc), false, 'gemini_dom_bridge.js must have ZERO insertAdjacentHTML');
+  assert.equal(/\bdocument\.write\b/i.test(bridgeSrc), false, 'gemini_dom_bridge.js must have ZERO document.write');
+  assert.equal(/\bchrome\.runtime\b/i.test(bridgeSrc), false, 'gemini_dom_bridge.js must have ZERO chrome.runtime dependency');
+  execFileSync(process.execPath, ['--check', bridgeScriptPath], { windowsHide: true });
+
+  const NodeConst = {
+    ELEMENT_NODE: 1,
+    TEXT_NODE: 3,
+    DOCUMENT_POSITION_DISCONNECTED: 1,
+    DOCUMENT_POSITION_PRECEDING: 2,
+    DOCUMENT_POSITION_FOLLOWING: 4,
+    DOCUMENT_POSITION_CONTAINS: 8,
+    DOCUMENT_POSITION_CONTAINED_BY: 16,
+  };
+
+  function makeTextNode(val) {
+    return { nodeType: 3, nodeValue: val, textContent: val };
+  }
+
+  function makeDomEl({
+    tagName = 'DIV',
+    attrs = {},
+    text = '',
+    order = 0,
+    disabled = false,
+    checked = false,
+    children = [],
+    ancestors = [],
+    onClick = null,
+  } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs: { ...attrs },
+      type: attrs.type || '',
+      placeholder: attrs.placeholder || '',
+      disabled,
+      readOnly: false,
+      checked,
+      hidden: false,
+      value: attrs.value || '',
+      _text: text,
+      childNodes: text ? [makeTextNode(text)] : [],
+      children: [...children],
+      parentElement: ancestors[0] || null,
+      _order: order,
+      _ancestors: [...ancestors],
+      _clicked: 0,
+      _dispatched: [],
+      _onClick: onClick,
+      isConnected: true,
+      classList: {
+        _set: new Set(String(attrs.class || '').split(/\s+/).filter(Boolean)),
+        contains(c) {
+          return this._set.has(c);
+        },
+        add(c) {
+          this._set.add(c);
+        },
+        remove(c) {
+          this._set.delete(c);
+        },
+      },
+      get textContent() {
+        if (this.childNodes.length > 0) {
+          return this.childNodes.map((c) => c.textContent ?? c.nodeValue ?? '').join('');
+        }
+        return this._text;
+      },
+      set textContent(v) {
+        this._text = String(v || '');
+        this.childNodes = this._text ? [makeTextNode(this._text)] : [];
+      },
+      get innerText() {
+        return this.textContent;
+      },
+      appendChild(ch) {
+        this.childNodes.push(ch);
+        if (ch.nodeType === 1) this.children.push(ch);
+        return ch;
+      },
+      focus() {},
+      click() {
+        this._clicked += 1;
+        if (typeof this._onClick === 'function') this._onClick(this);
+      },
+      dispatchEvent(ev) {
+        this._dispatched.push(ev);
+        return true;
+      },
+      getAttribute(k) {
+        return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
+      },
+      getBoundingClientRect() {
+        return { width: 120, height: 30 };
+      },
+      matches(sel) {
+        return sel.split(',').some((p) => p.trim().toLowerCase() === this.tagName.toLowerCase());
+      },
+      closest(sel) {
+        const parts = sel.split(',').map((p) => p.trim().toLowerCase());
+        for (const node of [this, ...this._ancestors]) {
+          for (const p of parts) {
+            if (p === 'model-response' && node.tagName === 'MODEL-RESPONSE') return node;
+            if (p === 'user-query' && node.tagName === 'USER-QUERY') return node;
+            if (p === 'rich-textarea' && node.tagName === 'RICH-TEXTAREA') return node;
+            if (p === '[data-message-author-role="model"]' && node.getAttribute?.('data-message-author-role') === 'model') return node;
+            if (p === '[data-message-author-role]' && node.getAttribute?.('data-message-author-role')) return node;
+          }
+        }
+        return null;
+      },
+      contains(other) {
+        if (!other) return false;
+        if (this === other) return true;
+        if (other._ancestors?.includes(this)) return true;
+        return this.children.some((c) => c === other || c.contains?.(other));
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (matchesSel(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      compareDocumentPosition(other) {
+        if (!other || !other.isConnected) return NodeConst.DOCUMENT_POSITION_DISCONNECTED;
+        if (this === other) return 0;
+        if (this.contains(other)) return NodeConst.DOCUMENT_POSITION_CONTAINED_BY;
+        return other._order > this._order ? NodeConst.DOCUMENT_POSITION_FOLLOWING : NodeConst.DOCUMENT_POSITION_PRECEDING;
+      },
+    };
+    return el;
+  }
+
+  function matchesSel(el, sel) {
+    const tag = el.tagName.toLowerCase();
+    return sel.split(',').some((raw) => {
+      const part = raw.trim().toLowerCase();
+      if (!part) return false;
+      if (part === tag) return true;
+      if (part === 'div[contenteditable="true"][role="textbox"]' && tag === 'div' && el.getAttribute('contenteditable') === 'true') return true;
+      if (part === 'button[aria-label*="enviar" i]' && tag === 'button' && /enviar/i.test(el.getAttribute('aria-label') || '')) return true;
+      if (part === '.cdk-overlay-container [role="option"]' && el.getAttribute('role') === 'option') return true;
+      if (part === 'model-response message-content' && tag === 'message-content') return true;
+      if (part.startsWith('input') && tag === 'input') {
+        if (part.includes('[type="radio"]') && el.type === 'radio') return true;
+        if (part.includes('[type="checkbox"]') && el.type === 'checkbox') return true;
+        if (part.includes(':not([type="hidden"])') && !['hidden', 'radio', 'checkbox'].includes(el.type)) return true;
+      }
+      if (part === '[role="radio"]' && el.getAttribute('role') === 'radio') return true;
+      if (part === '[role="checkbox"]' && el.getAttribute('role') === 'checkbox') return true;
+      if (part === '[role="button"]' && el.getAttribute('role') === 'button') return true;
+      if (part === '[role="option"]' && el.getAttribute('role') === 'option') return true;
+      return false;
+    });
+  }
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
+
+  // Build radio + free-text + separate submit card + excluded Copy toolbar button + composer + mention autocomplete
+  const composerEl = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 500 });
+  const composerRoot = makeDomEl({ tagName: 'RICH-TEXTAREA', order: 499, children: [composerEl] });
+  composerEl._ancestors = [composerRoot];
+  composerEl.parentElement = composerRoot;
+
+  const sendBtn = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Enviar' },
+    order: 501,
+    ancestors: [composerRoot],
+    onClick: () => {
+      composerEl.textContent = '';
+    },
+  });
+  composerRoot.children.push(sendBtn);
+
+  let mentionChipOverlay = false;
+  let mentionClicked = false;
+  const mentionOpt = makeDomEl({
+    tagName: 'MAT-OPTION',
+    attrs: { role: 'option' },
+    text: '@Agy Gemini Orchestrator',
+    order: 600,
+    onClick: () => {
+      mentionClicked = true;
+      composerEl.textContent = '';
+      composerEl.appendChild(makeDomEl({ tagName: 'SPAN', attrs: { class: 'mention' }, text: '@Agy Gemini Orchestrator' }));
+    },
+  });
+
+  const turn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 100 });
+  const msgContent = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'Qual estratégia de cache devemos usar?',
+    order: 101,
+    ancestors: [turn],
+  });
+  const radio1 = makeDomEl({ tagName: 'MAT-RADIO-BUTTON', text: 'A) Ring buffer em memória', order: 102, checked: true, ancestors: [turn] });
+  const radio2 = makeDomEl({ tagName: 'MAT-RADIO-BUTTON', text: 'B) Redis externo', order: 103, ancestors: [turn] });
+  const radio3 = makeDomEl({ tagName: 'MAT-RADIO-BUTTON', text: 'C) SQLite WAL', order: 104, ancestors: [turn] });
+  const freeText = makeDomEl({
+    tagName: 'INPUT',
+    attrs: { type: 'text', placeholder: 'Outro motivo' },
+    order: 105,
+    ancestors: [turn],
+  });
+  const submitCardBtn = makeDomEl({ tagName: 'BUTTON', text: 'Enviar resposta', order: 106, ancestors: [turn] });
+  const copyToolbarBtn = makeDomEl({ tagName: 'BUTTON', text: 'Copiar', order: 107, ancestors: [turn] });
+  turn.children.push(msgContent, radio1, radio2, radio3, freeText, submitCardBtn, copyToolbarBtn);
+
+  let activeNodes = [turn, msgContent, radio1, radio2, radio3, freeText, submitCardBtn, copyToolbarBtn, composerRoot, composerEl, sendBtn];
+  const emittedEvents = [];
+  const docListeners = [];
+
+  const sandbox = {
+    console,
+    Date,
+    URL,
+    Event: FakeEvent,
+    InputEvent: FakeEvent,
+    KeyboardEvent: FakeEvent,
+    Node: NodeConst,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    location: { href: 'https://gemini.google.com/app/tauri_chat_22' },
+    __AGY_DESKTOP_EMIT__: (ev, payload) => emittedEvents.push({ ev, payload }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    document: {
+      hidden: false,
+      hasFocus: () => false,
+      documentElement: {},
+      body: null,
+      createElement: (tag) => makeDomEl({ tagName: tag }),
+      createTextNode: (t) => makeTextNode(t),
+      querySelectorAll(sel) {
+        const list = [...activeNodes, ...(mentionChipOverlay ? [mentionOpt] : [])];
+        return list.filter((n) => matchesSel(n, sel));
+      },
+      addEventListener(ev, fn) {
+        docListeners.push([ev, fn]);
+      },
+      removeEventListener(ev, fn) {
+        for (let i = docListeners.length - 1; i >= 0; i--) {
+          if (docListeners[i][0] === ev && docListeners[i][1] === fn) docListeners.splice(i, 1);
+        }
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(bridgeSrc, ctx);
+
+  try {
+    const bridge = sandbox.__AGY_GEMINI_BRIDGE__;
+    assert.ok(bridge, 'window.__AGY_GEMINI_BRIDGE__ must be registered');
+    assert.equal(typeof bridge.pullSnapshot, 'function');
+    assert.equal(typeof bridge.actuateDecision, 'function');
+    assert.equal(typeof bridge.sendPrompt, 'function');
+    assert.equal(typeof bridge.setConfig, 'function');
+    assert.equal(typeof bridge.teardown, 'function');
+    assert.ok(emittedEvents.some((e) => e.ev === 'bridge_ready'));
+
+    // 2. Structured decisionCard extraction
+    const snap = bridge.pullSnapshot();
+    assert.equal(snap.chatId, 'tauri_chat_22');
+    assert.equal(snap.awaitingUserDecisionCard, true);
+    assert.equal(snap.decisionCardReason, 'radio_or_checkbox_options');
+    assert.ok(snap.decisionCard);
+    assert.equal(snap.decisionCard.reason, 'radio_or_checkbox_options');
+    assert.equal(snap.decisionCard.questionText, 'Qual estratégia de cache devemos usar?');
+    assert.equal(snap.decisionCard.promptExcerpt, 'Qual estratégia de cache devemos usar?');
+    assert.equal(snap.decisionCard.multiSelect, false);
+    assert.equal(snap.decisionCard.hasFreeTextInput, true);
+    assert.equal(snap.decisionCard.freeTextPlaceholder, 'Outro motivo');
+    assert.equal(snap.decisionCard.submitLabel, 'Enviar resposta');
+    assert.equal(snap.decisionCard.submitButtonLabel, 'Enviar resposta');
+    assert.deepEqual(JSON.parse(JSON.stringify(snap.decisionCard.options)), [
+      { index: 0, label: 'A) Ring buffer em memória', kind: 'radio', checked: true },
+      { index: 1, label: 'B) Redis externo', kind: 'radio', checked: false },
+      { index: 2, label: 'C) SQLite WAL', kind: 'radio', checked: false },
+    ]);
+
+    // 3. Card option actuation (index click + free-text input + separate submit button)
+    const actCard = await bridge.actuateDecision({
+      mode: 'card_option',
+      optionIndices: [1],
+      freeText: 'Preferir Redis em cluster',
+      stepDelayMs: 5,
+      verifyDelayMs: 10,
+    });
+    assert.equal(actCard.ok, true);
+    assert.equal(actCard.actuatedMode, 'card_option');
+    assert.deepEqual(Array.from(actCard.clickedIndices), [1]);
+    assert.equal(radio2._clicked, 1);
+    assert.equal(radio1._clicked, 0);
+    assert.equal(freeText.value, 'Preferir Redis em cluster');
+    assert.ok(freeText._dispatched.some((e) => e.type === 'input'));
+    assert.equal(actCard.filledFreeText, true);
+    assert.equal(actCard.submittedCard, true);
+    assert.equal(submitCardBtn._clicked, 1);
+    assert.equal(copyToolbarBtn._clicked, 0);
+
+    // 4. Checkbox multi-select extraction & actuation (pre-checked cb0 must NOT be toggled off; inner input clicked; disabled submit unlocked)
+    const cbTurn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 200 });
+    const cbMsg = makeDomEl({ tagName: 'MESSAGE-CONTENT', text: 'Selecione os alvos:', order: 201, ancestors: [cbTurn] });
+    const cbSubmit = makeDomEl({ tagName: 'BUTTON', text: 'Confirmar', order: 205, disabled: true, ancestors: [cbTurn] });
+    const cb0 = makeDomEl({ tagName: 'MAT-CHECKBOX', text: 'Windows', order: 202, checked: true, ancestors: [cbTurn] });
+    const cb0Inner = makeDomEl({ tagName: 'INPUT', attrs: { type: 'checkbox' }, checked: true, order: 202, ancestors: [cb0, cbTurn] });
+    cb0.children.push(cb0Inner);
+    const cb1 = makeDomEl({ tagName: 'MAT-CHECKBOX', text: 'Linux', order: 203, ancestors: [cbTurn] });
+    const cb2 = makeDomEl({ tagName: 'MAT-CHECKBOX', text: 'macOS', order: 204, ancestors: [cbTurn] });
+    const cb2Inner = makeDomEl({
+      tagName: 'INPUT',
+      attrs: { type: 'checkbox' },
+      order: 204,
+      ancestors: [cb2, cbTurn],
+      onClick: () => {
+        cbSubmit.disabled = false;
+      },
+    });
+    cb2.children.push(cb2Inner);
+    cbTurn.children.push(cbMsg, cb0, cb1, cb2, cbSubmit);
+    activeNodes = [cbTurn, cbMsg, cb0, cb0Inner, cb1, cb2, cb2Inner, cbSubmit, composerRoot, composerEl, sendBtn];
+
+    const cbSnap = bridge.pullSnapshot();
+    assert.equal(cbSnap.decisionCard.multiSelect, true);
+    assert.equal(cbSnap.decisionCard.options[0].kind, 'checkbox');
+    assert.equal(cbSnap.decisionCard.options[0].checked, true);
+    assert.equal(cbSnap.decisionCard.submitLabel, 'Confirmar');
+    const cbAct = await bridge.actuateDecision({ mode: 'card_option', optionIndices: [0, 2], stepDelayMs: 5 });
+    assert.equal(cbAct.ok, true);
+    assert.deepEqual(Array.from(cbAct.clickedIndices), [0, 2]);
+    assert.equal(cb0._clicked, 0, 'Pre-checked checkbox host must not be toggled off');
+    assert.equal(cb0Inner._clicked, 0, 'Pre-checked checkbox inner input must not be toggled off');
+    assert.equal(cb1._clicked, 0);
+    assert.equal(cb2Inner._clicked, 1, 'MAT-CHECKBOX must click inner <input> rather than host');
+    assert.equal(cb2._clicked, 0);
+    assert.equal(cbAct.submittedCard, true);
+    assert.equal(cbSubmit._clicked, 1);
+
+    // 4b. Hybrid <clarification-card> (choice buttons + free-text input + initially disabled submit) + strict optionIndices validation
+    const hybridTurn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 250 });
+    const hybridCard = makeDomEl({ tagName: 'CLARIFICATION-CARD', order: 251, ancestors: [hybridTurn] });
+    const hybridSubmit = makeDomEl({ tagName: 'BUTTON', text: 'Enviar resposta', order: 255, disabled: true, ancestors: [hybridCard, hybridTurn] });
+    const hBtnA = makeDomEl({ tagName: 'BUTTON', text: 'Plano A', order: 252, ancestors: [hybridCard, hybridTurn] });
+    const hBtnB = makeDomEl({
+      tagName: 'BUTTON',
+      text: 'Plano B',
+      order: 253,
+      ancestors: [hybridCard, hybridTurn],
+      onClick: () => {
+        hybridSubmit.disabled = false;
+      },
+    });
+    const hInput = makeDomEl({ tagName: 'INPUT', attrs: { type: 'text', placeholder: 'Outro' }, order: 254, ancestors: [hybridCard, hybridTurn] });
+    hybridCard.children.push(hBtnA, hBtnB, hInput, hybridSubmit);
+    hybridTurn.children.push(hybridCard);
+    activeNodes = [hybridTurn, hybridCard, hBtnA, hBtnB, hInput, hybridSubmit, composerRoot, composerEl, sendBtn];
+
+    const hybridSnap = bridge.pullSnapshot();
+    assert.equal(hybridSnap.decisionCard.reason, 'decision_custom_card');
+    assert.equal(hybridSnap.decisionCard.options.length, 2);
+    assert.equal(hybridSnap.decisionCard.options[0].label, 'Plano A');
+    assert.equal(hybridSnap.decisionCard.options[1].label, 'Plano B');
+    assert.equal(hybridSnap.decisionCard.hasFreeTextInput, true);
+    assert.equal(hybridSnap.decisionCard.submitLabel, 'Enviar resposta');
+
+    // Invalid optionIndices ([null, '', false]) must NOT coerce to index 0; must fall back to optionLabels ('Plano B')
+    const strictIdxAct = await bridge.actuateDecision({
+      mode: 'card_option',
+      optionIndices: [null, '', false],
+      optionLabels: ['Plano B'],
+      stepDelayMs: 5,
+    });
+    assert.equal(strictIdxAct.ok, true);
+    assert.deepEqual(Array.from(strictIdxAct.clickedIndices), [1]);
+    assert.equal(hBtnA._clicked, 0);
+    assert.equal(hBtnB._clicked, 1);
+    assert.equal(hybridSubmit._clicked, 1);
+
+    // 4c. Native <label><input type="radio">...</label> and aria-labelledby extraction
+    const nativeTurn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 260 });
+    const lbl1 = makeDomEl({ tagName: 'LABEL', text: 'Native Choice 1', order: 261, ancestors: [nativeTurn] });
+    const nativeR1 = makeDomEl({ tagName: 'INPUT', attrs: { type: 'radio' }, order: 262, ancestors: [lbl1, nativeTurn] });
+    nativeR1.labels = [lbl1];
+    lbl1.children.push(nativeR1);
+    const ariaLbl2 = makeDomEl({ tagName: 'SPAN', attrs: { id: 'lbl_opt_2' }, text: 'Aria Label Choice 2', order: 263, ancestors: [nativeTurn] });
+    const nativeR2 = makeDomEl({ tagName: 'INPUT', attrs: { type: 'radio', 'aria-labelledby': 'lbl_opt_2' }, order: 264, ancestors: [nativeTurn] });
+    nativeTurn.children.push(lbl1, ariaLbl2, nativeR2);
+    sandbox.document.getElementById = (id) => (id === 'lbl_opt_2' ? ariaLbl2 : null);
+    activeNodes = [nativeTurn, lbl1, nativeR1, ariaLbl2, nativeR2, composerRoot, composerEl, sendBtn];
+    const nativeSnap = bridge.pullSnapshot();
+    assert.equal(nativeSnap.decisionCard.options[0].label, 'Native Choice 1');
+    assert.equal(nativeSnap.decisionCard.options[1].label, 'Aria Label Choice 2');
+    sandbox.document.getElementById = undefined;
+
+    // 5. Card dismissed -> graceful fallback to composer_prompt with mention-chip resolution
+    const plainTurn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 300 });
+    const plainMsg = makeDomEl({ tagName: 'MESSAGE-CONTENT', text: 'Pronto.', order: 301, ancestors: [plainTurn] });
+    plainTurn.children.push(plainMsg);
+    activeNodes = [plainTurn, plainMsg, composerRoot, composerEl, sendBtn];
+    mentionChipOverlay = true;
+    sendBtn._clicked = 0;
+
+    const fallbackAct = await bridge.actuateDecision({
+      mode: 'card_option',
+      optionIndices: [0],
+      promptText: 'Seguir com opção B',
+      stepDelayMs: 5,
+      verifyDelayMs: 10,
+    });
+    assert.equal(fallbackAct.ok, true);
+    assert.equal(fallbackAct.actuatedMode, 'composer_prompt_fallback');
+    assert.equal(fallbackAct.resolvedChip, true);
+    assert.equal(mentionClicked, true);
+    assert.equal(sendBtn._clicked, 1);
+
+    // Direct composer_prompt with ensureMention: false skips mention resolution
+    mentionClicked = false;
+    sendBtn._clicked = 0;
+    const rawPromptAct = await bridge.actuateDecision({
+      mode: 'composer_prompt',
+      promptText: 'Resposta direta sem menção',
+      ensureMention: false,
+      stepDelayMs: 5,
+      verifyDelayMs: 10,
+    });
+    assert.equal(rawPromptAct.ok, true);
+    assert.equal(rawPromptAct.actuatedMode, 'composer_prompt');
+    assert.equal(rawPromptAct.resolvedChip, false);
+    assert.equal(mentionClicked, false);
+    assert.equal(sendBtn._clicked, 1);
+
+    // 6. Teardown cleans up global handle and event listeners
+    bridge.teardown();
+    assert.equal(sandbox.__AGY_GEMINI_BRIDGE__, undefined);
+    assert.equal(docListeners.length, 0);
+
+    // 6b. document_start startup (documentElement === null) observes document and upgrades on DOMContentLoaded
+    const observedTargets = [];
+    const startListeners = new Map();
+    const startDoc = {
+      hidden: false,
+      hasFocus: () => false,
+      documentElement: null,
+      body: null,
+      querySelectorAll: () => [],
+      addEventListener(ev, fn) {
+        startListeners.set(ev, fn);
+      },
+      removeEventListener(ev, fn) {
+        if (startListeners.get(ev) === fn) startListeners.delete(ev);
+      },
+    };
+    const startSandbox = {
+      console,
+      Date,
+      URL,
+      Node: NodeConst,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      location: { href: 'https://gemini.google.com/app/doc_start_22' },
+      MutationObserver: class {
+        observe(target) {
+          observedTargets.push(target);
+        }
+        disconnect() {}
+      },
+      document: startDoc,
+    };
+    startSandbox.globalThis = startSandbox;
+    startSandbox.window = startSandbox;
+    vm.runInContext(bridgeSrc, vm.createContext(startSandbox));
+    try {
+      assert.equal(observedTargets.length, 1);
+      assert.equal(observedTargets[0], startDoc, 'At document_start, observer must attach to document immediately');
+      assert.ok(startListeners.has('DOMContentLoaded'));
+      const fakeHtml = { tagName: 'HTML' };
+      startDoc.documentElement = fakeHtml;
+      startListeners.get('DOMContentLoaded')();
+      assert.equal(observedTargets[observedTargets.length - 1], fakeHtml);
+    } finally {
+      startSandbox.__AGY_GEMINI_BRIDGE__?.teardown?.();
+    }
+
+    // 7. extension/content.js parity: PULL_TAB_SNAPSHOT exposes decisionCard & ACTUATE_DECISION actuates card
+    activeNodes = [turn, msgContent, radio1, radio2, radio3, freeText, submitCardBtn, copyToolbarBtn, composerRoot, composerEl, sendBtn];
+    radio3._clicked = 0;
+    submitCardBtn._clicked = 0;
+    let extListener = null;
+    const extSandbox = {
+      ...sandbox,
+      AgyBridgeLogic: Logic,
+      chrome: {
+        runtime: {
+          id: 'ext-parity-22',
+          onMessage: { addListener: (fn) => { extListener = fn; }, removeListener() {} },
+          sendMessage: () => Promise.resolve({ ok: true }),
+        },
+      },
+    };
+    extSandbox.globalThis = extSandbox;
+    vm.runInContext(contentSrc, vm.createContext(extSandbox));
+    try {
+      let extSnap = null;
+      extListener({ type: 'PULL_TAB_SNAPSHOT' }, {}, (r) => { extSnap = r; });
+      assert.equal(extSnap.decisionCard?.reason, 'radio_or_checkbox_options');
+      assert.equal(extSnap.decisionCard?.options.length, 3);
+      assert.equal(extSnap.decisionCard?.submitButtonLabel, 'Enviar resposta');
+
+      const extAct = await new Promise((resolve) => {
+        const asyncFlag = extListener(
+          { type: 'ACTUATE_DECISION', mode: 'card_option', optionIndices: [2], stepDelayMs: 5 },
+          {},
+          resolve,
+        );
+        assert.equal(asyncFlag, true);
+      });
+      assert.equal(extAct.ok, true);
+      assert.equal(radio3._clicked, 1);
+      assert.equal(submitCardBtn._clicked, 1);
+    } finally {
+      extSandbox.__AGY_CARBON_BRIDGE_TEARDOWN__?.();
+    }
+
+    // 8. extractConversationTitle / sanitizeConversationTitle auto-naming logic
+    const logicApi = bridge.logic;
+    assert.equal(logicApi.sanitizeConversationTitle('Pipeline HDR 144Hz - Google Gemini'), 'Pipeline HDR 144Hz');
+    assert.equal(logicApi.sanitizeConversationTitle('Google Gemini — Ciclo 5 Desktop'), 'Ciclo 5 Desktop');
+    assert.equal(logicApi.sanitizeConversationTitle('Gemini'), '');
+    assert.equal(logicApi.sanitizeConversationTitle('Nova conversa'), '');
+    assert.equal(logicApi.sanitizeConversationTitle('New chat'), '');
+  } finally {
+    sandbox.__AGY_GEMINI_BRIDGE__?.teardown?.();
   }
 });

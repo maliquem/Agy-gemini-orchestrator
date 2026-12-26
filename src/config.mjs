@@ -224,25 +224,86 @@ export function getLsBridgePath(dataDir = getOrchestratorDataDir()) {
   return path.join(path.resolve(dataDir), 'ls-bridge.json');
 }
 
-export function readLsBridge(dataDir = getOrchestratorDataDir()) {
-  const bridgePath = getLsBridgePath(dataDir);
-  if (!fs.existsSync(bridgePath)) return null;
+export function readLivePrimaryDaemonHub(homeDir = os.homedir()) {
+  const daemonDir = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  let entries;
   try {
-    const parsed = JSON.parse(stripBom(fs.readFileSync(bridgePath, 'utf8')));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const lsAddress = typeof parsed.lsAddress === 'string' ? parsed.lsAddress.trim() : '';
-    const csrfToken = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
-    if (!lsAddress || !csrfToken) return null;
-    return {
-      lsAddress,
-      csrfToken,
-      projectId: String(parsed.projectId || ''),
-      pid: Number(parsed.pid) || null,
-      updatedAt: String(parsed.updatedAt || ''),
-    };
+    entries = fs.readdirSync(daemonDir);
   } catch {
     return null;
   }
+  const candidates = [];
+  for (const name of entries) {
+    if (!name.startsWith('hub_') || !name.endsWith('.json')) continue;
+    const fullPath = path.join(daemonDir, name);
+    try {
+      const stat = fs.statSync(fullPath);
+      candidates.push({ fullPath, mtimeMs: stat.mtimeMs || 0 });
+    } catch {
+      // ignore vanished files
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  for (const { fullPath, mtimeMs } of candidates) {
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(fullPath, 'utf8')));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const pid = Number(parsed.pid);
+      const httpPort = Number(parsed.httpPort);
+      const csrfToken = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
+      if (!Number.isInteger(pid) || pid <= 0 || !isPidAlive(pid)) continue;
+      if (!Number.isInteger(httpPort) || httpPort <= 0 || httpPort > 65535) continue;
+      if (!csrfToken) continue;
+      return {
+        lsAddress: `127.0.0.1:${httpPort}`,
+        csrfToken,
+        projectId: '',
+        pid,
+        updatedAt: new Date(mtimeMs || Date.now()).toISOString(),
+      };
+    } catch {
+      // ignore malformed hub_*.json
+    }
+  }
+  return null;
+}
+
+export function readLsBridge(dataDir = getOrchestratorDataDir(), { homeDir = os.homedir() } = {}) {
+  const resolvedDataDir = path.resolve(dataDir);
+  const isDefaultDataDir = resolvedDataDir === path.resolve(getOrchestratorDataDir());
+  const bridgePath = getLsBridgePath(resolvedDataDir);
+
+  if (fs.existsSync(bridgePath)) {
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(bridgePath, 'utf8')));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const lsAddress = typeof parsed.lsAddress === 'string' ? parsed.lsAddress.trim() : '';
+        const csrfToken = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
+        if (lsAddress && csrfToken) {
+          const pid = Number(parsed.pid) || null;
+          if (!isDefaultDataDir || !pid || isPidAlive(pid)) {
+            return {
+              lsAddress,
+              csrfToken,
+              projectId: String(parsed.projectId || ''),
+              pid,
+              updatedAt: String(parsed.updatedAt || ''),
+            };
+          }
+        }
+      }
+    } catch {
+      if (!isDefaultDataDir) return null;
+    }
+  } else if (!isDefaultDataDir) {
+    return null;
+  }
+
+  if (isDefaultDataDir) {
+    return readLivePrimaryDaemonHub(homeDir);
+  }
+  return null;
 }
 
 export function getActivityLogPath() {
@@ -1122,6 +1183,31 @@ export function loadConfig(overrides = {}) {
     500;
   const parsedSlowMcp = Number(rawSlowMcp);
   const slowMcpMs = Number.isFinite(parsedSlowMcp) && parsedSlowMcp > 0 ? Math.floor(parsedSlowMcp) : 500;
+  const allowRemoteBridge =
+    parseBoolOption(overrides.allowRemoteBridge) ??
+    parseBoolOption(process.env.AGY_BRIDGE_ALLOW_REMOTE) ??
+    parseBoolOption(fileCfg.allowRemoteBridge) ??
+    false;
+  const remoteBridgeToken = String(
+    overrides.remoteBridgeToken ??
+      process.env.AGY_BRIDGE_REMOTE_TOKEN ??
+      fileCfg.remoteBridgeToken ??
+      '',
+  )
+    .trim()
+    .slice(0, 256);
+  const rawBridgeHeartbeat =
+    overrides.bridgeHeartbeatMs ??
+    process.env.AGY_BRIDGE_HEARTBEAT_MS ??
+    fileCfg.bridgeHeartbeatMs ??
+    15_000;
+  const parsedBridgeHeartbeat = Number(rawBridgeHeartbeat);
+  const bridgeHeartbeatMs = Math.max(
+    25,
+    Number.isFinite(parsedBridgeHeartbeat) && parsedBridgeHeartbeat > 0
+      ? Math.floor(parsedBridgeHeartbeat)
+      : 15_000,
+  );
   const projectMap = overrides.projectMap || null;
 
   if (noAuth && (publicUrl || (host !== '127.0.0.1' && host !== 'localhost'))) {
@@ -1182,6 +1268,9 @@ export function loadConfig(overrides = {}) {
     sseKeepaliveMs,
     selfKeepaliveMs,
     slowMcpMs,
+    allowRemoteBridge,
+    remoteBridgeToken,
+    bridgeHeartbeatMs,
     projectMap,
   };
 }

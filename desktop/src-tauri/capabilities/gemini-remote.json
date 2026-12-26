@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "gemini-remote",
+  "description": "Least-privilege capability enabling gemini_dom_bridge.js on Gemini child WebViews to emit DOM events to Rust.",
+  "local": false,
+  "webviews": ["gemini-*"],
+  "remote": {
+    "urls": [
+      "https://gemini.google.com/*",
+      "https://*.gemini.google.com/*"
+    ]
+  },
+  "permissions": [
+    "core:default"
+  ]
+}

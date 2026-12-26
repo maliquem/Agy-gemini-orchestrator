@@ -275,7 +275,8 @@
 
   function isComposerEmpty(el) {
     if (!el) return true;
-    const raw = 'value' in el && el.tagName === 'TEXTAREA' ? el.value : el.textContent;
+    const tag = String(el.tagName || '').toUpperCase();
+    const raw = 'value' in el && (tag === 'TEXTAREA' || tag === 'INPUT') ? el.value : el.textContent;
     return String(raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim() === '';
   }
 
@@ -397,9 +398,193 @@
     });
   }
 
+  function getControlLabel(el) {
+    if (!el) return '';
+    const cleanText = (s) =>
+      String(s || '')
+        .replace(/\u200B/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const direct = cleanText(extractStructuredDomText(el) || el.innerText || el.textContent);
+    if (direct) return direct;
+
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'INPUT') {
+      const associatedLabel = el.labels?.[0] || el.closest?.('label') || null;
+      if (associatedLabel) {
+        const lblText = cleanText(
+          extractStructuredDomText(associatedLabel) || associatedLabel.innerText || associatedLabel.textContent,
+        );
+        if (lblText) return lblText;
+      }
+      const labelledBy = String(el.getAttribute?.('aria-labelledby') || '').trim();
+      if (labelledBy && typeof document.getElementById === 'function') {
+        const parts = labelledBy
+          .split(/\s+/)
+          .map((id) => document.getElementById(id))
+          .filter(Boolean)
+          .map((node) => cleanText(extractStructuredDomText(node) || node.innerText || node.textContent))
+          .filter(Boolean);
+        if (parts.length > 0) return parts.join(' ');
+      }
+      const id = String(el.id || el.getAttribute?.('id') || '').trim();
+      if (id && typeof document.querySelectorAll === 'function') {
+        for (const lbl of safeQuerySelectorAll(document, 'label[for]')) {
+          if (lbl.getAttribute?.('for') === id) {
+            const forText = cleanText(extractStructuredDomText(lbl) || lbl.innerText || lbl.textContent);
+            if (forText) return forText;
+          }
+        }
+      }
+    }
+
+    return cleanText(el.getAttribute?.('aria-label') || el.getAttribute?.('value') || '');
+  }
+
+  function getOptionKind(el) {
+    const tag = String(el?.tagName || '').toUpperCase();
+    const role = String(el?.getAttribute?.('role') || '').toLowerCase();
+    const inputType = String(el?.type || el?.getAttribute?.('type') || '').toLowerCase();
+    if (tag === 'MAT-CHECKBOX' || role === 'checkbox' || (tag === 'INPUT' && inputType === 'checkbox')) {
+      return 'checkbox';
+    }
+    if (tag === 'MAT-RADIO-BUTTON' || role === 'radio' || (tag === 'INPUT' && inputType === 'radio')) {
+      return 'radio';
+    }
+    return 'button';
+  }
+
+  function isOptionChecked(el) {
+    if (!el) return false;
+    if (el.checked === true) return true;
+    const ariaChecked = String(el.getAttribute?.('aria-checked') || '').toLowerCase();
+    if (ariaChecked === 'true') return true;
+    const inner = el.querySelector?.('input[type="radio"], input[type="checkbox"]');
+    if (inner && (inner.checked === true || String(inner.getAttribute?.('aria-checked') || '').toLowerCase() === 'true')) {
+      return true;
+    }
+    return Boolean(
+      el.classList?.contains?.('mat-mdc-radio-checked') ||
+        el.classList?.contains?.('mat-mdc-checkbox-checked') ||
+        el.classList?.contains?.('mat-radio-checked') ||
+        el.classList?.contains?.('mat-checkbox-checked'),
+    );
+  }
+
+  function findDecisionQuestionText({ cardEl = null, outerTurn = null, msgEl = null, excludeLabels = [] } = {}) {
+    const excludeNorm = new Set(
+      (excludeLabels || []).map((l) => Logic.normalizeTextForMatch(l)).filter(Boolean),
+    );
+    if (cardEl) {
+      const headerEls = safeQuerySelectorAll(
+        cardEl,
+        '[class*="question" i], [class*="prompt" i], [class*="title" i], [class*="header" i], h1, h2, h3, h4, p',
+      );
+      for (const h of headerEls) {
+        if (!isElementEffectivelyVisible(h)) continue;
+        const txt = getControlLabel(h);
+        const norm = Logic.normalizeTextForMatch(txt);
+        if (!norm || excludeNorm.has(norm) || CONFIRM_CARD_BTN_RE.test(norm)) continue;
+        return txt.slice(0, 420);
+      }
+    }
+    const sourceEl = msgEl || outerTurn;
+    if (!sourceEl) return '';
+    const raw = String(
+      extractStructuredDomText(sourceEl) || sourceEl.innerText || sourceEl.textContent || '',
+    )
+      .replace(/\u200B/g, '')
+      .trim();
+    if (!raw) return '';
+    const keptLines = raw.split(/\r?\n/).filter((line) => {
+      const norm = Logic.normalizeTextForMatch(line);
+      if (!norm) return true;
+      return !excludeNorm.has(norm);
+    });
+    const paragraphs = keptLines
+      .join('\n')
+      .split(/\n{2,}/)
+      .map((p) => p.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (paragraphs.length === 0) return '';
+    for (let i = paragraphs.length - 1; i >= 0; i--) {
+      if (/[?:]$/.test(paragraphs[i])) {
+        return paragraphs[i].slice(0, 420);
+      }
+    }
+    return paragraphs[paragraphs.length - 1].slice(0, 420);
+  }
+
+  function buildDecisionCardResult({
+    reason,
+    cardEl = null,
+    outerTurn = null,
+    msgEl = null,
+    optionElements = [],
+    freeTextInputEl = null,
+    submitButtonEl = null,
+  }) {
+    const keptElements = [];
+    const options = [];
+    for (const el of optionElements || []) {
+      if (options.length >= 12) break;
+      const kind = getOptionKind(el);
+      let label = getControlLabel(el);
+      if (!label && (kind === 'radio' || kind === 'checkbox')) {
+        label = `Option ${options.length + 1}`;
+      }
+      if (!label) continue;
+      options.push({
+        index: options.length,
+        label,
+        kind,
+        checked: isOptionChecked(el),
+      });
+      keptElements.push(el);
+    }
+    const multiSelect = options.some((o) => o.kind === 'checkbox');
+    const freeTextPlaceholder = freeTextInputEl
+      ? String(
+          freeTextInputEl.getAttribute?.('placeholder') ||
+            freeTextInputEl.placeholder ||
+            freeTextInputEl.getAttribute?.('aria-label') ||
+            '',
+        )
+          .trim()
+          .slice(0, 120)
+      : '';
+    const submitLabel = submitButtonEl ? getControlLabel(submitButtonEl).slice(0, 80) : '';
+    const excludeLabels = options.map((o) => o.label);
+    if (submitLabel) excludeLabels.push(submitLabel);
+    const questionText = findDecisionQuestionText({ cardEl, outerTurn, msgEl, excludeLabels });
+    const rawCard = {
+      reason,
+      questionText,
+      promptExcerpt: questionText,
+      multiSelect,
+      options,
+      hasFreeTextInput: Boolean(freeTextInputEl),
+      freeTextPlaceholder,
+      submitLabel,
+      submitButtonLabel: submitLabel,
+    };
+    const decisionCard =
+      typeof Logic?.normalizeDecisionCard === 'function' ? Logic.normalizeDecisionCard(rawCard) : rawCard;
+    return {
+      active: true,
+      reason,
+      decisionCard,
+      _controls: {
+        optionElements: keptElements,
+        freeTextInputEl: freeTextInputEl || null,
+        submitButtonEl: submitButtonEl || null,
+      },
+    };
+  }
+
   function detectActiveDecisionWidget({ latestTurnRole = 'none', lastTurn = null, msgEl = null } = {}) {
     if (latestTurnRole !== 'assistant') {
-      return { active: false, reason: '' };
+      return { active: false, reason: '', decisionCard: null, _controls: null };
     }
     const outerTurn = msgEl?.closest?.('model-response, [data-message-author-role="model"]') || lastTurn || msgEl || null;
     const composerEl = queryFirstMatching(state.customSelectors.composer).el;
@@ -434,6 +619,57 @@
       return false;
     };
 
+    const TEXT_INPUT_SELECTOR =
+      'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]):not([type="range"]):not([type="color"]), textarea';
+
+    const collectScopedButtons = (
+      scopeRoot,
+      { includeRoleOption = false, includeDisabledConfirm = false } = {},
+    ) => {
+      const sel = includeRoleOption ? 'button, [role="button"], [role="option"]' : 'button, [role="button"]';
+      const items = [];
+      for (const btn of safeQuerySelectorAll(scopeRoot, sel)) {
+        if (scopeRoot === document && !isInsideLatestDecisionScope(btn)) continue;
+        if (
+          btn.matches?.('.follow-up-chip, followup-suggestion button, suggestion-chip button') ||
+          btn.closest?.('.follow-up-chip, followup-suggestion, suggestion-chip, [data-test-id*="followup" i]')
+        ) {
+          continue;
+        }
+        if (!isElementEffectivelyVisible(btn)) continue;
+        const label = getControlLabel(btn);
+        const normLabel = Logic.normalizeTextForMatch(label);
+        if (!normLabel || ACTION_CHIP_EXCLUDE_RE.test(normLabel)) continue;
+        const disabled = isControlDisabled(btn);
+        if (disabled && !(includeDisabledConfirm && CONFIRM_CARD_BTN_RE.test(normLabel))) continue;
+        items.push({ btn, label, normLabel, disabled });
+      }
+      const surviving = new Set(items.map((x) => x.btn));
+      return items.filter(({ btn }) => {
+        for (const other of surviving) {
+          if (other !== btn && other.contains?.(btn)) return false;
+        }
+        return true;
+      });
+    };
+
+    const findSeparateSubmitButton = (buttons, optionEls) => {
+      const optSet = new Set(optionEls || []);
+      for (const item of buttons) {
+        const btn = item.btn;
+        if (optSet.has(btn)) continue;
+        if ([...optSet].some((o) => o === btn || o.contains?.(btn) || btn.contains?.(o))) continue;
+        if (CONFIRM_CARD_BTN_RE.test(item.normLabel)) {
+          return btn;
+        }
+      }
+      return null;
+    };
+
+    const inTurnInputs = safeQuerySelectorAll(document, TEXT_INPUT_SELECTOR).filter(
+      (el) => isEditableTextInput(el) && isInsideLatestDecisionScope(el) && isEnabledVisibleControl(el),
+    );
+
     // 1. Radio or checkbox option groups (ask_question single/multi-select cards)
     const radioCheckboxControls = deduplicateAncestors(
       safeQuerySelectorAll(document, DECISION_OPTION_SELECTOR).filter(
@@ -441,7 +677,19 @@
       ),
     );
     if (radioCheckboxControls.length >= 2) {
-      return { active: true, reason: 'radio_or_checkbox_options' };
+      const scopedButtons = collectScopedButtons(document, {
+        includeRoleOption: false,
+        includeDisabledConfirm: true,
+      });
+      const submitButtonEl = findSeparateSubmitButton(scopedButtons, radioCheckboxControls);
+      return buildDecisionCardResult({
+        reason: 'radio_or_checkbox_options',
+        outerTurn,
+        msgEl,
+        optionElements: radioCheckboxControls,
+        freeTextInputEl: inTurnInputs[0] || null,
+        submitButtonEl,
+      });
     }
 
     // 2. Gemini clarification / ask_question / confirmation custom card containers
@@ -449,69 +697,90 @@
       (card) => isInsideLatestDecisionScope(card) && isElementEffectivelyVisible(card),
     );
     for (const card of cards) {
-      const controls = deduplicateAncestors(
-        safeQuerySelectorAll(
-          card,
-          'button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], mat-radio-button, mat-checkbox, input, textarea',
-        ).filter((ctrl) => {
-          if (isControlDisabled(ctrl)) return false;
-          const tag = String(ctrl.tagName || '').toUpperCase();
-          const inputType = String(ctrl.type || ctrl.getAttribute?.('type') || 'text').toLowerCase();
-          if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['radio', 'checkbox', 'button', 'submit'].includes(inputType))) {
-            return isEditableTextInput(ctrl) && isElementEffectivelyVisible(ctrl);
-          }
-          const rawLabel =
-            extractStructuredDomText(ctrl) || ctrl.innerText || ctrl.textContent || ctrl.getAttribute?.('aria-label') || '';
-          const normLabel = Logic.normalizeTextForMatch(rawLabel);
-          if (normLabel && ACTION_CHIP_EXCLUDE_RE.test(normLabel)) return false;
-          return isElementEffectivelyVisible(ctrl);
-        }),
+      const cardRadioCheckbox = deduplicateAncestors(
+        safeQuerySelectorAll(card, DECISION_OPTION_SELECTOR).filter((el) => isEnabledVisibleControl(el)),
       );
-      const hasEditableInput = controls.some((ctrl) => isEditableTextInput(ctrl));
-      if (hasEditableInput || controls.length >= 2) {
-        return { active: true, reason: 'decision_custom_card' };
+      const cardTextInputs = safeQuerySelectorAll(card, TEXT_INPUT_SELECTOR).filter(
+        (el) => isEditableTextInput(el) && isEnabledVisibleControl(el),
+      );
+      const cardAllButtons = collectScopedButtons(card, {
+        includeRoleOption: true,
+        includeDisabledConfirm: true,
+      }).filter(
+        (item) =>
+          !cardRadioCheckbox.some((rc) => rc === item.btn || rc.contains?.(item.btn) || item.btn.contains?.(rc)),
+      );
+      const cardEnabledButtons = cardAllButtons.filter((item) => !item.disabled);
+      if (cardTextInputs.length > 0 || cardRadioCheckbox.length + cardEnabledButtons.length >= 2) {
+        const freeTextInputEl = cardTextInputs[0] || null;
+        let optionElements = [];
+        let submitButtonEl = null;
+        if (cardRadioCheckbox.length > 0) {
+          optionElements = cardRadioCheckbox;
+          submitButtonEl = findSeparateSubmitButton(cardAllButtons, optionElements);
+        } else if (cardTextInputs.length > 0) {
+          submitButtonEl = findSeparateSubmitButton(cardAllButtons, []);
+          optionElements = cardEnabledButtons.filter((b) => b.btn !== submitButtonEl).map((b) => b.btn);
+        } else {
+          const nonConfirmButtons = cardEnabledButtons.filter((b) => !CONFIRM_CARD_BTN_RE.test(b.normLabel));
+          const sepConfirm = findSeparateSubmitButton(
+            cardAllButtons,
+            nonConfirmButtons.map((b) => b.btn),
+          );
+          if (sepConfirm && nonConfirmButtons.length >= 2) {
+            optionElements = nonConfirmButtons.map((b) => b.btn);
+            submitButtonEl = sepConfirm;
+          } else {
+            optionElements = cardEnabledButtons.map((b) => b.btn);
+            submitButtonEl = null;
+          }
+        }
+        return buildDecisionCardResult({
+          reason: 'decision_custom_card',
+          cardEl: card,
+          outerTurn,
+          msgEl,
+          optionElements,
+          freeTextInputEl,
+          submitButtonEl,
+        });
       }
     }
 
     // 3. In-turn free-text input ("Outro / Other" input inside the response)
-    const inTurnInputs = safeQuerySelectorAll(
-      document,
-      'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]):not([type="range"]):not([type="color"]), textarea',
-    ).filter((el) => isEditableTextInput(el) && isInsideLatestDecisionScope(el) && isEnabledVisibleControl(el));
     if (inTurnInputs.length > 0) {
-      return { active: true, reason: 'in_turn_text_input' };
+      const scopedButtons = collectScopedButtons(document, {
+        includeRoleOption: false,
+        includeDisabledConfirm: true,
+      });
+      const submitButtonEl = findSeparateSubmitButton(scopedButtons, radioCheckboxControls);
+      return buildDecisionCardResult({
+        reason: 'in_turn_text_input',
+        outerTurn,
+        msgEl,
+        optionElements: radioCheckboxControls,
+        freeTextInputEl: inTurnInputs[0],
+        submitButtonEl,
+      });
     }
 
     // 4. Tool/Action confirmation buttons or multi-choice card with Submit/Skip/Confirm/Allow
-    const scopedButtons = [];
-    for (const btn of safeQuerySelectorAll(document, 'button, [role="button"]')) {
-      if (!isInsideLatestDecisionScope(btn)) continue;
-      if (
-        btn.matches?.('.follow-up-chip, followup-suggestion button, suggestion-chip button') ||
-        btn.closest?.('.follow-up-chip, followup-suggestion, suggestion-chip, [data-test-id*="followup" i]')
-      ) {
-        continue;
-      }
-      if (isControlDisabled(btn)) continue;
-      const rawLabel =
-        extractStructuredDomText(btn) || btn.innerText || btn.textContent || btn.getAttribute?.('aria-label') || '';
-      const normLabel = Logic.normalizeTextForMatch(rawLabel);
-      if (!normLabel || ACTION_CHIP_EXCLUDE_RE.test(normLabel)) continue;
-      if (!isElementEffectivelyVisible(btn)) continue;
-      scopedButtons.push({ btn, normLabel });
-    }
-    const survivingSet = new Set(scopedButtons.map((b) => b.btn));
-    const candidateButtons = scopedButtons.filter(({ btn }) => {
-      for (const other of survivingSet) {
-        if (other !== btn && other.contains?.(btn)) return false;
-      }
-      return true;
+    const candidateButtons = collectScopedButtons(document, {
+      includeRoleOption: false,
+      includeDisabledConfirm: false,
     });
     if (candidateButtons.length >= 2 && candidateButtons.some((b) => CONFIRM_CARD_BTN_RE.test(b.normLabel))) {
-      return { active: true, reason: 'confirm_or_choice_buttons' };
+      return buildDecisionCardResult({
+        reason: 'confirm_or_choice_buttons',
+        outerTurn,
+        msgEl,
+        optionElements: candidateButtons.map((b) => b.btn),
+        freeTextInputEl: null,
+        submitButtonEl: null,
+      });
     }
 
-    return { active: false, reason: '' };
+    return { active: false, reason: '', decisionCard: null, _controls: null };
   }
 
   function collectLatestFollowUpChips({ msgEl = null, lastTurn = null, excludeNormText = '' } = {}) {
@@ -651,6 +920,7 @@
         selectorAudit: audit,
         awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
         decisionCardReason: domMeta.decisionCardReason,
+        decisionCard: domMeta.decisionCard,
       })
       .then((res) => {
         if (isTornDown) return;
@@ -691,6 +961,7 @@
               continueChipLabel: domMeta.continueChipLabel,
               awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
               decisionCardReason: domMeta.decisionCardReason,
+              decisionCard: domMeta.decisionCard,
             })
             .catch(() => {});
         }
@@ -793,12 +1064,17 @@
     }
   }
 
-  function stepInsertPrompt(promptText, { force = false } = {}) {
+  function stepInsertPrompt(promptText, { force = false, ensureMention = true } = {}) {
     const rawTrimmed = String(promptText || '').trim();
     if (!rawTrimmed) return { ok: false, inserted: false, reason: 'empty_prompt' };
-    const text = typeof Logic?.ensureOrchestratorMention === 'function' ? Logic.ensureOrchestratorMention(rawTrimmed) : rawTrimmed;
+    const shouldEnsureMention = ensureMention !== false;
     const mentionPrefix = Logic?.ORCHESTRATOR_MENTION_PREFIX || '@Agy Gemini Orchestrator ';
-    const bodyAfterMention = text.startsWith(mentionPrefix) ? text.slice(mentionPrefix.length) : '';
+    const text = shouldEnsureMention
+      ? typeof Logic?.ensureOrchestratorMention === 'function'
+        ? Logic.ensureOrchestratorMention(rawTrimmed)
+        : rawTrimmed
+      : rawTrimmed;
+    const bodyAfterMention = shouldEnsureMention && text.startsWith(mentionPrefix) ? text.slice(mentionPrefix.length) : '';
 
     const audit = auditSelectors();
     if (!force && isStreamingNow(audit)) {
@@ -851,7 +1127,7 @@
 
     const ok = !isComposerEmpty(composer);
     if (ok) {
-      state.pendingMentionBody = bodyAfterMention;
+      state.pendingMentionBody = shouldEnsureMention ? bodyAfterMention : '';
     }
     return { ok, inserted: ok, ...(ok ? {} : { reason: 'insert_failed' }) };
   }
@@ -1027,6 +1303,7 @@
       continueChipLabel,
       awaitingUserDecisionCard: Boolean(decision.active),
       decisionCardReason: decision.reason || '',
+      decisionCard: decision.active ? decision.decisionCard : null,
       chips,
     };
   }
@@ -1056,22 +1333,234 @@
       continueChipLabel: domMeta.continueChipLabel,
       awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
       decisionCardReason: domMeta.decisionCardReason,
+      decisionCard: domMeta.decisionCard,
       assistantText,
       turnHash: assistantText ? Logic.fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '',
     };
   }
 
-  async function injectAndSendPrompt(promptText, { force = false } = {}) {
-    const ins = stepInsertPrompt(promptText, { force });
+  async function injectAndSendPrompt(promptText, { force = false, ensureMention = true } = {}) {
+    const ins = stepInsertPrompt(promptText, { force, ensureMention });
     if (!ins.ok) {
       return { ok: false, sent: false, reason: ins.reason || 'insert_failed' };
     }
-    await new Promise((r) => setTimeout(r, 100));
-    stepResolveMention();
+    if (ensureMention !== false) {
+      await new Promise((r) => setTimeout(r, 100));
+      stepResolveMention();
+    }
     await new Promise((r) => setTimeout(r, 100));
     stepSubmitPrompt();
     await new Promise((r) => setTimeout(r, 900));
     return stepVerifyPrompt();
+  }
+
+  function clickControlElement(el) {
+    if (!el) return;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'MAT-RADIO-BUTTON' || tag === 'MAT-CHECKBOX') {
+      const inner = el.querySelector?.('input[type="radio"], input[type="checkbox"], label');
+      if (inner && typeof inner.click === 'function') {
+        inner.click();
+        return;
+      }
+    }
+    if (typeof el.click === 'function') {
+      el.click();
+      return;
+    }
+    el.querySelector?.('input, button, label')?.click?.();
+  }
+
+  function parseStrictOptionIndex(raw) {
+    if (typeof raw === 'number') {
+      return Number.isInteger(raw) && raw >= 0 ? raw : -1;
+    }
+    if (typeof raw === 'string') {
+      const t = raw.trim();
+      if (/^\d+$/.test(t)) return Number.parseInt(t, 10);
+    }
+    return -1;
+  }
+
+  async function actuateDecisionInDom(request = {}) {
+    const {
+      mode = 'card_option',
+      optionIndices = [],
+      optionLabels = [],
+      freeText = '',
+      promptText = '',
+      ensureMention = true,
+      force = true,
+      stepDelayMs = 100,
+      verifyDelayMs = 900,
+    } = request || {};
+
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+    const reqLabels = (Array.isArray(optionLabels) ? optionLabels : [])
+      .map((l) => String(l || '').trim())
+      .filter(Boolean);
+
+    const runComposerFallback = async (actuatedMode, rawText) => {
+      const text = String(rawText || '').trim();
+      if (!text) {
+        return { ok: false, actuatedMode, sent: false, reason: 'empty_prompt' };
+      }
+      const shouldEnsureMention = ensureMention !== false;
+      const ins = stepInsertPrompt(text, { force, ensureMention: shouldEnsureMention });
+      if (!ins.ok) {
+        return { ok: false, actuatedMode, sent: false, reason: ins.reason || 'insert_failed' };
+      }
+      let resolvedChip = false;
+      if (shouldEnsureMention) {
+        await sleepMs(stepDelayMs);
+        resolvedChip = Boolean(stepResolveMention().resolvedChip);
+      }
+      await sleepMs(stepDelayMs);
+      const submitRes = stepSubmitPrompt();
+      if (submitRes.immediateVerified) {
+        return { ok: true, actuatedMode, sent: true, verified: true, resolvedChip };
+      }
+      await sleepMs(verifyDelayMs);
+      return { ...stepVerifyPrompt(), actuatedMode, resolvedChip };
+    };
+
+    if (mode === 'composer_prompt') {
+      return runComposerFallback('composer_prompt', promptText || freeText);
+    }
+
+    let turns = [];
+    try {
+      turns = Array.from(
+        document.querySelectorAll(
+          'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+        ),
+      ).filter((el) => el && !el.closest?.(`#${HOST_ID}`));
+    } catch {
+      turns = [];
+    }
+    const assistantMatch = queryLastMatching(state.customSelectors.assistantMessage);
+    let latestTurnRole = 'none';
+    if (turns.length === 0) {
+      latestTurnRole = assistantMatch.el ? 'assistant' : 'none';
+    } else {
+      const lastTurnEl = turns[turns.length - 1];
+      const tag = String(lastTurnEl?.tagName || '').toLowerCase();
+      const roleAttr = String(lastTurnEl?.getAttribute?.('data-message-author-role') || '').toLowerCase();
+      latestTurnRole = tag === 'user-query' || roleAttr === 'user' ? 'user' : 'assistant';
+    }
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const decision = detectActiveDecisionWidget({
+      latestTurnRole,
+      lastTurn,
+      msgEl: assistantMatch.el || lastTurn,
+    });
+
+    if (!decision.active) {
+      const fallbackText = String(promptText || freeText || reqLabels.join(', ') || '').trim();
+      if (fallbackText) {
+        return runComposerFallback('composer_prompt_fallback', fallbackText);
+      }
+      return { ok: false, actuatedMode: 'card_option', reason: 'decision_card_not_found' };
+    }
+
+    const optionEls = decision._controls?.optionElements || [];
+    const cardOptions = decision.decisionCard?.options || [];
+    const clickedSet = new Set();
+    const clickedIndices = [];
+    const clickedLabels = [];
+    const reqIndices = Array.isArray(optionIndices) ? optionIndices : [];
+    let hadMissingOrInvalidIndex = reqIndices.length === 0;
+
+    const selectOptionElement = (idx, el) => {
+      clickedSet.add(el);
+      if (!(getOptionKind(el) === 'checkbox' && isOptionChecked(el))) {
+        clickControlElement(el);
+      }
+      clickedIndices.push(idx);
+      clickedLabels.push(cardOptions[idx]?.label || getControlLabel(el));
+    };
+
+    for (const rawIdx of reqIndices) {
+      const idx = parseStrictOptionIndex(rawIdx);
+      if (idx < 0 || idx >= optionEls.length) {
+        hadMissingOrInvalidIndex = true;
+        continue;
+      }
+      const el = optionEls[idx];
+      if (!el || isControlDisabled(el)) {
+        hadMissingOrInvalidIndex = true;
+        continue;
+      }
+      if (clickedSet.has(el)) continue;
+      selectOptionElement(idx, el);
+    }
+
+    if (hadMissingOrInvalidIndex && reqLabels.length > 0 && optionEls.length > 0) {
+      for (const rawLabel of reqLabels) {
+        const targetNorm = Logic.normalizeTextForMatch(rawLabel);
+        if (!targetNorm) continue;
+        let matchIdx = cardOptions.findIndex(
+          (opt) => Logic.normalizeTextForMatch(opt.label) === targetNorm,
+        );
+        if (matchIdx === -1) {
+          matchIdx = cardOptions.findIndex((opt) => {
+            const optNorm = Logic.normalizeTextForMatch(opt.label);
+            return Boolean(optNorm && (optNorm.includes(targetNorm) || targetNorm.includes(optNorm)));
+          });
+        }
+        if (matchIdx === -1) continue;
+        const el = optionEls[matchIdx];
+        if (!el || isControlDisabled(el) || clickedSet.has(el)) continue;
+        selectOptionElement(matchIdx, el);
+      }
+    }
+
+    const freeTextStr = String(freeText || '').trim();
+    const freeTextInputEl = decision._controls?.freeTextInputEl || null;
+    let filledFreeText = false;
+    if (freeTextStr && freeTextInputEl && !isControlDisabled(freeTextInputEl)) {
+      freeTextInputEl.focus?.();
+      setNativeInputValue(freeTextInputEl, freeTextStr);
+      dispatchInputEvents(freeTextInputEl, freeTextStr);
+      filledFreeText = true;
+    }
+
+    if (clickedIndices.length === 0 && !filledFreeText) {
+      const fallbackText = String(promptText || '').trim();
+      if (fallbackText) {
+        return runComposerFallback('composer_prompt_fallback', fallbackText);
+      }
+      return { ok: false, actuatedMode: 'card_option', reason: 'no_matching_control' };
+    }
+
+    let submittedCard = false;
+    let submitButtonEl = decision._controls?.submitButtonEl || null;
+    if (!submitButtonEl || isControlDisabled(submitButtonEl) || submitButtonEl.isConnected === false) {
+      await sleepMs(Math.min(80, Number(stepDelayMs) || 0));
+      const refreshed = detectActiveDecisionWidget({
+        latestTurnRole,
+        lastTurn,
+        msgEl: assistantMatch.el || lastTurn,
+      });
+      if (refreshed.active && refreshed._controls?.submitButtonEl) {
+        submitButtonEl = refreshed._controls.submitButtonEl;
+      }
+    } else {
+      await sleepMs(Math.min(80, Number(stepDelayMs) || 0));
+    }
+    if (submitButtonEl && !clickedSet.has(submitButtonEl) && !isControlDisabled(submitButtonEl)) {
+      clickControlElement(submitButtonEl);
+      submittedCard = true;
+    }
+
+    return {
+      ok: true,
+      actuatedMode: 'card_option',
+      clickedIndices,
+      clickedLabels,
+      filledFreeText,
+      submittedCard,
+    };
   }
 
   // --- Isolated Shadow DOM Mini-HUD ---
@@ -1406,6 +1895,7 @@
         continueChipLabel: domMeta.continueChipLabel,
         awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
         decisionCardReason: domMeta.decisionCardReason,
+        decisionCard: domMeta.decisionCard,
       })
       .then((res) => {
         if (isTornDown || !res?.ok) return;
@@ -1425,7 +1915,12 @@
       return false;
     }
     if (msg?.type === 'STEP_INSERT_PROMPT') {
-      sendResponse(stepInsertPrompt(msg.prompt, { force: Boolean(msg.force) }));
+      sendResponse(
+        stepInsertPrompt(msg.prompt, {
+          force: Boolean(msg.force),
+          ensureMention: msg.ensureMention !== false,
+        }),
+      );
       return false;
     }
     if (msg?.type === 'STEP_RESOLVE_MENTION') {
@@ -1441,9 +1936,18 @@
       return false;
     }
     if (msg?.type === 'INJECT_AND_SEND') {
-      injectAndSendPrompt(msg.prompt, { force: Boolean(msg.force) })
+      injectAndSendPrompt(msg.prompt, {
+        force: Boolean(msg.force),
+        ensureMention: msg.ensureMention !== false,
+      })
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, sent: false, reason: err?.message || String(err) }));
+      return true;
+    }
+    if (msg?.type === 'ACTUATE_DECISION') {
+      actuateDecisionInDom(msg.request || msg)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, reason: err?.message || String(err) }));
       return true;
     }
     if (msg?.type === 'RUN_SELECTOR_AUDIT') {

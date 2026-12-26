@@ -10,7 +10,10 @@
   "scripts": {
     "start": "node ./src/cli.mjs serve",
     "stdio": "node ./src/cli.mjs stdio",
-    "test": "node --test ./test/*.test.mjs"
+    "test": "node --test ./test/*.test.mjs",
+    "desktop:test": "cargo test --manifest-path desktop/src-tauri/Cargo.toml",
+    "desktop:build": "cargo build --release --manifest-path desktop/src-tauri/Cargo.toml",
+    "desktop:run": "cargo run --release --manifest-path desktop/src-tauri/Cargo.toml"
   },
   "engines": {
     "node": ">=22.0.0"

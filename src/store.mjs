@@ -141,7 +141,7 @@ function sanitizeVerification(v) {
 }
 
 export class OrchestratorStore {
-  constructor(dataDir = getOrchestratorDataDir()) {
+  constructor(dataDir = getOrchestratorDataDir(), { onEvent = null } = {}) {
     this.dataDir = path.resolve(dataDir);
     this.statePath = path.join(this.dataDir, 'state.json');
     this.controlPath = path.join(this.dataDir, 'control.json');
@@ -151,9 +151,55 @@ export class OrchestratorStore {
     this._stateMtimeMs = 0;
     this._stateSize = -1;
     this._lastStepFlushAt = 0;
+    this._eventListeners = new Set();
+    if (typeof onEvent === 'function') {
+      this._eventListeners.add(onEvent);
+    }
     ensureDir(this.cyclesDir);
     ensureDir(this.controlsDir);
     this.state = this._loadState();
+  }
+
+  addEventListener(fn) {
+    if (typeof fn !== 'function') return () => false;
+    this._eventListeners.add(fn);
+    return () => this._eventListeners.delete(fn);
+  }
+
+  removeEventListener(fn) {
+    return this._eventListeners.delete(fn);
+  }
+
+  _emitEvent(type, data) {
+    if (!this._eventListeners || this._eventListeners.size === 0) return;
+    const event = { type, data, ts: new Date().toISOString() };
+    for (const fn of [...this._eventListeners]) {
+      try {
+        fn(event);
+      } catch {
+        // non-fatal listener error
+      }
+    }
+  }
+
+  _buildCycleEventPayload(cycle, action) {
+    const latestRound =
+      Array.isArray(cycle?.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null;
+    return {
+      cycleId: cycle.id,
+      title: cycle.title,
+      repoName: cycle.repoName,
+      repoPath: cycle.repo,
+      status: cycle.status,
+      iteration: cycle.iteration,
+      maxIterations: cycle.maxIterations,
+      executorModel: cycle.executorModel,
+      conversationId: cycle.conversationId || latestRound?.conversationId || null,
+      action,
+      verificationPassed: latestRound?.verification?.passed ?? null,
+      analiseVerdict: latestRound?.analise?.verdict || null,
+      updatedAt: cycle.updatedAt,
+    };
   }
 
   _normalizeState(raw) {
@@ -575,6 +621,7 @@ export class OrchestratorStore {
       detail: `${cycle.repoName} → ${cycle.executorModel} (max ${cycle.maxIterations}x)`,
       meta: { cycleId: cycle.id, repo: cycle.repoName, model: cycle.executorModel },
     });
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'created'));
     return cycle;
   }
 
@@ -617,6 +664,7 @@ export class OrchestratorStore {
       detail: `${round.model} em ${cycle.repoName}`,
       meta: { cycleId: cycle.id, iteration, model: round.model },
     });
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'round_started'));
     return round;
   }
 
@@ -639,6 +687,14 @@ export class OrchestratorStore {
       this._lastStepFlushAt = now;
       this._persist();
     }
+    this._emitEvent('cycle_step', {
+      cycleId: cycle.id,
+      iteration: round.iteration,
+      step: clean,
+      totalSteps: round.totalSteps,
+      isAnaliseTransition: /\/analise|\banalise\b|clean\s*code\s*reviewer/i.test(clean),
+      updatedAt: cycle.updatedAt,
+    });
   }
 
   setConversationId(cycleId, conversationId, iteration = null) {
@@ -661,12 +717,14 @@ export class OrchestratorStore {
     if (targetRound) targetRound.conversationId = next;
     cycle.updatedAt = new Date().toISOString();
     this._persist();
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'conversation_bound'));
   }
 
   reconcileOrphanedCycles(reason = 'Server restarted while round was executing.') {
     const now = new Date().toISOString();
     const cleanReason = redactSecrets(String(reason || 'Server restarted while round was executing.'));
     const reconciled = [];
+    const reconciledCycles = [];
 
     for (const cycle of this.state.cycles) {
       const runningRounds = Array.isArray(cycle.rounds) ? cycle.rounds.filter((r) => r.status === 'running') : [];
@@ -697,6 +755,7 @@ export class OrchestratorStore {
         repo: cycle.repo,
         conversationIds: [...convIds],
       });
+      reconciledCycles.push(cycle);
     }
 
     if (reconciled.length > 0) {
@@ -708,6 +767,9 @@ export class OrchestratorStore {
         detail: reconciled.map((x) => x.cycleId).join(', '),
         meta: { count: reconciled.length, cycleIds: reconciled.map((x) => x.cycleId) },
       });
+      for (const cycle of reconciledCycles) {
+        this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'reconciled'));
+      }
     }
     return reconciled;
   }
@@ -775,6 +837,7 @@ export class OrchestratorStore {
       durationMs: round.durationMs,
       meta: { cycleId: cycle.id, iteration, status },
     });
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'round_finished'));
     return cycle;
   }
 
@@ -819,6 +882,7 @@ export class OrchestratorStore {
       detail: latest.review.summary || latest.review.feedback || `Round #${latest.iteration}`,
       meta: { cycleId: cycle.id, iteration: latest.iteration, verdict: normVerdict },
     });
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'reviewed'));
     return cycle;
   }
 
@@ -829,6 +893,7 @@ export class OrchestratorStore {
     cycle.updatedAt = new Date().toISOString();
     this._persist();
     this._writeCycleMarkdown(cycle);
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'status_changed'));
     return cycle;
   }
 

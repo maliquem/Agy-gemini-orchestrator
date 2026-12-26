@@ -948,6 +948,54 @@
     return { skip: false, wantCommit, wantMerge, wantPush, wantDrive, repo };
   }
 
+  function normalizeDecisionCard(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const questionText = String(src.questionText || src.promptExcerpt || '')
+      .trim()
+      .slice(0, 420);
+    const multiSelect = Boolean(src.multiSelect);
+    const rawOptions = Array.isArray(src.options) ? src.options : [];
+    const options = [];
+    for (let i = 0; i < rawOptions.length && options.length < 12; i++) {
+      const item = rawOptions[i];
+      if (!item || typeof item !== 'object') continue;
+      const label = String(item.label || item.text || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!label) continue;
+      const rawKind = String(item.kind || '').toLowerCase();
+      const kind =
+        rawKind === 'radio' || rawKind === 'checkbox' || rawKind === 'button'
+          ? rawKind
+          : multiSelect
+            ? 'checkbox'
+            : 'button';
+      const idx = Number.isInteger(item.index) && item.index >= 0 ? item.index : options.length;
+      options.push({
+        index: idx,
+        label,
+        kind,
+        checked: Boolean(item.checked),
+      });
+    }
+    const submitLabel = String(src.submitLabel || src.submitButtonLabel || '')
+      .trim()
+      .slice(0, 80);
+    return {
+      reason: String(src.reason || '').trim(),
+      questionText,
+      promptExcerpt: questionText,
+      multiSelect,
+      options,
+      hasFreeTextInput: Boolean(src.hasFreeTextInput),
+      freeTextPlaceholder: String(src.freeTextPlaceholder || '')
+        .trim()
+        .slice(0, 120),
+      submitLabel,
+      submitButtonLabel: submitLabel,
+    };
+  }
+
   return {
     DEFAULT_BRIDGE_URL,
     ORCHESTRATOR_MENTION,
@@ -962,6 +1010,7 @@
     shouldKeepChatOpen,
     classifyAssistantTurn,
     detectDisconnectSignal,
+    normalizeDecisionCard,
     computeRecoveryBackoffMs,
     findRelevantCycle,
     isCycleExplicitlyMentioned,

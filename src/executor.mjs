@@ -3359,7 +3359,7 @@ export class LoopExecutor extends EventEmitter {
               cwd: cycle.repo,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
-              env: { ...process.env },
+              env: { ...process.env, AGY_TOOLKIT_DISABLE_LS_BRIDGE: '1' },
             });
             attachChild(nextChild);
             return;
@@ -3410,7 +3410,7 @@ export class LoopExecutor extends EventEmitter {
           cwd: cycle.repo,
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env },
+          env: { ...process.env, AGY_TOOLKIT_DISABLE_LS_BRIDGE: '1' },
         });
         attachChild(child);
       } catch (spawnErr) {

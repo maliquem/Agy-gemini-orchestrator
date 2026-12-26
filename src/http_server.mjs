@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { resolveLiveAllowedRepos } from './config.mjs';
-import { handleBridgeRequest, isLoopbackRemote } from './browser_bridge.mjs';
+import { BridgeEventHub, handleBridgeRequest, isLoopbackRemote } from './browser_bridge.mjs';
 import { OAuth2Server } from './oauth.mjs';
 import { createMcpDispatcher, SUPPORTED_PROTOCOL_VERSIONS } from './mcp.mjs';
 
@@ -76,6 +76,40 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
   const mcp = createMcpDispatcher({ config, store, executor });
   const mcpSessions = new Map(); // sessionId -> expiresAt
   const activeSseResponses = new Map(); // ServerResponse -> cleanup fn
+  const mcpState = {
+    lastMcpActivityAt: null,
+    lastMcpMethod: null,
+    lastMcpToolName: null,
+    totalMcpCalls: 0,
+  };
+  const getMcpTelemetry = () => {
+    const lastMs = mcpState.lastMcpActivityAt ? Date.parse(mcpState.lastMcpActivityAt) : NaN;
+    const activeSseStreams = activeSseResponses.size;
+    const connectorWarm = Boolean(
+      activeSseStreams > 0 || (Number.isFinite(lastMs) && Date.now() - lastMs < 42 * 60 * 1000),
+    );
+    return {
+      lastMcpActivityAt: mcpState.lastMcpActivityAt,
+      lastMcpMethod: mcpState.lastMcpMethod,
+      lastMcpToolName: mcpState.lastMcpToolName,
+      totalMcpCalls: mcpState.totalMcpCalls,
+      activeSseStreams,
+      connectorWarm,
+    };
+  };
+  const bridgeEvents = new BridgeEventHub({
+    maxEvents: 120,
+    heartbeatMs: Math.max(25, Number(config.bridgeHeartbeatMs) || 15_000),
+    getHeartbeatPayload: () => ({ activeCycles: executor.activeRuns.size, mcpTelemetry: getMcpTelemetry() }),
+  });
+  let unsubscribeStoreEvents =
+    typeof store?.addEventListener === 'function'
+      ? store.addEventListener((ev) => {
+          if (ev && ev.type) {
+            bridgeEvents.emit(ev.type, ev.data || {}, ev.ts ? { ts: ev.ts } : undefined);
+          }
+        })
+      : null;
   const sseKeepaliveMs = Math.max(25, Number(config.sseKeepaliveMs) || 8_000);
   const slowMcpMs = Number(config.slowMcpMs) > 0 ? Number(config.slowMcpMs) : 500;
   const selfKeepaliveMs =
@@ -283,7 +317,18 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
 
       // Loopback Companion API (/bridge/*) — strict loopback + anti-proxy + chrome-extension Origin/PNA
       if (pathname.startsWith('/bridge/')) {
-        return await handleBridgeRequest(req, res, { pathname, searchParams: url.searchParams, config, store, executor, readBody, sendJson });
+        return await handleBridgeRequest(req, res, {
+          pathname,
+          searchParams: url.searchParams,
+          config,
+          store,
+          executor,
+          readBody,
+          sendJson,
+          bridgeEvents,
+          getMcpTelemetry,
+          server,
+        });
       }
 
       // OAuth 2.1 Discovery (RFC 9728 root + path-suffixed /mcp, RFC 8414, OpenID Connect) & Registration
@@ -454,6 +499,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
               cleanupGetSse();
               return;
             }
+            mcpState.lastMcpActivityAt = new Date().toISOString();
             getSseTimer = setInterval(() => {
               if (res.writableEnded || res.destroyed || !activeSseResponses.has(res)) {
                 cleanupGetSse();
@@ -615,6 +661,27 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           sseUpgradeTimer.unref?.();
         }
 
+        if (msg?.method === 'initialize' || msg?.method === 'tools/list' || msg?.method === 'tools/call') {
+          const ts = new Date().toISOString();
+          const toolName = msg.method === 'tools/call' ? String(msg?.params?.name || '').trim() || null : null;
+          mcpState.lastMcpActivityAt = ts;
+          mcpState.lastMcpMethod = msg.method;
+          if (toolName) mcpState.lastMcpToolName = toolName;
+          mcpState.totalMcpCalls += 1;
+          bridgeEvents.emit(
+            'mcp_activity',
+            {
+              method: msg.method,
+              toolName,
+              ts,
+              totalMcpCalls: mcpState.totalMcpCalls,
+              activeSseStreams: activeSseResponses.size,
+              connectorWarm: true,
+            },
+            { ts },
+          );
+        }
+
         let reply;
         try {
           reply = await mcp.handleJsonRpc(msg, { acceptsSse, signal: abortController.signal });
@@ -740,11 +807,29 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     socket.once('close', () => openSockets.delete(socket));
   });
 
+  const cleanupBridgeEvents = () => {
+    if (unsubscribeStoreEvents) {
+      const fn = unsubscribeStoreEvents;
+      unsubscribeStoreEvents = null;
+      try {
+        fn();
+      } catch {
+        // non-fatal unsubscribe error
+      }
+    }
+    try {
+      bridgeEvents.closeAll({ closingServer: true, server });
+    } catch {
+      // non-fatal bridge SSE close error
+    }
+  };
+
   const origClose = server.close.bind(server);
   server.close = (...args) => {
     stopKeepalive();
     const ret = origClose(...args);
     closeAllSseResponses({ closingServer: true });
+    cleanupBridgeEvents();
     for (const socket of openSockets) {
       if (socket.bytesRead === 0 && !socket.destroyed) {
         try {
@@ -761,7 +846,8 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
   server.on('close', () => {
     stopKeepalive();
     closeAllSseResponses({ closingServer: true });
+    cleanupBridgeEvents();
   });
 
-  return { server, oauth, mcp, stopKeepalive };
+  return { server, oauth, mcp, stopKeepalive, bridgeEvents, getMcpTelemetry };
 }
