@@ -1,6 +1,7 @@
 use crate::telemetry::{now_iso_utc, parse_iso_utc_to_unix_secs};
 use crate::webview_manager::{
-    DecisionCardPayload, PendingQuestionPayload, TabEntry, TabKind, TabStatus,
+    DecisionCardPayload, PendingPermissionPayload, PendingQuestionPayload, TabEntry, TabKind,
+    TabStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -297,6 +298,8 @@ pub struct CycleSummary {
     pub linked_tab_hibernated: bool,
     #[serde(default)]
     pub linked_tab_question: Option<PendingQuestionPayload>,
+    #[serde(default)]
+    pub linked_tab_permission: Option<PendingPermissionPayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -323,6 +326,10 @@ pub struct NoticeItem {
     pub decision_card: Option<DecisionCardPayload>,
     #[serde(default)]
     pub retry_delivery: Option<Value>,
+    #[serde(default)]
+    pub alert_kind: Option<String>,
+    #[serde(default)]
+    pub action_buttons: Vec<String>,
     pub resolved: bool,
 }
 
@@ -342,6 +349,8 @@ impl NoticeItem {
             repo_name: None,
             decision_card: None,
             retry_delivery: None,
+            alert_kind: None,
+            action_buttons: Vec::new(),
             resolved: false,
         }
     }
@@ -691,6 +700,7 @@ pub fn parse_bridge_status_payload(
                     linked_tab_status: None,
                     linked_tab_hibernated: false,
                     linked_tab_question: None,
+                    linked_tab_permission: None,
                 });
             }
         }
@@ -1021,12 +1031,14 @@ impl WatchdogEngine {
                 continue;
             }
 
-            // Respect active streaming, user decision cards, pending questions, and active user typing!
+            // Respect active streaming, user decision cards, pending permissions/questions, and active user typing!
             if tab.status == TabStatus::Streaming
                 || tab.status == TabStatus::WaitingDecision
                 || tab.status == TabStatus::WaitingQuestion
+                || tab.status == TabStatus::WaitingPermission
                 || tab.active_decision_card.is_some()
                 || tab.pending_question.is_some()
+                || tab.pending_permission.is_some()
                 || tab.user_typing_active
             {
                 continue;
@@ -1139,12 +1151,14 @@ pub fn enrich_cycles_with_tabs(cycles: &mut [CycleSummary], tabs: &[TabEntry]) {
             cycle.linked_tab_status = Some(tab.status);
             cycle.linked_tab_hibernated = tab.hibernated;
             cycle.linked_tab_question = tab.pending_question.clone();
+            cycle.linked_tab_permission = tab.pending_permission.clone();
         } else {
             cycle.linked_tab_label = None;
             cycle.linked_tab_title = None;
             cycle.linked_tab_status = None;
             cycle.linked_tab_hibernated = false;
             cycle.linked_tab_question = None;
+            cycle.linked_tab_permission = None;
         }
     }
 }
@@ -1303,6 +1317,7 @@ pub fn should_auto_continue_tab(
     }
     if tab.user_typing_active
         || tab.pending_question.is_some()
+        || tab.pending_permission.is_some()
         || tab.active_decision_card.is_some()
     {
         return false;
@@ -1312,6 +1327,7 @@ pub fn should_auto_continue_tab(
         TabStatus::Streaming
             | TabStatus::WaitingDecision
             | TabStatus::WaitingQuestion
+            | TabStatus::WaitingPermission
             | TabStatus::Error
             | TabStatus::Complete
     ) {
@@ -1411,6 +1427,7 @@ mod tests {
             user_typing_active: typing,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec!["cyc_abc123_0001".into()],
             mentioned_conversation_ids: vec![],
@@ -1446,6 +1463,7 @@ mod tests {
             linked_tab_status: None,
             linked_tab_hibernated: false,
             linked_tab_question: None,
+            linked_tab_permission: None,
         }
     }
 

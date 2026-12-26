@@ -403,16 +403,19 @@ async function pushExtensionTabState({
       url: getTabUrl(tab),
       status: rt?.isStreaming
         ? 'streaming'
-        : rt?.waitingUserDecision
-          ? 'waiting_decision'
-          : rt?.pendingQuestion
-            ? 'waiting_question'
-            : rt?.waitingAntigravity
-              ? 'waiting_antigravity'
-              : 'idle',
+        : rt?.pendingPermission
+          ? 'waiting_permission'
+          : rt?.waitingUserDecision
+            ? 'waiting_decision'
+            : rt?.pendingQuestion
+              ? 'waiting_question'
+              : rt?.waitingAntigravity
+                ? 'waiting_antigravity'
+                : 'idle',
       hibernated: Boolean(tab?.discarded),
       boundRepo: cfg.boundRepo || '',
       pendingQuestion: rt?.pendingQuestion || null,
+      pendingPermission: rt?.pendingPermission || null,
       mentionedCycleIds: Array.isArray(rt?.mentionedCycleIds) ? rt.mentionedCycleIds : [],
       updatedAt: rt?.updatedAt || new Date().toISOString(),
     });
@@ -591,6 +594,48 @@ function notifyUser(title, message) {
     }
   } catch {
     // ignore notification errors
+  }
+}
+
+async function maybeNotifyExtensionAlert(chatId, rt, store, health, tabTitle = '') {
+  if (!chatId || !rt) return;
+  const chatConfig = getChatConfigFromStore(store, chatId);
+  const mirror =
+    typeof Logic?.shouldExtensionEnterMirrorMode === 'function'
+      ? Logic.shouldExtensionEnterMirrorMode({
+          coordination: health?.bridgeStatus?.coordination || null,
+          chatId,
+          boundRepo: chatConfig?.boundRepo || '',
+        })
+      : { mirror: false };
+  const label = chatConfig?.label || tabTitle || 'Gemini';
+
+  if (rt.pendingPermission?.promptText) {
+    const pKey = `${rt.pendingPermission.permissionHash || ''}|${rt.pendingPermission.promptText}`;
+    if (rt.lastNotifiedPermissionKey !== pKey) {
+      await updateTabRuntime(chatId, (prev) => ({ ...prev, lastNotifiedPermissionKey: pKey }));
+      if (!mirror.mirror) {
+        notifyUser(`Permissão necessária · ${label}`, rt.pendingPermission.promptText);
+      }
+    }
+    return;
+  }
+  if (rt.lastNotifiedPermissionKey) {
+    await updateTabRuntime(chatId, (prev) => ({ ...prev, lastNotifiedPermissionKey: '' }));
+  }
+
+  if (rt.pendingQuestion?.questionText) {
+    const qKey = `${rt.pendingQuestion.turnHash || ''}|${rt.pendingQuestion.questionText}`;
+    if (rt.lastNotifiedQuestionKey !== qKey) {
+      await updateTabRuntime(chatId, (prev) => ({ ...prev, lastNotifiedQuestionKey: qKey }));
+      if (!mirror.mirror) {
+        notifyUser(`Pergunta do Gemini · ${label}`, rt.pendingQuestion.questionText);
+      }
+    }
+    return;
+  }
+  if (rt.lastNotifiedQuestionKey) {
+    await updateTabRuntime(chatId, (prev) => ({ ...prev, lastNotifiedQuestionKey: '' }));
   }
 }
 
@@ -930,6 +975,10 @@ function createDefaultRuntime(chatId) {
     awaitingUserDecisionCard: false,
     decisionCardReason: '',
     waitingUserDecision: false,
+    pendingQuestion: null,
+    pendingPermission: null,
+    lastNotifiedQuestionKey: '',
+    lastNotifiedPermissionKey: '',
     lastTurnHash: '',
     lastDecisionLoggedTurnHash: '',
     lastAutoDispatchedTurnHash: '',
@@ -1380,6 +1429,8 @@ async function applyTabStateToRuntime({
   continueChipLabel,
   awaitingUserDecisionCard,
   decisionCardReason,
+  pendingQuestion = undefined,
+  pendingPermission = undefined,
   store,
   health,
 }) {
@@ -1482,8 +1533,20 @@ async function applyTabStateToRuntime({
         nextLatestTurnRole !== 'user' &&
         (nextAwaitingCard || nextLastTurnClassification?.kind === 'WAITING_USER_DECISION'),
     );
+    const nextPendingQuestion =
+      pendingQuestion !== undefined
+        ? pendingQuestion || null
+        : nowStreaming || nextLatestTurnRole === 'user'
+          ? null
+          : prev.pendingQuestion || null;
+    const nextPendingPermission =
+      pendingPermission !== undefined
+        ? pendingPermission || null
+        : prev.pendingPermission || null;
     const nextConsecutiveRecoveries =
-      nextWaitingAntigravity || nextWaitingUserDecision ? 0 : prev.consecutiveAutoRecoveries || 0;
+      nextWaitingAntigravity || nextWaitingUserDecision || nextPendingPermission
+        ? 0
+        : prev.consecutiveAutoRecoveries || 0;
 
     const nextDisconnect = disconnectSignal?.detected ? disconnectSignal : null;
     const nextSelectorAudit = selectorAudit || prev.selectorAudit;
@@ -1528,6 +1591,8 @@ async function applyTabStateToRuntime({
       Boolean(prev.awaitingUserDecisionCard) === nextAwaitingCard &&
       (prev.decisionCardReason || '') === nextDecisionReason &&
       Boolean(prev.waitingUserDecision) === nextWaitingUserDecision &&
+      JSON.stringify(prev.pendingQuestion || null) === JSON.stringify(nextPendingQuestion) &&
+      JSON.stringify(prev.pendingPermission || null) === JSON.stringify(nextPendingPermission) &&
       (prev.consecutiveAutoRecoveries || 0) === nextConsecutiveRecoveries &&
       prev.trackedCycleId === nextTrackedCycleId &&
       JSON.stringify(prev.mentionedCycleIds || []) === JSON.stringify(nextMentionedCycleIds) &&
@@ -1553,6 +1618,8 @@ async function applyTabStateToRuntime({
       awaitingUserDecisionCard: nextAwaitingCard,
       decisionCardReason: nextDecisionReason,
       waitingUserDecision: nextWaitingUserDecision,
+      pendingQuestion: nextPendingQuestion,
+      pendingPermission: nextPendingPermission,
       lastTurnClassification: nextLastTurnClassification,
       consecutiveAutoRecoveries: nextConsecutiveRecoveries,
       selectorAudit: nextSelectorAudit,
@@ -1674,6 +1741,8 @@ async function processSettledTurn({
   selectorAudit = null,
   awaitingUserDecisionCard = false,
   decisionCardReason = '',
+  pendingQuestion = undefined,
+  pendingPermission = undefined,
 }) {
   if (!chatId || !turnHash) {
     return { ok: false, reason: !chatId ? 'missing_chat_id' : 'missing_turn_hash' };
@@ -1718,6 +1787,8 @@ async function processSettledTurn({
         awaitingUserDecisionCard: Boolean(awaitingUserDecisionCard),
         decisionCardReason: awaitingUserDecisionCard ? (decisionCardReason || 'dom_decision_card') : '',
         waitingUserDecision: classification.kind === 'WAITING_USER_DECISION' ? prev.waitingUserDecision : false,
+        ...(pendingQuestion !== undefined ? { pendingQuestion: pendingQuestion || null } : {}),
+        ...(pendingPermission !== undefined ? { pendingPermission: pendingPermission || null } : {}),
         lastTurnSettledAt: Date.now(),
         disconnectSignal: null,
         consecutiveAutoRecoveries: 0,
@@ -1989,6 +2060,8 @@ async function pollAllMonitoredTabs() {
       const prevWaitingId = existingRt?.waitingAntigravityCycleId || '';
       const prevWaiting = Boolean(existingRt?.waitingAntigravity);
       const prevWaitingUserDecision = Boolean(existingRt?.waitingUserDecision);
+      const prevPendingQ = JSON.stringify(existingRt?.pendingQuestion || null);
+      const prevPendingP = JSON.stringify(existingRt?.pendingPermission || null);
       let rt = await applyTabStateToRuntime({
         chatId: snapChatId,
         tabId: tab.id,
@@ -2002,6 +2075,8 @@ async function pollAllMonitoredTabs() {
         continueChipLabel: snap.continueChipLabel,
         awaitingUserDecisionCard: snap.awaitingUserDecisionCard,
         decisionCardReason: snap.decisionCardReason,
+        pendingQuestion: snap.pendingQuestion,
+        pendingPermission: snap.pendingPermission,
         store,
         health,
       });
@@ -2010,8 +2085,11 @@ async function pollAllMonitoredTabs() {
         rt &&
         (Boolean(rt.waitingAntigravity) !== prevWaiting ||
           (rt.waitingAntigravityCycleId || '') !== prevWaitingId ||
-          Boolean(rt.waitingUserDecision) !== prevWaitingUserDecision)
+          Boolean(rt.waitingUserDecision) !== prevWaitingUserDecision ||
+          JSON.stringify(rt.pendingQuestion || null) !== prevPendingQ ||
+          JSON.stringify(rt.pendingPermission || null) !== prevPendingP)
       ) {
+        await maybeNotifyExtensionAlert(snapChatId, rt, store, health, tab?.title || '');
         await syncTabsForChat(snapChatId, store, health.bridgeStatus, rt);
       }
 
@@ -2088,6 +2166,8 @@ async function pollAllMonitoredTabs() {
               selectorAudit: snap.selectorAudit || null,
               awaitingUserDecisionCard: Boolean(snap.awaitingUserDecisionCard),
               decisionCardReason: snap.decisionCardReason || '',
+              pendingQuestion: snap.pendingQuestion,
+              pendingPermission: snap.pendingPermission,
             }).catch(() => {}),
           );
         }
@@ -2244,6 +2324,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       };
     }
 
+    if (type === 'PERMISSION_STATE_CHANGED') {
+      const store = await readStore();
+      const chatId = resolveMessageChatId(msg, sender);
+      if (!chatId) return { ok: false, reason: 'missing_chat_id' };
+      const health = await queryBridgeHealth(store.bridgeUrl, { light: true });
+      const rt = await updateTabRuntime(chatId, (prev) => ({
+        ...prev,
+        tabId: sender?.tab?.id || prev.tabId,
+        pendingPermission: msg.pendingPermission || null,
+      }));
+      await maybeNotifyExtensionAlert(chatId, rt, store, health, sender?.tab?.title || '');
+      await syncTabsForChat(chatId, store, health.bridgeStatus, rt);
+      return { ok: true, tabRuntime: rt };
+    }
+
     if (type === 'CONTENT_HEARTBEAT' || type === 'DISCONNECT_DETECTED') {
       const store = await readStore();
       const chatId = resolveMessageChatId(msg, sender);
@@ -2270,9 +2365,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         continueChipLabel: msg.continueChipLabel,
         awaitingUserDecisionCard: msg.awaitingUserDecisionCard,
         decisionCardReason: msg.decisionCardReason,
+        pendingQuestion: msg.pendingQuestion,
+        pendingPermission: msg.pendingPermission,
         store,
         health,
       });
+      await maybeNotifyExtensionAlert(chatId, rt, store, health, sender?.tab?.title || '');
 
       if (type === 'DISCONNECT_DETECTED' && msg.disconnectSignal?.detected) {
         await appendLog({
@@ -2318,6 +2416,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         selectorAudit: msg.selectorAudit || null,
         awaitingUserDecisionCard: Boolean(msg.awaitingUserDecisionCard),
         decisionCardReason: msg.decisionCardReason || '',
+        pendingQuestion: msg.pendingQuestion,
+        pendingPermission: msg.pendingPermission,
       });
     }
 

@@ -62,6 +62,8 @@ function matchesSel(el, sel) {
     if (part === '[role="checkbox"]' && el.getAttribute('role') === 'checkbox') return true;
     if (part === '[role="button"]' && el.getAttribute('role') === 'button') return true;
     if (part === '[role="option"]' && el.getAttribute('role') === 'option') return true;
+    if (part === '[role="dialog"]' && el.getAttribute('role') === 'dialog') return true;
+    if (part === '[role="alertdialog"]' && el.getAttribute('role') === 'alertdialog') return true;
     if (part === 'mat-radio-button' && tag === 'mat-radio-button') return true;
     if (part === 'mat-checkbox' && tag === 'mat-checkbox') return true;
     return false;
@@ -860,5 +862,266 @@ test('7. extension/content.js reports pendingQuestion on PULL_TAB_SNAPSHOT and i
     assert.equal(snapUser.pendingQuestion, null);
   } finally {
     harness.cleanup();
+  }
+});
+
+test('8. Permission detection (EN + PT-BR): dialogs, consent cards, inline approvals, false-positive guards, and clearing', async () => {
+  const harness = createBridgeHarness({ initialUrl: 'https://gemini.google.com/app/perm_chat_1' });
+  const impls = [
+    ['extension/logic.js', Logic],
+    ['gemini_dom_bridge.js', harness.bridge.logic],
+  ];
+  try {
+    for (const [name, api] of impls) {
+      assert.equal(typeof api.evaluatePermissionCandidate, 'function', `${name}: exports evaluatePermissionCandidate`);
+
+      // Positive EN dialog with Allow once / Always allow / Deny
+      const enDlg = api.evaluatePermissionCandidate({
+        text: 'Agy Gemini Orchestrator wants to use tool get_cycle_diff. Allow once Always allow Deny',
+        buttonLabels: ['Allow once', 'Always allow', 'Deny'],
+        source: 'dialog',
+      });
+      assert.equal(enDlg?.kind, 'permission_request', `${name}: EN dialog`);
+      assert.equal(enDlg?.source, 'dialog');
+      assert.deepEqual(Array.from(enDlg?.actionButtons || []), ['Allow once', 'Always allow', 'Deny']);
+      assert.ok(enDlg?.promptText.includes('get_cycle_diff'));
+
+      // Positive PT-BR permission card
+      const ptCard = api.evaluatePermissionCandidate({
+        text: 'Gemini deseja acessar o Google Drive para ler o arquivo manifest.json. Permitir uma vez Sempre permitir Negar',
+        buttonLabels: ['Permitir uma vez', 'Sempre permitir', 'Negar'],
+        source: 'permission_card',
+      });
+      assert.equal(ptCard?.kind, 'permission_request', `${name}: PT-BR card`);
+      assert.equal(ptCard?.confidence, 'high');
+      assert.deepEqual(Array.from(ptCard?.actionButtons || []), ['Permitir uma vez', 'Sempre permitir', 'Negar']);
+
+      // Positive single strong button inside authorization dialog
+      const singleAuth = api.evaluatePermissionCandidate({
+        text: 'Grant access to your Workspace calendar?',
+        buttonLabels: ['Grant access'],
+        source: 'dialog',
+      });
+      assert.equal(singleAuth?.kind, 'permission_request', `${name}: single grant dialog`);
+
+      // Positive conditional confirm paired with deny + context cue inline
+      const inlineConfirm = api.evaluatePermissionCandidate({
+        text: 'Confirmar execução desta ferramenta MCP no repositório atual?',
+        buttonLabels: ['Executar', 'Cancelar'],
+        source: 'inline_confirmation',
+      });
+      assert.equal(inlineConfirm?.kind, 'permission_request', `${name}: inline confirm+deny+cue`);
+
+      // False-positive guards
+      assert.equal(
+        api.evaluatePermissionCandidate({
+          text: 'Nós usamos cookies para melhorar sua experiência e política de privacidade.',
+          buttonLabels: ['Aceitar', 'Recusar'],
+          source: 'dialog',
+        }),
+        null,
+        `${name}: cookie dialog must be ignored`,
+      );
+      assert.equal(
+        api.evaluatePermissionCandidate({
+          text: 'Resposta concluída com sucesso.',
+          buttonLabels: ['Copiar', 'Compartilhar', 'Gostei', 'Ouvir', 'Mais'],
+          source: 'inline_confirmation',
+        }),
+        null,
+        `${name}: toolbar buttons must be ignored`,
+      );
+      assert.equal(
+        api.evaluatePermissionCandidate({
+          text: 'Continuar gerando a resposta anterior.',
+          buttonLabels: ['Continuar gerando'],
+          source: 'inline_confirmation',
+        }),
+        null,
+        `${name}: continue generating must be ignored`,
+      );
+      assert.equal(
+        api.evaluatePermissionCandidate({
+          text: 'Renomear conversa',
+          buttonLabels: ['Salvar', 'Cancelar'],
+          source: 'dialog',
+        }),
+        null,
+        `${name}: rename dialog must be ignored`,
+      );
+      assert.equal(
+        api.evaluatePermissionCandidate({
+          text: 'Veja o resumo abaixo.',
+          buttonLabels: ['Continuar'],
+          source: 'inline_confirmation',
+        }),
+        null,
+        `${name}: standalone inline Continuar without deny/context must be ignored`,
+      );
+    }
+
+    // Live DOM detection in gemini_dom_bridge.js:
+    // MUST detect overlay [role="dialog"] EVEN WHILE streaming (stopButton visible) AND user turn is last!
+    const userTurn = makeDomEl({ tagName: 'USER-QUERY', text: 'Rode o teste via MCP.', order: 10 });
+    const stopBtn = makeDomEl({ tagName: 'BUTTON', attrs: { 'aria-label': 'Stop' }, order: 20 });
+    const composer = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 30 });
+    const dlg = makeDomEl({ tagName: 'DIV', attrs: { role: 'dialog' }, order: 900 });
+    const dlgText = makeDomEl({
+      tagName: 'P',
+      text: 'Permitir que o Gemini chame a ferramenta MCP poll_cycle?',
+      order: 901,
+      ancestors: [dlg],
+    });
+    const allowBtn = makeDomEl({ tagName: 'BUTTON', text: 'Permitir uma vez', order: 902, ancestors: [dlg] });
+    const denyBtn = makeDomEl({ tagName: 'BUTTON', text: 'Negar', order: 903, ancestors: [dlg] });
+    dlg.children.push(dlgText, allowBtn, denyBtn);
+
+    harness.setNodes([userTurn, stopBtn, composer, dlg, dlgText, allowBtn, denyBtn]);
+    const snapMidStream = harness.bridge.pullSnapshot();
+    assert.equal(snapMidStream.isStreaming, true);
+    assert.equal(snapMidStream.pendingPermission?.kind, 'permission_request');
+    assert.equal(snapMidStream.pendingPermission?.source, 'dialog');
+    assert.ok(snapMidStream.pendingPermission?.permissionHash);
+    assert.deepEqual(Array.from(snapMidStream.pendingPermission?.actionButtons || []), ['Permitir uma vez', 'Negar']);
+
+    // Wait for heartbeat to emit permission_state_changed (appear) while still streaming
+    const beforeAppearIdx = harness.emittedEvents.length;
+    harness.bridge.setConfig({ heartbeatMs: 500 });
+    await new Promise((r) => setTimeout(r, 700));
+    const appearEvs = harness.emittedEvents.slice(beforeAppearIdx);
+    assert.ok(
+      appearEvs.some((e) => e.ev === 'permission_state_changed' && e.payload.pendingPermission?.kind === 'permission_request'),
+      'permission_state_changed(perm) should emit on heartbeat while streaming',
+    );
+
+    // Once dialog closes / is hidden, pendingPermission clears to null and emits permission_state_changed
+    const beforeClearIdx = harness.emittedEvents.length;
+    harness.setNodes([userTurn, stopBtn, composer]);
+    await new Promise((r) => setTimeout(r, 700));
+    const clearedSnap = harness.bridge.pullSnapshot();
+    assert.equal(clearedSnap.pendingPermission, null);
+    const evs = harness.emittedEvents.slice(beforeClearIdx);
+    assert.ok(
+      evs.some((e) => e.ev === 'permission_state_changed' && e.payload.pendingPermission === null),
+      'permission_state_changed(null) should emit once dialog closes',
+    );
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('9. Enhanced question detection catches PT-BR & EN phrasing and option/nudge tails', () => {
+  const harness = createBridgeHarness();
+  const impls = [
+    ['extension/logic.js', Logic],
+    ['gemini_dom_bridge.js', harness.bridge.logic],
+  ];
+  const positives = [
+    ['Qual opção você prefere?', 'decision_prompt'],
+    ['Qual das opções você prefere seguir?', 'decision_prompt'],
+    ['Como você quer proceder?', 'clarification'],
+    ['Podemos prosseguir com o build agora?', 'confirmation'],
+    ['Posso ir adiante com a migração?', 'confirmation'],
+    ['Me confirme qual bucket devo usar.', 'clarification'],
+    ['Tudo bem se eu atualizar o arquivo de lock?', 'confirmation'],
+    ['Which option do you prefer?', 'decision_prompt'],
+    ['Should I proceed with the patch?', 'confirmation'],
+    ['May I proceed with deleting the temp files?', 'confirmation'],
+    ['OK to proceed?', 'confirmation'],
+    ['Qual abordagem você prefere?\n- Opção A\n- Opção B\nResponda com o número.', 'decision_prompt'],
+    ['Apliquei as mudanças.\n\nVocê prefere JSON ou YAML?\n\nAguardo sua resposta.', 'confirmation'],
+  ];
+  try {
+    for (const [name, api] of impls) {
+      for (const [txt, expectedKind] of positives) {
+        const res = api.detectAssistantQuestion(txt, { latestTurnRole: 'assistant' });
+        assert.ok(res, `${name}: expected question match for "${txt}"`);
+        assert.equal(res.kind, expectedKind, `${name}: unexpected kind for "${txt}"`);
+      }
+    }
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('10. extension/content.js detects pendingPermission on PULL_TAB_SNAPSHOT and clears on dialog close', () => {
+  const dlg = makeDomEl({ tagName: 'DIV', attrs: { role: 'alertdialog' }, order: 900 });
+  const msg = makeDomEl({
+    tagName: 'P',
+    text: 'Allow Gemini to run this MCP extension tool?',
+    order: 901,
+    ancestors: [dlg],
+  });
+  const btnAllow = makeDomEl({ tagName: 'BUTTON', text: 'Allow', order: 902, ancestors: [dlg] });
+  const btnDeny = makeDomEl({ tagName: 'BUTTON', text: 'Deny', order: 903, ancestors: [dlg] });
+  dlg.children.push(msg, btnAllow, btnDeny);
+  const composer = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 100 });
+
+  const harness = createContentHarness({ initialNodes: [composer, dlg, msg, btnAllow, btnDeny] });
+  try {
+    const snap = harness.callContent({ type: 'PULL_TAB_SNAPSHOT' });
+    assert.equal(snap.pendingPermission?.kind, 'permission_request');
+    assert.equal(snap.pendingPermission?.source, 'dialog');
+    assert.deepEqual(Array.from(snap.pendingPermission?.actionButtons || []), ['Allow', 'Deny']);
+
+    harness.setNodes([composer]);
+    const cleared = harness.callContent({ type: 'PULL_TAB_SNAPSHOT' });
+    assert.equal(cleared.pendingPermission, null);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('11. Scoped lastTurn fallback ignores unrelated buttons inside long coding replies mentioning MCP/permission', () => {
+  // Long model-response mentions "permission" and "MCP" in prose, while an unrelated button sits separately
+  const turn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 10 });
+  const msg = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'I updated the MCP server permission handler in auth.rs so unauthorized requests fail closed.',
+    order: 11,
+    ancestors: [turn],
+  });
+  const unrelatedWrap = makeDomEl({ tagName: 'DIV', order: 12, ancestors: [turn] });
+  const unrelatedBtn = makeDomEl({ tagName: 'BUTTON', text: 'Continue', order: 13, ancestors: [unrelatedWrap, turn] });
+  const dismissBtn = makeDomEl({ tagName: 'BUTTON', text: 'Dismiss', order: 14, ancestors: [unrelatedWrap, turn] });
+  unrelatedWrap.children.push(unrelatedBtn, dismissBtn);
+  turn.children.push(msg, unrelatedWrap);
+  const composer = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 500 });
+
+  const bridgeHarness = createBridgeHarness({ initialNodes: [turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, composer] });
+  const contentHarness = createContentHarness({ initialNodes: [turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, composer] });
+  try {
+    assert.equal(
+      bridgeHarness.bridge.pullSnapshot().pendingPermission,
+      null,
+      'bridge must not combine distant prose cue with unrelated inline button group',
+    );
+    assert.equal(
+      contentHarness.callContent({ type: 'PULL_TAB_SNAPSHOT' }).pendingPermission,
+      null,
+      'content.js must not combine distant prose cue with unrelated inline button group',
+    );
+
+    // Local permission group WITH both cue and Allow/Deny inside same block MUST trigger
+    const permGroup = makeDomEl({ tagName: 'DIV', order: 20, ancestors: [turn] });
+    const permLbl = makeDomEl({
+      tagName: 'P',
+      text: 'Permitir que a ferramenta MCP leia o arquivo local?',
+      order: 21,
+      ancestors: [permGroup, turn],
+    });
+    const allowBtn = makeDomEl({ tagName: 'BUTTON', text: 'Permitir uma vez', order: 22, ancestors: [permGroup, turn] });
+    const denyBtn = makeDomEl({ tagName: 'BUTTON', text: 'Negar', order: 23, ancestors: [permGroup, turn] });
+    permGroup.children.push(permLbl, allowBtn, denyBtn);
+    turn.children.push(permGroup);
+
+    bridgeHarness.setNodes([turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, permGroup, permLbl, allowBtn, denyBtn, composer]);
+    contentHarness.setNodes([turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, permGroup, permLbl, allowBtn, denyBtn, composer]);
+
+    assert.equal(bridgeHarness.bridge.pullSnapshot().pendingPermission?.kind, 'permission_request');
+    assert.equal(contentHarness.callContent({ type: 'PULL_TAB_SNAPSHOT' }).pendingPermission?.kind, 'permission_request');
+  } finally {
+    bridgeHarness.cleanup();
+    contentHarness.cleanup();
   }
 });

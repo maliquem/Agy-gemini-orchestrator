@@ -88,6 +88,21 @@ button:disabled{opacity:.48;cursor:not-allowed}[hidden]{display:none!important}
 .bcnt{min-width:17px;height:17px;padding:0 5px;border-radius:9px;font-size:11px;font-weight:600;gap:3px}
 .bcnt.hib{background:var(--hv);color:var(--k2);border:1px solid var(--ln)}
 .bcnt.qask{background:var(--act);color:var(--ac);border:1px solid var(--acl)}
+.bcnt.qask.perm,.bcnt.perm{background:var(--wt);color:var(--wn);border:1px solid var(--wl)}
+.bcnt.pulse{animation:agy-pulse 1.8s ease-in-out infinite}
+.d-perm{background:var(--wn);box-shadow:0 0 0 0 oklch(.79 .14 82/.55);animation:agy-dot-pulse 1.6s ease-out infinite}
+.pcard{border-color:var(--wl);background:linear-gradient(180deg,oklch(.79 .14 82/.09) 0%,var(--b2) 100%)}
+.dtag.perm-tag{color:var(--wn)}
+.ptag.perm{color:var(--wn);background:var(--wt);border:1px solid var(--wl)}
+.pbtn-chips{gap:4px;padding-top:2px}
+.pbtn-chip{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:500;background:var(--in);border:1px solid var(--ln2);color:var(--k2)}
+.alert-banner{padding:8px 10px 8px 12px;gap:5px;background:var(--act);border-bottom:1px solid var(--acl);flex-shrink:0}
+.alert-banner.perm{background:var(--wt);border-bottom-color:var(--wl)}
+.ab-txt{font-size:12px;color:var(--k1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1 1 auto;min-width:0}
+.tab.has-alert{border-color:var(--acl)}
+.tab.has-perm{border-color:var(--wl);background:oklch(.79 .14 82/.1)}
+@keyframes agy-pulse{0%,100%{opacity:1}50%{opacity:.72}}
+@keyframes agy-dot-pulse{0%{box-shadow:0 0 0 0 oklch(.79 .14 82/.6)}70%{box-shadow:0 0 0 5px oklch(.79 .14 82/0)}100%{box-shadow:0 0 0 0 oklch(.79 .14 82/0)}}
 .stream{overflow-y:auto;overscroll-behavior:contain;padding-bottom:8px;scrollbar-width:thin;scrollbar-color:var(--ln2) transparent}
 .dec-slot:not(:empty){padding:10px 10px 8px;border-bottom:1px solid var(--ln);gap:8px}.dcard{background:var(--b2);border:1px solid var(--acl);padding:11px 12px;gap:9px}
 .dtag{gap:6px;font-size:11.5px;font-weight:600}.dorg{font-size:11.5px;color:var(--k2)}.dq{margin:0;font-weight:500;line-height:1.42}.dopts{border-top:1px solid var(--ln);gap:0}

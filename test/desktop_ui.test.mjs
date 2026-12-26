@@ -98,6 +98,7 @@ function loadDesktopUi({ invokeImpl, listenImpl, search = '' } = {}) {
   return {
     ui: win.__AGY_UI_EXPORTS__,
     getEl,
+    doc,
     advanceNow(ms) { fakeNow += ms; },
   };
 }
@@ -1781,7 +1782,7 @@ test('desktop UI: promotes and demotes Gemini conversations as first-class tabs 
   assert.match(stripHtml, /gem-pin/);
   assert.match(stripHtml, /data-a="sw" data-l="gemini-prisma"/);
   assert.match(stripHtml, /data-a="gpin" data-l="gemini-prisma" aria-label="Recolher para menu Gemini"/);
-  assert.match(stripHtml, /bcnt qask num">\?</);
+  assert.match(stripHtml, /bcnt qask(?:\s+pulse)? num">\?</);
 
   // Dropdown row shows "Aba" indicator and unpin button
   ui.rGemPop();
@@ -1902,4 +1903,190 @@ test('usage monitor popup clamps rect and toggles without opening a full-screen 
   ui.patch({ usagePopupOpen: false });
   assert.equal(ui.U.uo, false);
   assert.equal(getEl('usage-capsule').getAttribute('aria-expanded'), 'false');
+});
+
+test('desktop UI: Feature 3 permission alerts, pulsing badges, off-filter banner, mute-aware chimes, and clearing', async () => {
+  const listeners = new Map();
+  const { ui, getEl, doc } = loadDesktopUi({
+    invokeImpl: async () => ({ ok: true }),
+    listenImpl: async (ev, fn) => {
+      listeners.set(ev, fn);
+    },
+  });
+
+  // Enable dynamic #alert-banner mounting via #live-stream.parentNode (compatible with dock-tabs #dk-central-pane)
+  const centralPane = getEl('dk-central-pane');
+  const stream = getEl('live-stream');
+  stream.parentNode = centralPane;
+  let insertedParent = null;
+  let bannerMounted = false;
+  const origGetById = doc.getElementById;
+  doc.getElementById = (id) => (id === 'alert-banner' && !bannerMounted ? null : origGetById(id));
+  doc.createElement = (tag) => ({ ...createMockElement(''), tagName: String(tag).toUpperCase() });
+  centralPane.insertBefore = (node, ref) => {
+    insertedParent = centralPane;
+    assert.equal(ref, stream);
+    bannerMounted = true;
+    Object.assign(origGetById(node.id), node);
+  };
+  await ui.bindTauri();
+
+  ui.U.hydrated = true;
+  ui.patch({
+    activeTabLabel: 'agy-hub',
+    muted: false,
+    tabs: [
+      { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+      {
+        label: 'g-perm',
+        kind: 'gemini',
+        title: 'MCP Auth Chat',
+        boundRepo: 'Agy-gemini-orchestrator',
+        status: 'waiting_permission',
+        hibernated: false,
+        activeDecisionCard: {
+          reason: 'decision_custom_card',
+          questionText: 'Permitir execução da ferramenta MCP poll_cycle?',
+          options: [{ index: 0, label: 'Permitir uma vez', kind: 'button', checked: false }],
+          hasFreeTextInput: false,
+          submitLabel: '',
+        },
+        pendingPermission: {
+          kind: 'permission_request',
+          promptText: 'Permitir execução da ferramenta MCP poll_cycle?',
+          actionButtons: ['Permitir uma vez', 'Sempre permitir', 'Negar'],
+          source: 'dialog',
+          permissionHash: 'perm_1',
+        },
+      },
+      {
+        label: 'g-q',
+        kind: 'gemini',
+        title: 'Design Chat',
+        boundRepo: 'Prisma',
+        status: 'waiting_question',
+        hibernated: false,
+        pendingQuestion: {
+          kind: 'clarification',
+          questionText: 'Qual opção você prefere?',
+          confidence: 'high',
+          turnHash: 'q_1',
+        },
+      },
+    ],
+  });
+
+  // 1. Status helpers & RAM guard protection
+  const permTab = ui.S.tabs[1];
+  assert.equal(ui.dTab(permTab), 'd-perm');
+  assert.equal(ui.lTab(permTab), 'Permissão necessária');
+  assert.equal(ui.isBgHibernatable(permTab), false);
+  assert.equal(ui.getPermissions().length, 1);
+  // confirmation-card overlapping permission + decision must NOT duplicate in getDecs() / #dec-slot
+  assert.equal(ui.getDecs().length, 0);
+  assert.equal(insertedParent, centralPane);
+
+  // 2. Topbar #gem-q shows pulsing combined badge and distinct tooltip
+  assert.equal(getEl('gem-q').hidden, false);
+  assert.equal(getEl('gem-q').textContent, '1! · 1?');
+  assert.match(getEl('gem-q').className, /\bperm\b/);
+  assert.match(getEl('gem-q').className, /\bpulse\b/);
+  assert.match(getEl('gem-q').title, /1 permissão pendente/);
+  assert.match(getEl('gem-q').title, /1 pergunta pendente/);
+
+  // 3. #dec-slot renders permission card FIRST with chips and prominent Ir para conversa button
+  const decHtml = getEl('dec-slot').innerHTML;
+  assert.equal(getEl('d-cnt').textContent, '2');
+  assert.equal((decHtml.match(/<article /g) || []).length, 2, 'must render exactly 2 cards (no duplicate confirmation card)');
+  assert.ok(decHtml.indexOf('Permissão necessária') < decHtml.indexOf('Pergunta do Gemini'));
+  assert.match(decHtml, /Permitir uma vez/);
+  assert.match(decHtml, /Sempre permitir/);
+  assert.match(decHtml, /Ir para conversa/);
+  assert.match(decHtml, /Abrir aba e responder/);
+
+  // 4. Non-duplicate chime recorded when unmuted; muted suppresses chime; tab-linked agy:notice must NOT double-chime
+  assert.equal(ui.U.lastChime?.kind, 'permission');
+  assert.equal(ui.U.chimeCount, 1);
+  const firstChimeTs = ui.U.lastChime.ts;
+  ui.patch({ tabs: [...ui.S.tabs] });
+  assert.equal(ui.U.lastChime.ts, firstChimeTs, 'duplicate patch must not re-chime');
+  assert.equal(ui.U.chimeCount, 1);
+  await listeners.get('agy:notice')?.({
+    payload: {
+      id: 'ntc_perm_dup',
+      ts: Date.now(),
+      category: 'decision',
+      severity: 'warn',
+      alertKind: 'permission_request',
+      title: 'Permissão necessária · MCP Auth Chat',
+      detail: 'Allow tool?',
+      tabLabel: 'g-perm',
+      resolved: false,
+    },
+  });
+  assert.equal(ui.U.chimeCount, 1, 'tab-linked agy:notice must not double-chime when tab alert is already active');
+  ui.S.muted = true;
+  assert.equal(ui.playAlertChime('permission'), false, 'muted must suppress chime');
+  ui.S.muted = false;
+
+  // 5. #alert-banner stays visible even when Central AGY filter is set to "system"
+  ui.U.f = 'system';
+  ui.rDecs();
+  assert.equal(getEl('dec-slot').innerHTML, '');
+  assert.equal(getEl('alert-banner').hidden, false);
+  assert.match(getEl('alert-banner').className, /\bperm\b/);
+  assert.match(getEl('alert-banner').innerHTML, /MCP Auth Chat/);
+
+  // 6. Dismissing banner hides it without clearing #dec-slot card
+  const permKey = ui.getPermissions()[0].k;
+  ui.U.dismissedAlertBanners.add(permKey);
+  ui.U.dismissedAlertBanners.add('g-q::q_1');
+  ui.rAlertBanner();
+  assert.equal(getEl('alert-banner').hidden, true);
+  assert.equal(ui.getPermissions().length, 1);
+
+  // 7. Clearing permission resets badge, dot, and alertedKeys so future prompt alerts again
+  ui.U.f = 'all';
+  ui.patch({
+    tabs: [
+      ui.S.tabs[0],
+      { ...permTab, status: 'idle', pendingPermission: null, activeDecisionCard: null },
+      { ...ui.S.tabs[2], status: 'idle', pendingQuestion: null },
+    ],
+  });
+  assert.equal(getEl('gem-q').hidden, true);
+  assert.equal(getEl('d-cnt').hidden, true);
+  assert.equal(ui.U.alertedKeys.size, 0);
+
+  // 8. Incoming standalone agy:notice with alertKind triggers chime once (not double-chimed)
+  const beforeStandalone = ui.U.chimeCount;
+  await listeners.get('agy:notice')?.({
+    payload: {
+      id: 'ntc_perm_99',
+      ts: Date.now(),
+      category: 'decision',
+      severity: 'warn',
+      alertKind: 'permission_request',
+      title: 'Permissão necessária · MCP Auth Chat',
+      detail: 'Allow tool?',
+      tabLabel: 'g-perm',
+      resolved: false,
+    },
+  });
+  assert.equal(ui.U.lastChime?.kind, 'permission');
+  assert.equal(ui.U.chimeCount, beforeStandalone + 1);
+  await listeners.get('agy:notice')?.({
+    payload: {
+      id: 'ntc_perm_99',
+      ts: Date.now(),
+      category: 'decision',
+      severity: 'warn',
+      alertKind: 'permission_request',
+      title: 'Permissão necessária · MCP Auth Chat',
+      detail: 'Allow tool?',
+      tabLabel: 'g-perm',
+      resolved: false,
+    },
+  });
+  assert.equal(ui.U.chimeCount, beforeStandalone + 1, 'duplicate notice id must not re-chime');
 });

@@ -39,6 +39,8 @@
     pendingMentionBody: '',
     lastDisconnectSignature: '',
     lastPendingQuestion: null,
+    lastPendingPermission: null,
+    lastPendingPermissionSig: '',
     toastText: '',
     toastTimer: null,
   };
@@ -152,6 +154,8 @@
     state.lastObservedChangedAt = 0;
     state.lastDisconnectSignature = '';
     state.lastPendingQuestion = null;
+    state.lastPendingPermission = null;
+    state.lastPendingPermissionSig = '';
     state.tabRuntime = null;
     return true;
   }
@@ -362,7 +366,13 @@
   const DECISION_CARD_SELECTOR =
     'clarification-card, ask-question, ask-question-card, question-card, elicitation-card, elicitations-group, structured-question, multiple-choice-card, confirmation-card, tool-confirmation, action-confirmation, [data-test-id*="clarification" i], [data-test-id*="ask-question" i], [data-test-id*="ask_question" i], [data-test-id*="elicitation" i], [data-test-id*="confirmation" i]';
   const CONFIRM_CARD_BTN_RE =
-    /^(?:confirmar|confirm|permitir|allow|aprovar|approve|autorizar|authorize|negar|deny|recusar|reject|pular|skip|enviar resposta|submit|continuar com selecao)$/i;
+    /^(?:confirmar|confirm|permitir|allow|allow once|always allow|allow always|allow for this (?:chat|conversation)|allow access|permitir uma vez|permitir sempre|sempre permitir|permitir neste chat|permitir nesta conversa|permitir acesso|grant|grant access|grant permission|conceder|conceder acesso|conceder permissao|aprovar|approve|autorizar|authorize|aceitar|accept|executar|executar codigo|run|run code|execute|negar|deny|don'?t allow|do not allow|nao permitir|recusar|reject|decline|bloquear|block|pular|skip|enviar resposta|submit|continuar com selecao)$/i;
+  const PERMISSION_DIALOG_SELECTOR =
+    '[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane [role="dialog"], .cdk-overlay-pane [role="alertdialog"], .cdk-overlay-pane mat-dialog-container';
+  const PERMISSION_CARD_SELECTOR =
+    'permission-card, permission-prompt, tool-confirmation, confirmation-card, action-confirmation, extension-confirmation, mcp-consent, oauth-consent, consent-card, approval-card, [data-test-id*="permission" i], [data-test-id*="approval" i], [data-test-id*="consent" i], [data-test-id*="tool-confirm" i], [data-test-id*="action-confirm" i], [data-test-id*="tool-auth" i], [data-test-id*="extension-auth" i], [data-test-id*="confirmation" i]';
+  const PERMISSION_INLINE_CONTAINER_SELECTOR =
+    '[class*="permission" i], [class*="consent" i], [class*="approval" i], [class*="tool-confirm" i], [class*="extension-confirm" i], [role="region"]';
   const NON_TEXT_INPUT_TYPES = new Set([
     'hidden', 'radio', 'checkbox', 'file', 'button', 'submit', 'reset', 'image', 'range', 'color',
   ]);
@@ -888,6 +898,126 @@
     return { text, baseText, rawTextContent, skipped: false };
   }
 
+  function collectPermissionBtnLabels(container) {
+    const out = [];
+    const seen = new Set();
+    for (const btn of safeQuerySelectorAll(container, 'button, [role="button"]')) {
+      if (!btn || seen.has(btn) || btn.closest?.(`#${HOST_ID}`)) continue;
+      if (isControlDisabled(btn) || !isElementEffectivelyVisible(btn)) continue;
+      seen.add(btn);
+      const label = getControlLabel(btn) || String(btn.getAttribute?.('aria-label') || '').trim();
+      if (label) out.push(label);
+    }
+    return out;
+  }
+
+  function detectPendingPermission() {
+    if (typeof Logic.evaluatePermissionCandidate !== 'function') return null;
+    const finalize = (candidate) => {
+      if (!candidate) return null;
+      const permissionHash = Logic.fnv1aHash(
+        `${state.chatId || ''}:perm:${candidate.source}:${candidate.promptText}:${candidate.actionButtons.join('|')}`,
+      );
+      const prev = state.lastPendingPermission;
+      const samePerm = prev && prev.permissionHash === permissionHash;
+      return {
+        ...candidate,
+        permissionHash,
+        detectedAt: samePerm && prev.detectedAt ? prev.detectedAt : new Date().toISOString(),
+      };
+    };
+
+    const dialogs = safeQuerySelectorAll(document, PERMISSION_DIALOG_SELECTOR);
+    for (let i = dialogs.length - 1; i >= 0; i--) {
+      const dlg = dialogs[i];
+      if (!dlg || dlg.closest?.(`#${HOST_ID}`) || !isElementEffectivelyVisible(dlg)) continue;
+      const btnLabels = collectPermissionBtnLabels(dlg);
+      if (!btnLabels.length) continue;
+      const text = extractStructuredDomText(dlg) || String(dlg.innerText || dlg.textContent || '');
+      const hit = Logic.evaluatePermissionCandidate({ text, buttonLabels: btnLabels, source: 'dialog' });
+      if (hit) return finalize(hit);
+    }
+
+    const turns = safeQuerySelectorAll(
+      document,
+      'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+    ).filter((el) => !el.closest?.(`#${HOST_ID}`));
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const isStaleTurnChild = (el) => {
+      if (!lastTurn) return false;
+      const elTurn = el.closest?.('user-query, model-response, [data-message-author-role]');
+      return Boolean(elTurn && elTurn !== lastTurn);
+    };
+
+    const cards = safeQuerySelectorAll(document, PERMISSION_CARD_SELECTOR);
+    for (let i = cards.length - 1; i >= 0; i--) {
+      const card = cards[i];
+      if (!card || card.closest?.(`#${HOST_ID}`) || card.closest?.('nav, aside, mat-sidenav, header')) continue;
+      if (!isElementEffectivelyVisible(card) || isStaleTurnChild(card)) continue;
+      const btnLabels = collectPermissionBtnLabels(card);
+      if (!btnLabels.length) continue;
+      const text = extractStructuredDomText(card) || String(card.innerText || card.textContent || '');
+      const hit = Logic.evaluatePermissionCandidate({ text, buttonLabels: btnLabels, source: 'permission_card' });
+      if (hit) return finalize(hit);
+    }
+
+    if (lastTurn) {
+      const tag = String(lastTurn.tagName || '').toLowerCase();
+      const roleAttr = String(lastTurn.getAttribute?.('data-message-author-role') || '').toLowerCase();
+      if (tag === 'model-response' || roleAttr === 'model') {
+        const inlineRegions = safeQuerySelectorAll(lastTurn, PERMISSION_INLINE_CONTAINER_SELECTOR);
+        for (let i = inlineRegions.length - 1; i >= 0; i--) {
+          const region = inlineRegions[i];
+          if (!region || !isElementEffectivelyVisible(region)) continue;
+          const btnLabels = collectPermissionBtnLabels(region);
+          if (!btnLabels.length) continue;
+          const text = extractStructuredDomText(region) || String(region.innerText || region.textContent || '');
+          const hit = Logic.evaluatePermissionCandidate({ text, buttonLabels: btnLabels, source: 'inline_confirmation' });
+          if (hit) return finalize(hit);
+        }
+        const scopedBtns = safeQuerySelectorAll(lastTurn, 'button, [role="button"]').filter(
+          (b) => b && !b.closest?.(`#${HOST_ID}`) && !isControlDisabled(b) && isElementEffectivelyVisible(b),
+        );
+        const seenGroups = new Set();
+        for (const btn of scopedBtns) {
+          const bLbl = Logic.normalizeTextForMatch(getControlLabel(btn) || btn.getAttribute?.('aria-label') || '');
+          if (!CONFIRM_CARD_BTN_RE.test(bLbl)) continue;
+          const groupEl = btn.closest?.('form, [role="group"], [role="region"], [role="alert"], fieldset, section, article') || btn.parentElement;
+          if (!groupEl || groupEl === lastTurn || seenGroups.has(groupEl)) continue;
+          seenGroups.add(groupEl);
+          if (groupEl.querySelector?.('message-content, .markdown')) continue;
+          const grpBtns = collectPermissionBtnLabels(groupEl);
+          if (!grpBtns.length) continue;
+          const grpText = extractStructuredDomText(groupEl) || String(groupEl.innerText || groupEl.textContent || '');
+          const hit = Logic.evaluatePermissionCandidate({
+            text: grpText,
+            buttonLabels: grpBtns,
+            source: 'inline_confirmation',
+          });
+          if (hit) return finalize(hit);
+        }
+      }
+    }
+    return null;
+  }
+
+  function pushPermissionIfChanged(pendingPermission) {
+    const normalized = pendingPermission || null;
+    const sig = normalized ? `${normalized.permissionHash}:${normalized.promptText}` : '';
+    if (sig === state.lastPendingPermissionSig) return;
+    state.lastPendingPermissionSig = sig;
+    state.lastPendingPermission = normalized;
+    if (cleanupIfContextInvalidated()) return;
+    chrome.runtime
+      .sendMessage({
+        type: 'PERMISSION_STATE_CHANGED',
+        chatId: state.chatId,
+        url: location.href,
+        pendingPermission: normalized,
+      })
+      .catch(() => {});
+  }
+
   function computePendingQuestion({ streaming, domMeta, baseText = '', turnHash = '', classification = null } = {}) {
     if (streaming || !domMeta || domMeta.latestTurnRole !== 'assistant' || typeof Logic.detectAssistantQuestion !== 'function') {
       return null;
@@ -1007,6 +1137,7 @@
         decisionCardReason: domMeta.decisionCardReason,
         decisionCard: domMeta.decisionCard,
         pendingQuestion,
+        pendingPermission: detectPendingPermission(),
       })
       .then((res) => {
         if (isTornDown) return;
@@ -1025,6 +1156,7 @@
         initAndHeartbeat();
         return;
       }
+      pushPermissionIfChanged(detectPendingPermission());
       const sig = collectDisconnectSignal();
       if (sig.detected) {
         const key = `${sig.reason}:${sig.matchedPhrase}`;
@@ -1061,6 +1193,7 @@
               decisionCardReason: domMeta.decisionCardReason,
               decisionCard: domMeta.decisionCard,
               pendingQuestion: state.lastPendingQuestion,
+              pendingPermission: detectPendingPermission(),
             })
             .catch(() => {});
         }
@@ -1639,6 +1772,7 @@
       assistantText,
       turnHash,
       pendingQuestion,
+      pendingPermission: detectPendingPermission(),
     };
   }
 
@@ -2262,6 +2396,8 @@
       }
     }
     state.lastPendingQuestion = pendingQuestion;
+    const pendingPermission = detectPendingPermission();
+    pushPermissionIfChanged(pendingPermission);
     chrome.runtime
       .sendMessage({
         type: 'CONTENT_HEARTBEAT',
@@ -2280,6 +2416,7 @@
         decisionCardReason: domMeta.decisionCardReason,
         decisionCard: domMeta.decisionCard,
         pendingQuestion,
+        pendingPermission,
       })
       .then((res) => {
         if (isTornDown || !res?.ok) return;

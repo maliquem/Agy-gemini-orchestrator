@@ -412,6 +412,34 @@ function normalizePendingQuestionPayload(raw, fallbackIso) {
   };
 }
 
+function normalizePendingPermissionPayload(raw, fallbackIso) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const promptText = redactSecrets(String(raw.promptText ?? raw.prompt_text ?? '').trim()).slice(0, 1000);
+  if (!promptText) return null;
+  const kind = String(raw.kind || 'permission_request').trim().slice(0, 48) || 'permission_request';
+  const rawBtns = raw.actionButtons ?? raw.action_buttons;
+  const actionButtons = Array.isArray(rawBtns)
+    ? [...new Set(rawBtns.map((b) => redactSecrets(String(b || '').trim()).slice(0, 64)).filter(Boolean))].slice(0, 6)
+    : [];
+  const source = String(raw.source || 'inline_confirmation').trim().slice(0, 48) || 'inline_confirmation';
+  const permissionHash = String(raw.permissionHash ?? raw.permission_hash ?? '').trim().slice(0, 128);
+  const matchedRule = raw.matchedRule ?? raw.matched_rule;
+  const rawConf = raw.confidence;
+  const confidence =
+    typeof rawConf === 'string' && rawConf.trim() ? rawConf.trim().toLowerCase().slice(0, 16) : 'high';
+  const detectedAtRaw = raw.detectedAt ?? raw.detected_at;
+  return {
+    kind,
+    promptText,
+    actionButtons,
+    source,
+    confidence,
+    matchedRule: matchedRule ? String(matchedRule).trim().slice(0, 80) : null,
+    permissionHash,
+    detectedAt: typeof detectedAtRaw === 'string' && detectedAtRaw.trim() ? detectedAtRaw.trim().slice(0, 64) : fallbackIso,
+  };
+}
+
 function normalizeBridgeTabEntry(raw, source, fallbackIso) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const label = String(raw.label ?? raw.tabId ?? raw.id ?? '').trim().slice(0, 128);
@@ -423,6 +451,7 @@ function normalizeBridgeTabEntry(raw, source, fallbackIso) {
   const hibernated = Boolean(raw.hibernated);
   const boundRepo = String(raw.boundRepo ?? raw.bound_repo ?? '').trim().slice(0, 512);
   const pendingQuestion = normalizePendingQuestionPayload(raw.pendingQuestion ?? raw.pending_question, fallbackIso);
+  const pendingPermission = normalizePendingPermissionPayload(raw.pendingPermission ?? raw.pending_permission, fallbackIso);
   const rawMentioned = raw.mentionedCycleIds ?? raw.mentioned_cycle_ids;
   const mentionedCycleIds = Array.isArray(rawMentioned)
     ? [...new Set(rawMentioned.map((id) => String(id || '').trim()).filter(Boolean))].slice(0, 32)
@@ -439,6 +468,7 @@ function normalizeBridgeTabEntry(raw, source, fallbackIso) {
     hibernated,
     boundRepo,
     pendingQuestion,
+    pendingPermission,
     mentionedCycleIds,
     updatedAt,
   };
@@ -615,7 +645,7 @@ export function getBridgeTabSnapshot(dataDir) {
   const dirKey = getTabStateDataDirKey(dataDir);
   const sourceMap = tabStateByDataDir.get(dirKey);
   if (!sourceMap) {
-    return { geminiTabs: [], pendingQuestions: [] };
+    return { geminiTabs: [], pendingQuestions: [], pendingPermissions: [] };
   }
   const geminiTabs = [];
   for (const srcTabs of sourceMap.values()) {
@@ -626,7 +656,10 @@ export function getBridgeTabSnapshot(dataDir) {
   const pendingQuestions = geminiTabs.filter(
     (tab) => Boolean(tab.pendingQuestion) || tab.status === 'waiting_question',
   );
-  return { geminiTabs, pendingQuestions };
+  const pendingPermissions = geminiTabs.filter(
+    (tab) => Boolean(tab.pendingPermission) || tab.status === 'waiting_permission',
+  );
+  return { geminiTabs, pendingQuestions, pendingPermissions };
 }
 
 function updateBridgeTabState(dataDir, { source, clientInstanceId = '', tabs }) {
@@ -674,12 +707,22 @@ function updateBridgeTabState(dataDir, { source, clientInstanceId = '', tabs }) 
     const questionChanged =
       prevTurnHash !== nextTurnHash || prevHasQ !== nextHasQ || prevQText !== nextQText;
 
-    if (hibernatedChanged || questionChanged) {
+    const prevPermHash = prev?.pendingPermission?.permissionHash || null;
+    const nextPermHash = next.pendingPermission?.permissionHash || null;
+    const prevHasP = Boolean(prev?.pendingPermission || prev?.status === 'waiting_permission');
+    const nextHasP = Boolean(next.pendingPermission || next.status === 'waiting_permission');
+    const prevPText = prev?.pendingPermission?.promptText || '';
+    const nextPText = next.pendingPermission?.promptText || '';
+    const permissionChanged =
+      prevPermHash !== nextPermHash || prevHasP !== nextHasP || prevPText !== nextPText;
+
+    if (hibernatedChanged || questionChanged || permissionChanged) {
       changes.push({
         key,
         tab: next,
         hibernatedChanged,
         questionChanged,
+        permissionChanged,
         removed: false,
       });
     }
@@ -689,18 +732,21 @@ function updateBridgeTabState(dataDir, { source, clientInstanceId = '', tabs }) 
     if (nextTabs.has(key)) continue;
     const hadHibernation = Boolean(prev.hibernated);
     const hadQuestion = Boolean(prev.pendingQuestion || prev.status === 'waiting_question');
-    if (hadHibernation || hadQuestion) {
+    const hadPermission = Boolean(prev.pendingPermission || prev.status === 'waiting_permission');
+    if (hadHibernation || hadQuestion || hadPermission) {
       changes.push({
         key,
         tab: {
           ...prev,
           hibernated: false,
           pendingQuestion: null,
+          pendingPermission: null,
           status: 'closed',
           updatedAt: nowIso,
         },
         hibernatedChanged: hadHibernation,
         questionChanged: hadQuestion,
+        permissionChanged: hadPermission,
         removed: true,
       });
     }
@@ -2710,6 +2756,7 @@ export async function handleBridgeRequest(
       nb3Status: readNb3Status(),
       geminiTabs: tabSnapshot.geminiTabs,
       pendingQuestions: tabSnapshot.pendingQuestions,
+      pendingPermissions: tabSnapshot.pendingPermissions,
       coordination: getBridgeCoordinationSnapshot(store.dataDir),
       latestEventSeq: bridgeEvents.latestSeq,
     };
@@ -3621,13 +3668,16 @@ export async function handleBridgeRequest(
             hibernated: ch.tab.hibernated,
             boundRepo: ch.tab.boundRepo,
             pendingQuestion: ch.tab.pendingQuestion,
+            pendingPermission: ch.tab.pendingPermission,
             mentionedCycleIds: ch.tab.mentionedCycleIds,
             hibernatedChanged: ch.hibernatedChanged,
             questionChanged: ch.questionChanged,
+            permissionChanged: ch.permissionChanged,
             removed: ch.removed,
             tab: ch.tab,
             geminiTabsCount: updated.geminiTabs.length,
             pendingQuestionsCount: updated.pendingQuestions.length,
+            pendingPermissionsCount: updated.pendingPermissions.length,
             updatedAt: ch.tab.updatedAt,
           });
         }
@@ -3639,6 +3689,7 @@ export async function handleBridgeRequest(
         emittedCount: updated.changes.length,
         geminiTabs: updated.geminiTabs,
         pendingQuestions: updated.pendingQuestions,
+        pendingPermissions: updated.pendingPermissions,
         coordination: updated.coordination,
       });
     }

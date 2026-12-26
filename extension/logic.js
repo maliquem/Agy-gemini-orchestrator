@@ -702,7 +702,7 @@
   const CLARIFICATION_RULES = [
     {
       rule: 'clarification_pt_could_confirm',
-      re: /\bpod(?:e|eria)\s+(?:me\s+)?(?:confirmar|informar|esclarecer|enviar|dizer|especificar|detalhar|compartilhar)\b/i,
+      re: /\b(?:pod(?:e|eria)|me)\s+(?:me\s+)?(?:confirmar|confirme|informar|informe|esclarecer|esclareca|enviar|dizer|especificar|detalhar|compartilhar)\b/i,
     },
     {
       rule: 'clarification_pt_before_proceed',
@@ -711,6 +711,14 @@
     {
       rule: 'clarification_pt_need_info',
       re: /\bpreciso\s+(?:saber|confirmar|entender|que\s+(?:voce\s+)?(?:confirme|informe|envie|esclareca|diga))\b/i,
+    },
+    {
+      rule: 'clarification_pt_which_prefer',
+      re: /\bqua(?:l|is)\s+(?:(?:das?|dos?|dessas?|destas?|desses?|destes?)\s+)?(?:opco(?:es)?|opcao|alternativas?|abordagens?|abordagem|caminhos?|estrategias?|modelos?|formatos?|arquiteturas?|voce)?[^.!?\n]{0,100}\b(?:prefere|escolhe|deseja|quer|gostaria|devo\s+usar|devemos\s+usar)\b[^.!?\n]{0,40}\?/i,
+    },
+    {
+      rule: 'clarification_pt_how_proceed',
+      re: /\bcomo\s+(?:voce\s+)?(?:prefere|quer|deseja)\s+(?:proceder|prosseguir|seguir|continuar|fazer|resolver|estruturar|configurar)\b/i,
     },
     {
       rule: 'clarification_pt_which_what',
@@ -725,23 +733,31 @@
       re: /\bbefore\s+(?:i|we)\s+(?:proceed|continue|apply|make\s+changes)\b(?=[\s\S]*(?:\?|\b(?:need|clarify|confirm|provide|share|specify|which|what|let\s+me\s+know|tell\s+me)\b))/i,
     },
     {
+      rule: 'clarification_en_which_prefer',
+      re: /\bwhich\s+(?:of\s+(?:these|the)\s+)?(?:option|options|one|alternative|alternatives|approach|approaches|path|paths|model|models|format|formats)?[^.!?\n]{0,80}\b(?:do\s+you|would\s+you)\s+prefer\b/i,
+    },
+    {
+      rule: 'clarification_en_how_proceed',
+      re: /\bhow\s+would\s+you\s+like\s+(?:me\s+)?to\s+(?:proceed|continue|handle|approach|structure)\b/i,
+    },
+    {
       rule: 'clarification_en_which_should_i',
       re: /\bwhich\b[^.!?\n]{1,120}\b(?:should|do\s+you\s+want\s+me\s+to|shall)\s+(?:i|we)\b/i,
     },
     {
       rule: 'clarification_en_need_info',
-      re: /\b(?:i\s+need\s+to\s+know|need\s+you\s+to\s+(?:clarify|confirm|provide|specify)|please\s+(?:clarify|confirm|provide|specify))\b/i,
+      re: /\b(?:i\s+need\s+to\s+know|need\s+you\s+to\s+(?:clarify|confirm|provide|specify)|please\s+(?:clarify|confirm|provide|specify|let\s+me\s+know))\b/i,
     },
   ];
 
   const CONFIRMATION_RULES = [
     {
       rule: 'confirmation_pt_may_i',
-      re: /\bposso\s+(?:apagar|remover|deletar|excluir|alterar|modificar|aplicar|commitar|fazer\s+commit|continuar|prosseguir|executar|rodar|sobrescrever|substituir|criar|enviar|publicar|mesclar|mergear)\b[^.!?]{0,160}\?/i,
+      re: /\b(?:posso|podemos)\s+(?:apagar|remover|deletar|excluir|alterar|modificar|aplicar|commitar|fazer\s+commit|continuar|prosseguir|seguir|avancar|ir\s+adiante|fazer\s+isso|comecar|iniciar|testar|instalar|atualizar|abrir|executar|rodar|sobrescrever|substituir|criar|enviar|publicar|mesclar|mergear)\b[^.!?]{0,160}\?/i,
     },
     {
       rule: 'confirmation_pt_want_me_to',
-      re: /\b(?:deseja|quer|gostaria)\s+que\s+(?:eu|a\s+gente)\b[^.!?]{1,160}\?/i,
+      re: /\b(?:deseja|quer|gostaria)\s+(?:que\s+(?:eu|a\s+gente)|prosseguir|continuar|avancar|executar|aplicar|seguir)\b[^.!?]{0,160}\?/i,
     },
     {
       rule: 'confirmation_pt_do_you_confirm',
@@ -749,19 +765,23 @@
     },
     {
       rule: 'confirmation_pt_should_i',
-      re: /\bdevo\s+(?:usar|manter|remover|apagar|alterar|aplicar|continuar|prosseguir|seguir|ignorar|substituir|criar|rodar)\b[^.!?]{0,140}\?/i,
+      re: /\bdevo\s+(?:usar|manter|remover|apagar|alterar|aplicar|continuar|prosseguir|seguir|avancar|iniciar|comecar|ignorar|substituir|criar|rodar|executar)\b[^.!?]{0,140}\?/i,
     },
     {
       rule: 'confirmation_pt_prefer_that',
-      re: /\b(?:voce\s+)?prefere\s+que\b[^.!?]{1,160}\?/i,
+      re: /\b(?:voce\s+)?prefere\s+(?:que|[^\n.!?]{1,120}\bou\b)[^.!?]{0,80}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_ok_if_i',
+      re: /\btudo\s+bem\s+se\s+(?:eu|a\s+gente)\b[^.!?]{1,140}\?/i,
     },
     {
       rule: 'confirmation_en_should_i',
-      re: /\bshould\s+(?:i|we)\s+(?:delete|remove|apply|use|keep|update|modify|overwrite|commit|proceed|continue|run|create|replace)\b[^.!?]{0,140}\?/i,
+      re: /\bshould\s+(?:i|we)\s+(?:delete|remove|apply|use|keep|update|modify|overwrite|commit|proceed|continue|run|execute|install|create|replace|start|begin)\b[^.!?]{0,140}\?/i,
     },
     {
       rule: 'confirmation_en_do_you_want',
-      re: /\bdo\s+you\s+want\s+(?:me|us)\s+to\b[^.!?]{1,160}\?/i,
+      re: /\bdo\s+you\s+(?:want\s+(?:me|us)\s+to|prefer\b)[^.!?]{1,160}\?/i,
     },
     {
       rule: 'confirmation_en_would_you_like',
@@ -769,13 +789,20 @@
     },
     {
       rule: 'confirmation_en_can_i',
-      re: /\b(?:can|may)\s+i\s+(?:go\s+ahead|proceed|delete|remove|apply|continue|commit|overwrite)\b[^.!?]{0,140}\?/i,
+      re: /\b(?:can|may)\s+i\s+(?:go\s+ahead|proceed|continue|delete|remove|apply|run|execute|install|commit|overwrite|start)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_en_ok_to_proceed',
+      re: /\b(?:(?:is\s+it\s+)?(?:ok|okay)\s+(?:to\s+proceed|if\s+i)|ready\s+for\s+me\s+to)\b[^.!?]{0,140}\?/i,
     },
     {
       rule: 'confirmation_en_shall_i',
       re: /\bshall\s+(?:i|we)\b[^.!?]{1,160}\?/i,
     },
   ];
+
+  const BRIEF_RESPONSE_NUDGE_RE =
+    /^(?:(?:por\s+favor[,\s]+)?(?:responda|me\s+diga|informe|indique|escolha|selecione|aguardo\s+(?:a\s+)?sua\s+(?:resposta|confirmacao|escolha|decisao)|aguardando\s+(?:a\s+)?sua\s+(?:resposta|confirmacao|escolha|decisao)|please\s+reply|reply\s+with|tell\s+me|let\s+me\s+know|waiting\s+for\s+your\s+(?:reply|response|answer|confirmation|choice|decision)|awaiting\s+your\s+(?:reply|response|answer|confirmation))[^!?]{0,90}\.?)$/i;
 
   function stripExplicitQuestionTags(text) {
     return String(text || '')
@@ -1058,7 +1085,8 @@
       const lastHasQuestionOrRequest =
         lastPara.includes('?') ||
         matchesClarificationOrConfirmation(normLast) ||
-        isBulletOrNumberedListBlock(lastPara);
+        isBulletOrNumberedListBlock(lastPara) ||
+        BRIEF_RESPONSE_NUDGE_RE.test(normLast);
       if (!lastHasQuestionOrRequest) {
         activeParagraphs = [lastPara];
       }
@@ -1070,9 +1098,21 @@
     // Safeguard 7 (inline self-answered): Reject ? followed by non-question explanatory text in the same block
     if (activeText.includes('?') && !/\?\s*$/.test(activeText)) {
       const afterLastQ = activeText.slice(activeText.lastIndexOf('?') + 1).trim();
+      const afterLines = afterLastQ
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const allAfterBulletsOrNudge =
+        afterLines.length > 0 &&
+        afterLines.every(
+          (ln) =>
+            BULLET_OR_NUMBERED_LINE_RE.test(ln) ||
+            BRIEF_RESPONSE_NUDGE_RE.test(normalizeTextForMatch(ln)),
+        );
       if (
         afterLastQ &&
         !isBulletOrNumberedListBlock(afterLastQ) &&
+        !allAfterBulletsOrNudge &&
         !/^\([^)]{1,40}\)\.?$/.test(afterLastQ) &&
         !matchesClarificationOrConfirmation(normalizeTextForMatch(afterLastQ))
       ) {
@@ -1863,6 +1903,105 @@
     };
   }
 
+  // --- Permission / Tool-Authorization Detection (Pure Core) ---
+  const PERM_STRONG_ALLOW_RE =
+    /^(?:allow|allow once|always allow|allow always|allow for this (?:chat|conversation)|allow access|grant|grant access|grant permission|authorize|approve|permitir|permitir uma vez|permitir sempre|sempre permitir|permitir neste chat|permitir nesta conversa|permitir acesso|conceder|conceder acesso|conceder permissao|autorizar|aprovar)$/i;
+  const PERM_CONDITIONAL_ALLOW_RE =
+    /^(?:confirm|confirmar|accept|aceitar|run|run code|execute|executar|executar codigo|continue|continuar|proceed|prosseguir|ok,? allow|ok,? permit)$/i;
+  const PERM_DENY_RE =
+    /^(?:deny|don'?t allow|do not allow|decline|reject|block|cancel|not now|dismiss|negar|nao permitir|recusar|rejeitar|bloquear|cancelar|agora nao|dispensar)$/i;
+  const PERM_EXCLUDE_BTN_RE =
+    /^(?:copiar|copy|gostei|like|dislike|compartilhar|share|ouvir|listen|mais|more|editar|edit|regenerar|regenerate|tentar novamente|try again|continuar gerando|continue generating|nova conversa|new chat|novo chat|fechar|close|enviar|send|salvar|save|stop|parar|interromper)\b/i;
+  const PERM_NOISE_TEXT_RE =
+    /\b(?:cookie|cookies|privacy policy|politica de privacidade|terms of service|termos de servico|rate this response|avaliar resposta|send feedback|enviar feedback|keyboard shortcuts|atalhos de teclado|upgrade to gemini|gemini advanced|google one|subscribe now|assinar agora|manage cookies|gerenciar cookies|accept all cookies|aceitar todos os cookies|rejeitar todos)\b/i;
+  const PERM_CONTEXT_CUE_RE =
+    /\b(?:permission|permissions|permissao|permissoes|authorize|authorization|autorizar|autorizacao|approve|approval|aprovar|aprovacao|access|acesso|acessar|allow\s+(?:gemini|this|the|access|tool|extension|app|mcp)|permitir\s+(?:que|este|esta|o|a|acesso)|wants?\s+to\s+(?:use|access|run|execute|connect|call)|would\s+like\s+to\s+(?:use|access|run|execute|connect|call)|quer\s+(?:usar|acessar|executar|conectar|chamar)|deseja\s+(?:usar|acessar|executar|conectar|chamar|continuar|confirmar)|confirm\s+(?:this|the|that|running|executing|tool|action|access)|confirmar\s+(?:esta|este|que|a\s+execucao|o\s+acesso)|run\s+this\s+(?:code|command|tool|action|extension)|execute\s+(?:this|the)\s+(?:code|command|tool|action)|executar\s+(?:este|esta|o|a)\s+(?:codigo|comando|ferramenta|acao|extensao)|connected\s+app|aplicativo\s+conectado|app\s+conectado|workspace|google\s+drive|gmail|calendar|agenda|mcp|oauth|tool\s+call|chamar\s+ferramenta|ferramenta|extension|extensao|grant\s+(?:access|permission)|conceder\s+(?:acesso|permissao)|trust\s+this|confiar\s+neste|action\s+required|acao\s+necessaria)\b/i;
+
+  function evaluatePermissionCandidate({ text = '', buttonLabels = [], source = 'inline_confirmation' } = {}) {
+    const rawText = String(text || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const normText = normalizeTextForMatch(rawText);
+    if (normText && PERM_NOISE_TEXT_RE.test(normText)) {
+      return null;
+    }
+
+    const seenBtns = new Set();
+    const actionButtons = [];
+    const strongAllow = [];
+    const condAllow = [];
+    const denyBtns = [];
+    for (const rawLbl of Array.isArray(buttonLabels) ? buttonLabels : []) {
+      const clean = String(rawLbl || '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 64);
+      const norm = normalizeTextForMatch(clean);
+      if (!norm || norm.length > 48 || seenBtns.has(norm) || PERM_EXCLUDE_BTN_RE.test(norm)) {
+        continue;
+      }
+      seenBtns.add(norm);
+      const isStrong = PERM_STRONG_ALLOW_RE.test(norm);
+      const isCond = !isStrong && PERM_CONDITIONAL_ALLOW_RE.test(norm);
+      const isDeny = !isStrong && !isCond && PERM_DENY_RE.test(norm);
+      if (isStrong) {
+        strongAllow.push(clean);
+        actionButtons.push(clean);
+      } else if (isCond) {
+        condAllow.push(clean);
+        actionButtons.push(clean);
+      } else if (isDeny) {
+        denyBtns.push(clean);
+        actionButtons.push(clean);
+      }
+    }
+
+    const hasStrong = strongAllow.length > 0;
+    const hasCond = condAllow.length > 0;
+    const hasDeny = denyBtns.length > 0;
+    const hasContextCue = Boolean(normText && PERM_CONTEXT_CUE_RE.test(normText));
+
+    let matchedRule = null;
+    if (source === 'dialog' || source === 'permission_card') {
+      if (hasStrong) {
+        matchedRule = `${source}_strong_allow`;
+      } else if (hasCond && (hasDeny || hasContextCue)) {
+        matchedRule = hasContextCue ? `${source}_contextual_confirm` : `${source}_confirm_pair`;
+      }
+    } else if (source === 'inline_confirmation') {
+      if (hasStrong && (hasDeny || hasContextCue)) {
+        matchedRule = hasDeny ? 'inline_allow_deny_pair' : 'inline_contextual_allow';
+      } else if (hasCond && hasDeny && hasContextCue) {
+        matchedRule = 'inline_contextual_confirm_pair';
+      }
+    }
+
+    if (!matchedRule) return null;
+
+    let promptText = rawText;
+    for (const btnLbl of actionButtons) {
+      if (!btnLbl) continue;
+      const escaped = btnLbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      promptText = promptText.replace(new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'gi'), ' ');
+    }
+    promptText = promptText.replace(/\s+/g, ' ').trim();
+    if (!promptText || promptText.length < 6) {
+      promptText = rawText || 'Gemini aguarda sua permissão para continuar.';
+    }
+    promptText = trimExcerptToMax(promptText, 360);
+
+    return {
+      kind: 'permission_request',
+      promptText,
+      actionButtons: actionButtons.slice(0, 6),
+      source,
+      matchedRule,
+      confidence: 'high',
+    };
+  }
+
   return {
     DEFAULT_BRIDGE_URL,
     ORCHESTRATOR_MENTION,
@@ -1884,6 +2023,7 @@
     shouldExtensionEnterMirrorMode,
     detectAssistantQuestion,
     extractQuestionExcerpt,
+    evaluatePermissionCandidate,
     normalizeDecisionCard,
     computeRecoveryBackoffMs,
     findRelevantCycle,
