@@ -685,6 +685,30 @@ function rCap(){
     cap.innerHTML=`${P('cc','Usage Monitor')}<span class="cap-sep" aria-hidden="true"></span>${P('ci','Instalar')}`;
   }
 }
+function rDockCentralAlert(){
+  const tc=$('dk-tab-central'),alrt=$('dk-c-alrt');
+  if(!tc&&!alrt)return;
+  const permItems=getPermissions(),decItems=getDecs(),qItems=getQuestions(decItems),tot=permItems.length+decItems.length+qItems.length;
+  const show=S.dockTab==='toolkit'&&tot>0,hasPerm=permItems.length>0;
+  if(alrt){
+    alrt.hidden=!show;
+    alrt.textContent=show?(hasPerm?`${tot}!`:String(tot)):'';
+    alrt.className=`bcnt dk-alrt num${show?(hasPerm?' perm pulse':' qask pulse'):''}`;
+  }
+  if(tc){
+    tc.classList.toggle('has-alert',show);
+    tc.classList.toggle('has-perm',show&&hasPerm);
+    if(show){
+      const parts=[];
+      if(permItems.length)parts.push(`${permItems.length} ${permItems.length===1?'permissão':'permissões'}`);
+      if(qItems.length)parts.push(`${qItems.length} ${qItems.length===1?'pergunta':'perguntas'}`);
+      if(decItems.length)parts.push(`${decItems.length} ${decItems.length===1?'decisão':'decisões'}`);
+      tc.title=`Central AGY — ${parts.join(' · ')} pendente${tot===1?'':'s'}`;
+    }else{
+      tc.title='';
+    }
+  }
+}
 function rDockTab(){
   const isTk=S.dockTab==='toolkit';
   const tc=$('dk-tab-central'),tt=$('dk-tab-toolkit'),pc=$('dk-central-pane'),pt=$('dk-toolkit-pane');
@@ -704,6 +728,7 @@ function rDockTab(){
   }
   const otBtn=D.querySelector?.('[data-a="ot"]');
   if(otBtn)sa(otBtn,'aria-pressed',isTk);
+  rDockCentralAlert();
 }
 function rDockHd(){
   const w=isWarm(),r=+S.tk?.queueRunning||0,p=+S.tk?.queuePending||0,paused=Boolean(S.tk?.queuePaused);
@@ -751,6 +776,7 @@ function rDecs(){
   const permItems=getPermissions(),items=getDecs(),qItems=getQuestions(items),tot=permItems.length+items.length+qItems.length,b=$('d-cnt'),slot=$('dec-slot');
   b.textContent=String(tot);b.hidden=!tot;
   b.className=`bcnt num${permItems.length>0?' perm pulse':''}`;
+  rDockCentralAlert();
   rAlertBanner();
   if(!(U.f==='all'||U.f==='decisions')||!tot){slot.innerHTML='';return;}
   const ae=D.activeElement,fa=ae?.dataset?.a,fk=fa==='dt'?ae.dataset.k:(fa==='qt'?ae.dataset.qk:null),s0=fk?ae.selectionStart:null,s1=fk?ae.selectionEnd:null;
@@ -1826,7 +1852,7 @@ async function bindTauri(){
 }
 async function init(){
   if(W.__AGY_UI_TEST__){
-    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtCapTok,fmtBytes,fmtRate,fmtStorage,capRingSvg,computeUsagePopupRect,toggleUsagePopup,closeUsagePopup,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,getDecs,getPermissions,playAlertChime,rAlertBanner,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rDockTab,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
+    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtCapTok,fmtBytes,fmtRate,fmtStorage,capRingSvg,computeUsagePopupRect,toggleUsagePopup,closeUsagePopup,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,getDecs,getPermissions,playAlertChime,rAlertBanner,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rDockTab,rDockCentralAlert,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
     return;
   }
   bindEvents();setDock(S.dw);setSpUi(S.sr);rWinCtrls();

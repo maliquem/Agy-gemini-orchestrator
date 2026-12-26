@@ -12817,6 +12817,7 @@ mod tests {
             bound_repo: Some("RepoP".into()),
             repo_binding_source: None,
             auto_continue: true,
+            pinned_as_tab: false,
             status: TabStatus::WaitingPermission,
             hibernated: false,
             user_typing_active: false,

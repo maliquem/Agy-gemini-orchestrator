@@ -2090,3 +2090,105 @@ test('desktop UI: Feature 3 permission alerts, pulsing badges, off-filter banner
   });
   assert.equal(ui.U.chimeCount, beforeStandalone + 1, 'duplicate notice id must not re-chime');
 });
+
+test('desktop UI: cross-feature integration (promoted Gemini permission tab + Central AGY alert badge while viewing Toolkit)', () => {
+  const { ui, getEl } = loadDesktopUi();
+  ui.hydrateDemo();
+  ui.U.hydrated = true;
+
+  // (a) Promoted Gemini tab with pending permission shows BOTH unpin action and pulsing `!` alert badge
+  ui.patch({
+    dockTab: 'toolkit',
+    activeTabLabel: 'agy-hub',
+    tabs: [
+      { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+      {
+        label: 'gemini-perm-pin',
+        kind: 'gemini',
+        title: 'MCP Permission Chat',
+        boundRepo: 'Agy-gemini-orchestrator',
+        pinnedAsTab: true,
+        status: 'waiting_permission',
+        hibernated: false,
+        pendingPermission: {
+          kind: 'permission_request',
+          promptText: 'Permitir execução de ferramenta MCP?',
+          actionButtons: ['Permitir uma vez', 'Sempre permitir', 'Negar'],
+          source: 'dialog',
+          permissionHash: 'perm_int_1',
+        },
+      },
+      {
+        label: 'gemini-q-pin',
+        kind: 'gemini',
+        title: 'Question Chat',
+        pinnedAsTab: true,
+        status: 'waiting_question',
+        hibernated: false,
+        pendingQuestion: {
+          kind: 'clarification',
+          questionText: 'Posso aplicar o patch?',
+          confidence: 'high',
+          turnHash: 'q_int_1',
+        },
+      },
+    ],
+  });
+
+  const stripHtml = getEl('tab-strip').innerHTML;
+  assert.match(stripHtml, /tab gem-pin has-perm has-alert"[^>]*data-l="gemini-perm-pin"/);
+  assert.match(stripHtml, /data-a="sw" data-l="gemini-perm-pin" title="MCP Permission Chat — Permissão pendente"/);
+  assert.match(stripHtml, /bcnt qask perm pulse num">!</);
+  assert.match(stripHtml, /data-a="gpin" data-l="gemini-perm-pin" aria-label="Recolher para menu Gemini"/);
+
+  assert.match(stripHtml, /tab gem-pin has-alert"[^>]*data-l="gemini-q-pin"/);
+  assert.match(stripHtml, /bcnt qask pulse num">\?</);
+  assert.match(stripHtml, /data-a="gpin" data-l="gemini-q-pin" aria-label="Recolher para menu Gemini"/);
+
+  // (b) #dk-tab-central shows pulsing alert count badge when dockTab === 'toolkit' and alerts are pending
+  const centralTab = getEl('dk-tab-central');
+  const centralBadge = getEl('dk-c-alrt');
+  assert.equal(ui.S.dockTab, 'toolkit');
+  assert.equal(centralBadge.hidden, false);
+  assert.equal(centralBadge.textContent, '2!');
+  assert.match(centralBadge.className, /\bdk-alrt\b/);
+  assert.match(centralBadge.className, /\bperm\b/);
+  assert.match(centralBadge.className, /\bpulse\b/);
+  assert.equal(centralTab.classList.contains('has-alert'), true);
+  assert.equal(centralTab.classList.contains('has-perm'), true);
+  assert.match(centralTab.title, /1 permissão/);
+  assert.match(centralTab.title, /1 pergunta/);
+
+  // Removing permission leaves question-only pulsing badge without '!' or 'perm'
+  ui.patch({
+    tabs: [
+      ui.S.tabs[0],
+      { ...ui.S.tabs[1], status: 'idle', pendingPermission: null },
+      ui.S.tabs[2],
+    ],
+  });
+  assert.equal(centralBadge.hidden, false);
+  assert.equal(centralBadge.textContent, '1');
+  assert.doesNotMatch(centralBadge.className, /\bperm\b/);
+  assert.match(centralBadge.className, /\bqask\b/);
+  assert.match(centralBadge.className, /\bpulse\b/);
+  assert.equal(centralTab.classList.contains('has-alert'), true);
+  assert.equal(centralTab.classList.contains('has-perm'), false);
+
+  // Switching back to Central AGY hides the badge
+  ui.patch({ dockTab: 'central' });
+  assert.equal(centralBadge.hidden, true);
+  assert.equal(centralBadge.textContent, '');
+  assert.equal(centralTab.classList.contains('has-alert'), false);
+
+  // Switching back to Toolkit with no pending alerts keeps badge hidden
+  ui.patch({
+    dockTab: 'toolkit',
+    tabs: [
+      ui.S.tabs[0],
+      { ...ui.S.tabs[1], status: 'idle', pendingPermission: null },
+      { ...ui.S.tabs[2], status: 'idle', pendingQuestion: null },
+    ],
+  });
+  assert.equal(centralBadge.hidden, true);
+});
