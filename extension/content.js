@@ -975,10 +975,25 @@
           const hit = Logic.evaluatePermissionCandidate({ text, buttonLabels: btnLabels, source: 'inline_confirmation' });
           if (hit) return finalize(hit);
         }
-        const turnBtns = collectPermissionBtnLabels(lastTurn);
-        if (turnBtns.length) {
-          const text = extractStructuredDomText(lastTurn) || String(lastTurn.innerText || lastTurn.textContent || '');
-          const hit = Logic.evaluatePermissionCandidate({ text, buttonLabels: turnBtns, source: 'inline_confirmation' });
+        const scopedBtns = safeQuerySelectorAll(lastTurn, 'button, [role="button"]').filter(
+          (b) => b && !b.closest?.(`#${HOST_ID}`) && !isControlDisabled(b) && isElementEffectivelyVisible(b),
+        );
+        const seenGroups = new Set();
+        for (const btn of scopedBtns) {
+          const bLbl = Logic.normalizeTextForMatch(getControlLabel(btn) || btn.getAttribute?.('aria-label') || '');
+          if (!CONFIRM_CARD_BTN_RE.test(bLbl)) continue;
+          const groupEl = btn.closest?.('form, [role="group"], [role="region"], [role="alert"], fieldset, section, article') || btn.parentElement;
+          if (!groupEl || groupEl === lastTurn || seenGroups.has(groupEl)) continue;
+          seenGroups.add(groupEl);
+          if (groupEl.querySelector?.('message-content, .markdown')) continue;
+          const grpBtns = collectPermissionBtnLabels(groupEl);
+          if (!grpBtns.length) continue;
+          const grpText = extractStructuredDomText(groupEl) || String(groupEl.innerText || groupEl.textContent || '');
+          const hit = Logic.evaluatePermissionCandidate({
+            text: grpText,
+            buttonLabels: grpBtns,
+            source: 'inline_confirmation',
+          });
           if (hit) return finalize(hit);
         }
       }

@@ -1071,3 +1071,57 @@ test('10. extension/content.js detects pendingPermission on PULL_TAB_SNAPSHOT an
     harness.cleanup();
   }
 });
+
+test('11. Scoped lastTurn fallback ignores unrelated buttons inside long coding replies mentioning MCP/permission', () => {
+  // Long model-response mentions "permission" and "MCP" in prose, while an unrelated button sits separately
+  const turn = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 10 });
+  const msg = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'I updated the MCP server permission handler in auth.rs so unauthorized requests fail closed.',
+    order: 11,
+    ancestors: [turn],
+  });
+  const unrelatedWrap = makeDomEl({ tagName: 'DIV', order: 12, ancestors: [turn] });
+  const unrelatedBtn = makeDomEl({ tagName: 'BUTTON', text: 'Continue', order: 13, ancestors: [unrelatedWrap, turn] });
+  const dismissBtn = makeDomEl({ tagName: 'BUTTON', text: 'Dismiss', order: 14, ancestors: [unrelatedWrap, turn] });
+  unrelatedWrap.children.push(unrelatedBtn, dismissBtn);
+  turn.children.push(msg, unrelatedWrap);
+  const composer = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 500 });
+
+  const bridgeHarness = createBridgeHarness({ initialNodes: [turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, composer] });
+  const contentHarness = createContentHarness({ initialNodes: [turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, composer] });
+  try {
+    assert.equal(
+      bridgeHarness.bridge.pullSnapshot().pendingPermission,
+      null,
+      'bridge must not combine distant prose cue with unrelated inline button group',
+    );
+    assert.equal(
+      contentHarness.callContent({ type: 'PULL_TAB_SNAPSHOT' }).pendingPermission,
+      null,
+      'content.js must not combine distant prose cue with unrelated inline button group',
+    );
+
+    // Local permission group WITH both cue and Allow/Deny inside same block MUST trigger
+    const permGroup = makeDomEl({ tagName: 'DIV', order: 20, ancestors: [turn] });
+    const permLbl = makeDomEl({
+      tagName: 'P',
+      text: 'Permitir que a ferramenta MCP leia o arquivo local?',
+      order: 21,
+      ancestors: [permGroup, turn],
+    });
+    const allowBtn = makeDomEl({ tagName: 'BUTTON', text: 'Permitir uma vez', order: 22, ancestors: [permGroup, turn] });
+    const denyBtn = makeDomEl({ tagName: 'BUTTON', text: 'Negar', order: 23, ancestors: [permGroup, turn] });
+    permGroup.children.push(permLbl, allowBtn, denyBtn);
+    turn.children.push(permGroup);
+
+    bridgeHarness.setNodes([turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, permGroup, permLbl, allowBtn, denyBtn, composer]);
+    contentHarness.setNodes([turn, msg, unrelatedWrap, unrelatedBtn, dismissBtn, permGroup, permLbl, allowBtn, denyBtn, composer]);
+
+    assert.equal(bridgeHarness.bridge.pullSnapshot().pendingPermission?.kind, 'permission_request');
+    assert.equal(contentHarness.callContent({ type: 'PULL_TAB_SNAPSHOT' }).pendingPermission?.kind, 'permission_request');
+  } finally {
+    bridgeHarness.cleanup();
+    contentHarness.cleanup();
+  }
+});

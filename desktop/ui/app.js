@@ -41,7 +41,7 @@ const tInv=()=>W.__TAURI__?.core?.invoke||W.__TAURI_INTERNALS__?.invoke||null,tE
 const DEF_DS=()=>({connected:false,backend:'api',accountEmail:null,defaultFolder:'AGY-Colab',storageUsedBytes:null,storageLimitBytes:null,oauthConfigured:false,localDriveRoot:null,activeTransfers:[],watchedJobs:[]});
 const DEF_NB3=()=>({running:false,paused:false,pauseReason:null,resumeAt:null,concurrency:4,weeklyReservePct:10,legacyDir:null,legacyActive:false,legacyLockHeld:false,legacyPendingCount:0,counts:{queued:0,running:0,validating:0,completed:0,failed:0,cancelled:0,paused:0,total:0},quota:null,activeItems:[],recentItems:[],batches:[],updatedAt:null});
 const S={tabs:[],act:null,sp:false,sec:null,sr:.54,dw:388,muted:false,rg:20,hc:{mode:'local',baseUrl:BR,token:'',antigravityHubUrl:HUB,antigravityRemoteUrl:REM},bs:{connected:true,connectorWarm:true,url:BR,mode:'local',publicUrl:null,tunnelHealthy:null},ds:DEF_DS(),nb3:DEF_NB3(),cycles:[],repos:[],notices:[],plugins:[],um:null,tk:null};
-const U={f:'all',men:true,tgt:'',mod:null,go:false,eg:null,repoQ:'',winMax:false,lf:null,dr:new Map(),qr:new Map(),ccBusy:new Set(),rm:null,rt:0,fb:new Map(),hm:'local',busy:new Set(),ci:0,cmdItems:[],ovSeq:0,dmId:null,dmVisIdx:0,dmReq:0,dmData:null,dmBusy:false,dmErr:'',dmDiffKey:'',dmVisKey:'',dmFilesKey:'',cycKey:'',drvKey:'',cmdListKey:'',qaKey:'',dTab:'files',drvCfgOpen:false,drvCfgDirty:false,drvPath:'',drvPathEdited:false,drvQuery:'',drvFiles:[],drvFilesBusy:false,drvFilesErr:'',drvFilesKey:'',drvRepoKey:'',drvXferKey:'',drvJobsKey:'',drvReq:0,nb3Tab:'queue',nb3AddOpen:false,nb3SupConfirm:false,nb3SupTimer:0,nb3ListKey:'',nb3SelectKey:'',alertedKeys:new Set(),dismissedAlertBanners:new Set(),hydrated:false,lastChime:null};
+const U={f:'all',men:true,tgt:'',mod:null,go:false,eg:null,repoQ:'',winMax:false,lf:null,dr:new Map(),qr:new Map(),ccBusy:new Set(),rm:null,rt:0,fb:new Map(),hm:'local',busy:new Set(),ci:0,cmdItems:[],ovSeq:0,dmId:null,dmVisIdx:0,dmReq:0,dmData:null,dmBusy:false,dmErr:'',dmDiffKey:'',dmVisKey:'',dmFilesKey:'',cycKey:'',drvKey:'',cmdListKey:'',qaKey:'',dTab:'files',drvCfgOpen:false,drvCfgDirty:false,drvPath:'',drvPathEdited:false,drvQuery:'',drvFiles:[],drvFilesBusy:false,drvFilesErr:'',drvFilesKey:'',drvRepoKey:'',drvXferKey:'',drvJobsKey:'',drvReq:0,nb3Tab:'queue',nb3AddOpen:false,nb3SupConfirm:false,nb3SupTimer:0,nb3ListKey:'',nb3SelectKey:'',alertedKeys:new Set(),alertedNoticeKeys:new Set(),dismissedAlertBanners:new Set(),hydrated:false,lastChime:null,chimeCount:0};
 let audioCtx=null;
 const V_CACHE=new Map(),V_INFLIGHT=new Map(),V_MAX=48,V_MAX_BYTES=24*1024*1024,V_ERR_TTL=60000;
 let vCacheBytes=0,dragEndTs=0,ovSync=Promise.resolve(),ovSent=false;
@@ -196,7 +196,7 @@ const setFb=(id,tx,k='',p=false)=>{const n=$(id);if(!n)return;clearTimeout(U.fb.
 const setDock=w=>{S.dw=cl(w,320,520);cv('--dock-width',`${S.dw}px`);sa($('dock-resizer'),'aria-valuenow',S.dw);};
 const setSpUi=r=>{S.sr=clf(r,.28,.72);cv('--split-ratio',S.sr.toFixed(4));sa($('split-resizer'),'aria-valuenow',Math.round(S.sr*100));Q('#sp-pres [data-a="spr"]').forEach(b=>sa(b,'aria-pressed',Math.abs(S.sr-(+b.dataset.r||0))<.02));};
 const getDr=(k,c)=>{if(!U.dr.has(k)){const sel=new Set();(c?.options||[]).forEach((o,i)=>{if(o.checked)sel.add(Number.isInteger(o.index)?o.index:i);});U.dr.set(k,{sel,txt:'',busy:false,err:''});}return U.dr.get(k);};
-const getDecs=()=>{const o=[],s=new Set(),add=(l,t,r,c)=>{if(!c)return;const k=cKey(l,c);if(!s.has(k)){s.add(k);o.push({k,l,t:t||l||'Gemini',r:r||'',c});}};S.tabs.forEach(t=>add(t.label,t.title,t.boundRepo,t.activeDecisionCard));S.notices.forEach(n=>{if(n.decisionCard&&!n.resolved){const t=fTab(n.tabLabel);add(n.tabLabel||'',t?.title,n.repoName||t?.boundRepo,n.decisionCard);}});return o;};
+const getDecs=()=>{const permLabels=new Set(gTabs().filter(hasTabPerm).map(t=>t.label)),o=[],s=new Set(),add=(l,t,r,c)=>{if(!c||(l&&permLabels.has(l)))return;const k=cKey(l,c);if(!s.has(k)){s.add(k);o.push({k,l,t:t||l||'Gemini',r:r||'',c});}};S.tabs.forEach(t=>add(t.label,t.title,t.boundRepo,t.activeDecisionCard));S.notices.forEach(n=>{if(n.decisionCard&&!n.resolved&&n.alertKind!=='permission_request'){const t=fTab(n.tabLabel);add(n.tabLabel||'',t?.title,n.repoName||t?.boundRepo,n.decisionCard);}});return o;};
 const qKey=(l,q)=>`${l||'g'}::${q?.turnHash||q?.questionText||''}`;
 const getQr=k=>{if(!U.qr.has(k))U.qr.set(k,{txt:'',busy:false,err:''});return U.qr.get(k);};
 const pKey=(l,p)=>`perm::${l||'g'}::${p?.permissionHash||p?.promptText||''}`;
@@ -204,6 +204,7 @@ const getPermissions=()=>gTabs().filter(hasTabPerm).map(t=>({k:pKey(t.label,t.pe
 const getQuestions=decs=>{const cov=new Set((decs||[]).map(d=>d.l).filter(Boolean));return gTabs().filter(t=>!t.hibernated&&!hasTabPerm(t)&&!t.activeDecisionCard&&!cov.has(t.label)&&t.pendingQuestion&&t.pendingQuestion.questionText).map(t=>({k:qKey(t.label,t.pendingQuestion),l:t.label,t:t.title||t.label,r:t.boundRepo||'',q:t.pendingQuestion}));};
 function playAlertChime(kind='question'){
   if(S.muted)return false;
+  U.chimeCount=(U.chimeCount||0)+1;
   U.lastChime={kind,ts:Date.now()};
   try{
     const Ctx=W.AudioContext||W.webkitAudioContext;
@@ -614,13 +615,15 @@ function ensureAlertBannerEl(){
   let el=$('alert-banner');
   if(el)return el;
   const dock=$('dock'),stream=$('live-stream');
-  if(!dock||!stream||typeof D.createElement!=='function'||typeof dock.insertBefore!=='function')return null;
+  if(!stream||typeof D.createElement!=='function')return null;
+  const parent=stream.parentNode||dock;
+  if(!parent||typeof parent.insertBefore!=='function')return null;
   el=D.createElement('div');
   el.id='alert-banner';
   el.className='alert-banner col';
   el.setAttribute('role','alert');
   el.hidden=true;
-  dock.insertBefore(el,stream);
+  parent.insertBefore(el,stream);
   return el;
 }
 function rAlertBanner(){
@@ -1620,7 +1623,7 @@ async function bindTauri(){
   const up=(k,fn)=>({payload:p})=>{S[k]=p;fn();if(!isT()||!S.act)rStage();};
   await Promise.all([
     ['state-sync',({payload:p})=>patch(p)],
-    ['notice',({payload:n})=>{if(!n||typeof n!=='object')return;const i=S.notices.findIndex(x=>x.id&&x.id===n.id);if(i!==-1)S.notices[i]={...S.notices[i],...n};else S.notices.unshift(n);S.notices.length=Math.min(S.notices.length,120);if(!n.resolved&&(n.alertKind==='permission_request'||n.alertKind==='question'||n.alertKind==='decision')){const nk=`notice::${n.id||n.tabLabel||n.title}`;if(!U.alertedKeys.has(nk)){U.alertedKeys.add(nk);playAlertChime(n.alertKind==='permission_request'?'permission':n.alertKind);}}rDecs();rNotices();}],
+    ['notice',({payload:n})=>{if(!n||typeof n!=='object')return;const i=S.notices.findIndex(x=>x.id&&x.id===n.id);if(i!==-1)S.notices[i]={...S.notices[i],...n};else S.notices.unshift(n);S.notices.length=Math.min(S.notices.length,120);if(!n.resolved&&(n.alertKind==='permission_request'||n.alertKind==='question'||n.alertKind==='decision')){const tabHasLiveAlert=Boolean(n.tabLabel&&(()=>{const t=fTab(n.tabLabel);return t&&(hasTabPerm(t)||hasTabAsk(t)||Boolean(t.activeDecisionCard));})());const nk=`notice::${n.id||n.tabLabel||n.title}`;if(!tabHasLiveAlert&&!U.alertedNoticeKeys.has(nk)){U.alertedNoticeKeys.add(nk);playAlertChime(n.alertKind==='permission_request'?'permission':n.alertKind);}}rDecs();rNotices();}],
     ['tabs-updated',({payload:p})=>patch(isA(p)?{tabs:p}:p)],
     ['bridge-updated',({payload:p})=>patch(p&&typeof p==='object'&&('bridgeStatus'in p||'cycles'in p||'repos'in p||'nb3Status'in p)?p:{bridgeStatus:p})],
     ['drive-updated',({payload:p})=>{if(p&&typeof p==='object'){const becameConn=mergeDriveStatus(p);rTop();rDriveSlot();if(becameConn)onDriveConnectedInModal();else if(U.mod==='drive-modal')rDriveModal();if(!isT()||!S.act)rStage();}}],
@@ -1634,7 +1637,7 @@ async function bindTauri(){
 }
 async function init(){
   if(W.__AGY_UI_TEST__){
-    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtBytes,fmtRate,fmtStorage,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,getPermissions,playAlertChime,rAlertBanner,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
+    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtBytes,fmtRate,fmtStorage,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,getDecs,getPermissions,playAlertChime,rAlertBanner,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
     return;
   }
   bindEvents();setDock(S.dw);setSpUi(S.sr);rWinCtrls();
