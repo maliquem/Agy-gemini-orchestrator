@@ -37,6 +37,39 @@
   ];
 
   const BUSY_TITLE_PREFIX_RE = /^(?:[●•▶⏳↻⟳*]\s*|\(running\)\s*|\[running\]\s*)/i;
+  const LOCAL_PATH_HREF_RE = /^(?:file:\/\/|(?:\\\\\?\\)?[A-Za-z]:[\\/])/i;
+
+  function extractLocalLinkHref(anchor) {
+    if (!anchor) return '';
+    const attrHref =
+      typeof anchor.getAttribute === 'function' ? String(anchor.getAttribute('href') || '').trim() : '';
+    if (attrHref && LOCAL_PATH_HREF_RE.test(attrHref)) return attrHref;
+    const propHref = String(anchor.href || '').trim();
+    if (propHref && LOCAL_PATH_HREF_RE.test(propHref)) return propHref;
+    return '';
+  }
+
+  function findClickedAnchor(ev) {
+    if (!ev) return null;
+    if (typeof ev.composedPath === 'function') {
+      try {
+        const path = ev.composedPath();
+        if (Array.isArray(path)) {
+          for (const node of path) {
+            if (node && node.nodeType === 1 && String(node.tagName || '').toUpperCase() === 'A') {
+              return node;
+            }
+          }
+        }
+      } catch {
+        // ignore composedPath errors in synthetic DOMs
+      }
+    }
+    const target = ev.target?.nodeType === 3 ? ev.target.parentElement : ev.target;
+    if (!target) return null;
+    if (String(target.tagName || '').toUpperCase() === 'A') return target;
+    return typeof target.closest === 'function' ? target.closest('a[href]') : null;
+  }
 
   function normalizeText(raw) {
     return String(raw || '')
@@ -382,6 +415,7 @@
     mutationTimer: null,
     heartbeatTimer: null,
     observer: null,
+    localLinkClickHandler: null,
     isTornDown: false,
   };
 
@@ -451,6 +485,22 @@
 
     evaluateState('ready');
 
+    if (typeof doc.addEventListener === 'function') {
+      state.localLinkClickHandler = (ev) => {
+        if (!ev || ev.isTrusted === false) return;
+        if (typeof ev.button === 'number' && ev.button !== 0) return;
+        const anchor = findClickedAnchor(ev);
+        if (!anchor) return;
+        const localHref = extractLocalLinkHref(anchor);
+        if (!localHref) return;
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+        emitToDesktop('open_local_path', { path: localHref });
+      };
+      doc.addEventListener('click', state.localLinkClickHandler, true);
+    }
+
     if (typeof root.MutationObserver === 'function' && doc.documentElement) {
       state.observer = new root.MutationObserver(() => {
         scheduleMutationCheck();
@@ -482,6 +532,14 @@
       clearInterval(state.heartbeatTimer);
       state.heartbeatTimer = null;
     }
+    if (state.localLinkClickHandler && typeof root.document?.removeEventListener === 'function') {
+      try {
+        root.document.removeEventListener('click', state.localLinkClickHandler, true);
+      } catch {
+        // ignore
+      }
+      state.localLinkClickHandler = null;
+    }
     if (state.observer) {
       try {
         state.observer.disconnect();
@@ -496,6 +554,7 @@
     version: BRIDGE_VERSION,
     extractColabFileId,
     sanitizeColabTitle,
+    extractLocalLinkHref,
     inspectColabDomState,
     evaluateState,
     teardown,

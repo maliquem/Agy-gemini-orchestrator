@@ -18,9 +18,11 @@ import {
 } from './config.mjs';
 import {
   buildPreFlightContextPack,
+  buildPreFlightContextPackAsync,
   captureBaselineSnapshot,
   fingerprintRepoFile,
   getGitSnapshot,
+  inspectWorktreeMergeStatus,
   redactSecrets,
   snapshotDirtyFingerprints,
 } from './workspace.mjs';
@@ -1033,6 +1035,134 @@ export function evaluateRoundVerification({
   };
 }
 
+/**
+ * Overlap independent read-only Evidence Gate inspections concurrently via Promise.all
+ * (git snapshot, baseline resolution, transcript telemetry + full response recovery,
+ * optional worktree merge status, and any extra deterministic read-only checks).
+ */
+export async function runOverlappedEvidenceGate({
+  cycle = {},
+  gitOverride = null,
+  baselineGit = null,
+  brainDir = null,
+  convId = null,
+  response = '',
+  needsFullResponseRecovery = false,
+  cliToolEvents = null,
+  usage = null,
+  enforced = false,
+  extraChecks = [],
+} = {}) {
+  const gitPromise = gitOverride
+    ? Promise.resolve(gitOverride)
+    : getGitSnapshot(cycle.repo).catch(() => ({
+        isGit: false,
+        status: '',
+        diffStat: '',
+        diff: '',
+      }));
+  const baselinePromise = Promise.resolve(baselineGit).catch(() => null);
+  const telemetryPromise = Promise.resolve().then(() => {
+    let finalResponse = response;
+    if (needsFullResponseRecovery || TRUNCATED_MARKER_RE.test(String(finalResponse || ''))) {
+      const recovered = recoverFullFinalResponse(brainDir, convId);
+      if (recovered) finalResponse = recovered;
+    }
+    const telemetry =
+      brainDir && convId
+        ? collectConversationTelemetry(brainDir, convId)
+        : {
+            events: [],
+            subagents: [],
+            usage: null,
+            subagentTokens: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, count: 0 },
+            combinedUsage: null,
+          };
+    return { finalResponse, telemetry };
+  });
+  const worktreePromise = cycle?.worktreePath
+    ? inspectWorktreeMergeStatus(cycle.baseRepo || cycle.repo, cycle.worktreePath, cycle.worktreeBranch || '').catch(
+        () => null,
+      )
+    : Promise.resolve(null);
+  const checksList = Array.isArray(extraChecks) ? extraChecks.filter((fn) => typeof fn === 'function') : [];
+  const extraResultsPromise = checksList.length
+    ? Promise.all(
+        checksList.map((fn) =>
+          Promise.resolve()
+            .then(() => fn({ cycle, convId }))
+            .catch((err) => ({ ok: false, error: err?.message || String(err) })),
+        ),
+      )
+    : Promise.resolve([]);
+
+  const [git, resolvedBaselineGit, { finalResponse, telemetry }, worktreeStatus, extraCheckResults] = await Promise.all([
+    gitPromise,
+    baselinePromise,
+    telemetryPromise,
+    worktreePromise,
+    extraResultsPromise,
+  ]);
+
+  const pollUsageTotal = usage
+    ? (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0) + (Number(usage.cache_read_tokens) || 0)
+    : 0;
+  const telUsageTotal = telemetry.usage
+    ? (Number(telemetry.usage.input_tokens) || 0) +
+      (Number(telemetry.usage.output_tokens) || 0) +
+      (Number(telemetry.usage.cache_read_tokens) || 0)
+    : 0;
+  const masterUsage = telUsageTotal >= pollUsageTotal && telemetry.usage ? telemetry.usage : usage || telemetry.usage;
+  const finalUsage = mergeUsageWithSubagents(masterUsage, telemetry.subagentTokens) || masterUsage;
+
+  let eventsForEval = telemetry.events;
+  if (Array.isArray(cliToolEvents)) {
+    const hasMasterInBrain = telemetry.events.some((e) => e.source === 'master');
+    eventsForEval = hasMasterInBrain
+      ? telemetry.events
+      : [...cliToolEvents, ...telemetry.events.filter((e) => e.source === 'subagent')];
+  }
+
+  const gitForEval =
+    resolvedBaselineGit?.isGit && git?.isGit !== false && git?.status
+      ? {
+          ...git,
+          dirtyFiles: snapshotDirtyFingerprints(cycle.repo, git.status, {
+            preferPaths: Object.keys(resolvedBaselineGit.dirtyFiles || {}),
+          }),
+        }
+      : git;
+
+  const verification = evaluateRoundVerification({
+    cycle,
+    git: gitForEval,
+    baselineGit: resolvedBaselineGit,
+    events: eventsForEval,
+    subagents: telemetry.subagents,
+    mainResponse: finalResponse,
+    enforced,
+  });
+
+  for (const chk of extraCheckResults) {
+    if (chk && chk.ok === false) {
+      const msg = String(chk.message || chk.error || 'Deterministic check failed').trim();
+      if (msg) {
+        verification.missingEvidence.push(msg);
+        verification.passed = false;
+      }
+    }
+  }
+
+  return {
+    git,
+    finalResponse,
+    finalUsage,
+    verification,
+    worktreeStatus,
+    extraCheckResults,
+  };
+}
+
 function buildInSessionAnaliseBlock({ goldMode = 'gold' } = {}) {
   const normGold = normalizeGoldQualityMode(goldMode);
   const craftClause =
@@ -1158,6 +1288,7 @@ export function buildImplementPrompt(
     enableVisualQaLoop = true,
     modelId = '',
     dataDir = null,
+    preflightPackOverride = undefined,
   } = {},
 ) {
   const effectiveModel = modelId || cycle.executorModel || 'auto';
@@ -1187,7 +1318,7 @@ export function buildImplementPrompt(
     buildWorkerReportingInstruction('what was implemented, exact root causes fixed, and test results');
   const repoBrainPack = enableRepoBrain
     ? buildRepoBrainPromptBlock({
-        repo: cycle.repo,
+        repo: cycle.baseRepo || cycle.repo,
         dataDir,
         maxChars: 1800,
         persist: Boolean(dataDir),
@@ -1209,14 +1340,16 @@ export function buildImplementPrompt(
         128,
     ),
   );
-  const preflightPack = enablePreFlightPack
-    ? buildPreFlightContextPack({
-        repo: cycle.repo,
-        plan: cycle.plan,
-        contextFiles: cycle.contextFiles || [],
-        maxChars: availForPack,
-      })
-    : '';
+  const preflightPack = !enablePreFlightPack
+    ? ''
+    : preflightPackOverride !== undefined
+      ? String(preflightPackOverride || '').slice(0, availForPack)
+      : buildPreFlightContextPack({
+          repo: cycle.repo,
+          plan: cycle.plan,
+          contextFiles: cycle.contextFiles || [],
+          maxChars: availForPack,
+        });
   const preflightBlock = preflightPack
     ? `\n\nPre-Flight Repository Context (auto-indexed outlines — jump directly to target line ranges without redundant whole-file reads):\n${preflightPack}`
     : '';
@@ -1277,7 +1410,7 @@ export function buildFixPrompt(
       const repoBrainPack =
         brainBudget >= 160
           ? buildRepoBrainPromptBlock({
-              repo: cycle.repo,
+              repo: cycle.baseRepo || cycle.repo,
               dataDir,
               maxChars: brainBudget,
               persist: Boolean(dataDir),
@@ -1898,15 +2031,35 @@ export class LoopExecutor extends EventEmitter {
   }
 
   _repoKey(repo) {
-    return process.platform === 'win32' ? repo.toLowerCase() : repo;
+    const resolved = repo ? path.resolve(String(repo)) : '';
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  _lockKeyForCycle(cycle) {
+    return this._repoKey(cycle?.worktreePath || cycle?.repo || '');
+  }
+
+  _buildWorktreeSpawnEnv(cycle) {
+    const env = { ...process.env, AGY_TOOLKIT_DISABLE_LS_BRIDGE: '1' };
+    if (cycle?.worktreePath) {
+      const baseDir = cycle.baseRepo || cycle.repo;
+      if (!env.SCCACHE_DIR) {
+        const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        env.SCCACHE_DIR = path.join(localAppData, 'agy-toolkit', 'sccache');
+      }
+      if (!env.CARGO_TARGET_DIR && baseDir && fs.existsSync(path.join(baseDir, 'Cargo.toml'))) {
+        env.CARGO_TARGET_DIR = path.join(baseDir, 'target');
+      }
+    }
+    return env;
   }
 
   isRunning(cycleId) {
     return this.activeRuns.has(cycleId);
   }
 
-  getRepoLockOwner(repo) {
-    return this.repoLocks.get(this._repoKey(repo)) || null;
+  getRepoLockOwner(repo, worktreePath = '') {
+    return this.repoLocks.get(this._repoKey(worktreePath || repo)) || null;
   }
 
   _ensureCycleModelAndProfiles(cycle) {
@@ -2001,7 +2154,7 @@ export class LoopExecutor extends EventEmitter {
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
     const goldMode = cycle.goldQualityMode || liveDefaults.goldQualityMode;
     const dataDir = this.store?.dataDir || null;
-    const promptBuilder = (modelId) =>
+    const promptBuilder = (modelId, preflightPackOverride = undefined) =>
       buildImplementPrompt(cycle, {
         autoAnalise,
         goldMode,
@@ -2010,14 +2163,27 @@ export class LoopExecutor extends EventEmitter {
         enableVisualQaLoop: liveDefaults.enableVisualQaLoop,
         modelId,
         dataDir,
+        preflightPackOverride,
       });
-    const prompt = promptBuilder(cycle.executorModel);
+    // Build initial placeholder prompt without running the sync preflight scan twice when async preflight is enabled
+    const prompt = promptBuilder(cycle.executorModel, liveDefaults.enablePreFlightPack ? '' : undefined);
+    const preflightPromise = liveDefaults.enablePreFlightPack
+      ? buildPreFlightContextPackAsync({
+          repo: cycle.repo,
+          title: cycle.title,
+          plan: cycle.plan,
+          contextFiles: cycle.contextFiles || [],
+          agyEngineBin: this.config.agyEngineBin,
+          timeoutMs: this.config.contextPackTimeoutMs || 2000,
+        }).catch(() => undefined)
+      : Promise.resolve(undefined);
     return this._launchRound(cycle, {
       kind: 'implement',
       prompt,
       fallbackPrompt: prompt,
       promptBuilder,
       fallbackPromptBuilder: promptBuilder,
+      preflightPromise,
       resume: false,
     });
   }
@@ -2065,9 +2231,17 @@ export class LoopExecutor extends EventEmitter {
 
   _launchRound(
     cycle,
-    { kind, prompt, fallbackPrompt = prompt, promptBuilder = null, fallbackPromptBuilder = null, resume },
+    {
+      kind,
+      prompt,
+      fallbackPrompt = prompt,
+      promptBuilder = null,
+      fallbackPromptBuilder = null,
+      preflightPromise = null,
+      resume,
+    },
   ) {
-    const rKey = this._repoKey(cycle.repo);
+    const rKey = this._lockKeyForCycle(cycle);
     const lockOwner = this.repoLocks.get(rKey);
     if (lockOwner && lockOwner !== cycle.id) {
       throw new Error(`Repository "${cycle.repoName}" is busy with active cycle ${lockOwner}.`);
@@ -2095,6 +2269,7 @@ export class LoopExecutor extends EventEmitter {
         fallbackPrompt,
         promptBuilder,
         fallbackPromptBuilder,
+        preflightPromise,
         rKey,
         resume,
         baselineGit: baselineGitPromise,
@@ -2112,6 +2287,7 @@ export class LoopExecutor extends EventEmitter {
       fallbackPrompt,
       promptBuilder,
       fallbackPromptBuilder,
+      preflightPromise,
       resume,
       rKey,
       baselineGit: baselineGitPromise,
@@ -2463,7 +2639,17 @@ export class LoopExecutor extends EventEmitter {
   _launchViaConversationService(
     cycle,
     round,
-    { kind, prompt, fallbackPrompt = prompt, promptBuilder = null, fallbackPromptBuilder = null, rKey, resume, baselineGit = null },
+    {
+      kind,
+      prompt,
+      fallbackPrompt = prompt,
+      promptBuilder = null,
+      fallbackPromptBuilder = null,
+      preflightPromise = null,
+      rKey,
+      resume,
+      baselineGit = null,
+    },
   ) {
     this.repoLocks.set(rKey, cycle.id);
 
@@ -2490,6 +2676,7 @@ export class LoopExecutor extends EventEmitter {
       transcriptCache: {},
       subTracker: { lastChildBusyAtMs: 0, parentBytesAtChildBusy: 0, childBytes: new Map() },
       pollTimer: null,
+      cleanupWatchers: null,
       cancelAttempt: null,
       cancelSubSession: null,
       inFlightPoll: false,
@@ -2503,6 +2690,11 @@ export class LoopExecutor extends EventEmitter {
         clearInterval(runState.pollTimer);
         runState.pollTimer = null;
       }
+      if (typeof runState.cleanupWatchers === 'function') {
+        const clean = runState.cleanupWatchers;
+        runState.cleanupWatchers = null;
+        clean();
+      }
       runState.cancelAttempt = null;
       runState.cancelSubSession = null;
       let finalStatus = status;
@@ -2510,18 +2702,12 @@ export class LoopExecutor extends EventEmitter {
       let pausedNow = false;
       let verification = null;
       try {
-        const git =
-          gitOverride ||
-          (await getGitSnapshot(cycle.repo).catch(() => ({
-            status: '',
-            diffStat: '',
-            diff: '',
-          })));
         pausedNow = this.pausedCycles.has(cycle.id);
+        let git;
         let finalResponse = response;
         let finalUsage = usage;
+        let worktreeStatus = null;
         if (finalStatus === 'completed') {
-          const resolvedBaselineGit = await Promise.resolve(baselineGit).catch(() => null);
           const enforced = resolveCycleEvidenceGate(cycle, this.config);
           const convId = runState.conversationId || round.conversationId || cycle.conversationId || null;
           const cacheTrunc = Boolean(
@@ -2529,39 +2715,23 @@ export class LoopExecutor extends EventEmitter {
               ? runState.transcriptCache.finalResponseTruncated
               : runState.transcriptCache?.lastTextTruncated,
           );
-          if (cacheTrunc || TRUNCATED_MARKER_RE.test(String(finalResponse || ''))) {
-            const recovered = recoverFullFinalResponse(this.config.brainDir, convId);
-            if (recovered) finalResponse = recovered;
-          }
-          const telemetry = collectConversationTelemetry(this.config.brainDir, convId);
-          const pollUsageTotal = usage
-            ? (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0) + (Number(usage.cache_read_tokens) || 0)
-            : 0;
-          const telUsageTotal = telemetry.usage
-            ? (Number(telemetry.usage.input_tokens) || 0) +
-              (Number(telemetry.usage.output_tokens) || 0) +
-              (Number(telemetry.usage.cache_read_tokens) || 0)
-            : 0;
-          const masterUsage = telUsageTotal >= pollUsageTotal && telemetry.usage ? telemetry.usage : usage || telemetry.usage;
-          finalUsage = mergeUsageWithSubagents(masterUsage, telemetry.subagentTokens) || masterUsage;
-          const gitForEval =
-            resolvedBaselineGit?.isGit && git?.isGit !== false && git?.status
-              ? {
-                  ...git,
-                  dirtyFiles: snapshotDirtyFingerprints(cycle.repo, git.status, {
-                    preferPaths: Object.keys(resolvedBaselineGit.dirtyFiles || {}),
-                  }),
-                }
-              : git;
-          verification = evaluateRoundVerification({
+          const gateRes = await runOverlappedEvidenceGate({
             cycle,
-            git: gitForEval,
-            baselineGit: resolvedBaselineGit,
-            events: telemetry.events,
-            subagents: telemetry.subagents,
-            mainResponse: finalResponse,
+            gitOverride,
+            baselineGit,
+            brainDir: this.config.brainDir,
+            convId,
+            response,
+            needsFullResponseRecovery: cacheTrunc,
+            usage,
             enforced,
+            extraChecks: this.config.evidenceChecks,
           });
+          git = gateRes.git;
+          finalResponse = gateRes.finalResponse;
+          finalUsage = gateRes.finalUsage;
+          verification = gateRes.verification;
+          worktreeStatus = gateRes.worktreeStatus;
           willAutoRetry =
             enforced &&
             !verification.passed &&
@@ -2573,6 +2743,14 @@ export class LoopExecutor extends EventEmitter {
           if (willAutoRetry) {
             verification.autoGateTriggered = true;
           }
+        } else {
+          git =
+            gitOverride ||
+            (await getGitSnapshot(cycle.repo).catch(() => ({
+              status: '',
+              diffStat: '',
+              diff: '',
+            })));
         }
         this.store.finishRound(cycle.id, round.iteration, {
           status: finalStatus,
@@ -2584,11 +2762,12 @@ export class LoopExecutor extends EventEmitter {
           error,
           analise,
           verification,
+          worktreeStatus,
         });
         if (analise?.fixApplied && analise?.fixSummary) {
           try {
             recordCycleLessonsInRepoBrain({
-              repo: cycle.repo,
+              repo: cycle.baseRepo || cycle.repo,
               cycleId: cycle.id,
               analise,
               dataDir: this.store?.dataDir || null,
@@ -2635,6 +2814,11 @@ export class LoopExecutor extends EventEmitter {
         clearInterval(runState.pollTimer);
         runState.pollTimer = null;
       }
+      if (typeof runState.cleanupWatchers === 'function') {
+        const clean = runState.cleanupWatchers;
+        runState.cleanupWatchers = null;
+        clean();
+      }
       if (typeof runState.cancelSubSession === 'function') {
         const wake = runState.cancelSubSession;
         runState.cancelSubSession = null;
@@ -2675,6 +2859,7 @@ export class LoopExecutor extends EventEmitter {
       })();
     };
 
+    // Never fall back to baseRepo's projectId when running in an isolated worktree (would collide on shared checkout).
     const projectId = resolveProjectIdForRepo(cycle.repo, this.config.projectMap, this.config.homeDir);
     const titlePrefix = kind === 'fix' ? `[Carbon Fix #${round.iteration}]` : `[Carbon #${round.iteration}]`;
     const baseBody = {
@@ -2686,9 +2871,15 @@ export class LoopExecutor extends EventEmitter {
 
     void (async () => {
       try {
-        const [guard] = await Promise.all([
+        if (cycle.worktreePath && !projectId) {
+          throw new Error(
+            `Worktree "${cycle.worktreePath}" is not registered in Antigravity projectMap; refusing to collide on baseRepo projectId.`,
+          );
+        }
+        const [guard, , resolvedPreflight] = await Promise.all([
           this._ensureRepoConversationsIdle(cycle, rKey),
           Promise.resolve(baselineGit).catch(() => null),
+          preflightPromise ? Promise.resolve(preflightPromise).catch(() => undefined) : Promise.resolve(undefined),
         ]);
         if (runState.stopped || runState.finalizing) return;
         if (!guard.ok) {
@@ -2718,7 +2909,8 @@ export class LoopExecutor extends EventEmitter {
 
           let created;
           try {
-            const activePrompt = promptBuilder ? promptBuilder(activeModel) : prompt;
+            const activePrompt = promptBuilder ? promptBuilder(activeModel, resolvedPreflight) : prompt;
+            round.prompt = redactSecrets(String(activePrompt || '').trim());
             created = await this._callConversationApi('CreateConversation', {
               ...baseBody,
               prompt: [{ text: activePrompt }],
@@ -2774,6 +2966,101 @@ export class LoopExecutor extends EventEmitter {
 
           const attemptResult = await new Promise((resolveAttempt) => {
             let attemptSettled = false;
+            let wakeDebounceTimer = null;
+            let pendingFastPoll = false;
+            let lastPollFinishedAtMs = 0;
+            const watchedDirs = new Map(); // dir -> FSWatcher
+            const logsDir = this.config.brainDir
+              ? path.join(this.config.brainDir, String(convId), '.system_generated', 'logs')
+              : '';
+            const convDir = this.config.brainDir ? path.join(this.config.brainDir, String(convId)) : '';
+
+            const cleanupWatchers = () => {
+              if (wakeDebounceTimer) {
+                clearTimeout(wakeDebounceTimer);
+                wakeDebounceTimer = null;
+              }
+              pendingFastPoll = false;
+              for (const watcher of watchedDirs.values()) {
+                try {
+                  watcher.close();
+                } catch {
+                  // ignore
+                }
+              }
+              watchedDirs.clear();
+            };
+            runState.cleanupWatchers = cleanupWatchers;
+
+            const scheduleFastPoll = () => {
+              if (attemptSettled || runState.mainCompleted || runState.finalizing || runState.stopped || runState.stopping) {
+                return;
+              }
+              if (runState.inFlightPoll) {
+                pendingFastPoll = true;
+                return;
+              }
+              if (wakeDebounceTimer) return;
+              const sinceLast = Date.now() - lastPollFinishedAtMs;
+              const delayMs = Math.max(45, sinceLast < 50 ? 50 - sinceLast : 45);
+              wakeDebounceTimer = setTimeout(() => {
+                wakeDebounceTimer = null;
+                if (
+                  !attemptSettled &&
+                  !runState.mainCompleted &&
+                  !runState.finalizing &&
+                  !runState.stopped &&
+                  !runState.stopping
+                ) {
+                  void pollOnce();
+                }
+              }, delayMs);
+              wakeDebounceTimer.unref?.();
+            };
+
+            const ensureTranscriptWatchers = () => {
+              if (!this.config.brainDir || attemptSettled || runState.mainCompleted || runState.stopping) return;
+              const tryWatchDir = (dir) => {
+                if (!dir) return false;
+                if (watchedDirs.has(dir)) return true;
+                try {
+                  if (!fs.existsSync(dir)) return false;
+                  const watcher = fs.watch(dir, { persistent: false }, (_evType, fname) => {
+                    const nameStr = String(fname || '');
+                    if (!nameStr || /transcript/i.test(nameStr) || nameStr === '.system_generated' || nameStr === 'logs') {
+                      scheduleFastPoll();
+                    }
+                  });
+                  watcher.on('error', () => {
+                    watchedDirs.delete(dir);
+                    try {
+                      watcher.close();
+                    } catch {
+                      // ignore
+                    }
+                  });
+                  watchedDirs.set(dir, watcher);
+                  return true;
+                } catch {
+                  return false;
+                }
+              };
+              if (tryWatchDir(logsDir)) {
+                // Close parent convDir fallback watcher once logsDir watcher is active
+                const parentWatcher = watchedDirs.get(convDir);
+                if (parentWatcher) {
+                  watchedDirs.delete(convDir);
+                  try {
+                    parentWatcher.close();
+                  } catch {
+                    // ignore
+                  }
+                }
+              } else {
+                tryWatchDir(convDir);
+              }
+            };
+
             const settleAttempt = (result) => {
               if (attemptSettled) return;
               attemptSettled = true;
@@ -2781,6 +3068,8 @@ export class LoopExecutor extends EventEmitter {
                 clearInterval(runState.pollTimer);
                 runState.pollTimer = null;
               }
+              cleanupWatchers();
+              runState.cleanupWatchers = null;
               runState.cancelAttempt = null;
               resolveAttempt(result);
             };
@@ -2790,6 +3079,7 @@ export class LoopExecutor extends EventEmitter {
               if (attemptSettled || runState.finalizing || runState.stopped || runState.stopping || runState.inFlightPoll) {
                 return;
               }
+              ensureTranscriptWatchers();
               runState.inFlightPoll = true;
               try {
                 const conv = await this._callConversationApi('GetConversation', { conversationId: convId });
@@ -2837,7 +3127,9 @@ export class LoopExecutor extends EventEmitter {
                 const now = Date.now();
                 const elapsed = now - runState.pollStartedAtMs;
                 const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
-                const childWakeGraceMs = Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
+                const childWakeGraceMs = progress.hasFinalPlanner
+                  ? Math.min(250, Math.max(50, Number(this.config.childWakeGraceFastMs) || 200))
+                  : Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
                 const inChildWakeGrace =
                   runState.subTracker.lastChildBusyAtMs > 0 &&
                   now - runState.subTracker.lastChildBusyAtMs < childWakeGraceMs &&
@@ -2899,6 +3191,7 @@ export class LoopExecutor extends EventEmitter {
                     clearInterval(runState.pollTimer);
                     runState.pollTimer = null;
                   }
+                  cleanupWatchers();
                   const summary = outcome.response || 'Antigravity session completed.';
                   this.store.pushLiveStep(cycle.id, round.iteration, 'Antigravity session finished', { forceFlush: true });
                   const post = await this._runPostSessionAnalise(cycle, round, runState, summary);
@@ -2935,6 +3228,7 @@ export class LoopExecutor extends EventEmitter {
                     clearInterval(runState.pollTimer);
                     runState.pollTimer = null;
                   }
+                  cleanupWatchers();
                   const cancelRes = await this._cancelRemoteConversation(convId);
                   if (!cancelRes.stopped) {
                     this._markLingering(rKey, convId);
@@ -2970,6 +3264,7 @@ export class LoopExecutor extends EventEmitter {
                     clearInterval(runState.pollTimer);
                     runState.pollTimer = null;
                   }
+                  cleanupWatchers();
                   if (!fatalHttp) {
                     const cancelRes = await this._cancelRemoteConversation(convId);
                     if (!cancelRes.stopped) this._markLingering(rKey, convId);
@@ -2979,9 +3274,24 @@ export class LoopExecutor extends EventEmitter {
                 }
               } finally {
                 runState.inFlightPoll = false;
+                lastPollFinishedAtMs = Date.now();
+                if (
+                  pendingFastPoll &&
+                  !attemptSettled &&
+                  !runState.mainCompleted &&
+                  !runState.finalizing &&
+                  !runState.stopped &&
+                  !runState.stopping
+                ) {
+                  pendingFastPoll = false;
+                  scheduleFastPoll();
+                } else {
+                  pendingFastPoll = false;
+                }
               }
             };
 
+            ensureTranscriptWatchers();
             runState.pollTimer = setInterval(() => {
               void pollOnce();
             }, this.config.pollIntervalMs || 2000);
@@ -3013,6 +3323,7 @@ export class LoopExecutor extends EventEmitter {
               fallbackPrompt,
               promptBuilder,
               fallbackPromptBuilder,
+              preflightPromise,
               resume,
               rKey,
               baselineGit,
@@ -3038,7 +3349,16 @@ export class LoopExecutor extends EventEmitter {
   _launchViaCli(
     cycle,
     round,
-    { prompt, fallbackPrompt = prompt, promptBuilder = null, fallbackPromptBuilder = null, resume, rKey, baselineGit = null },
+    {
+      prompt,
+      fallbackPrompt = prompt,
+      promptBuilder = null,
+      fallbackPromptBuilder = null,
+      preflightPromise = null,
+      resume,
+      rKey,
+      baselineGit = null,
+    },
   ) {
     const binSpec = this.config.agyBin || 'agy';
     const [exe, ...prefixArgs] = Array.isArray(binSpec) ? binSpec : [binSpec];
@@ -3166,13 +3486,6 @@ export class LoopExecutor extends EventEmitter {
           runState.stdoutBuf = '';
         }
 
-        const git =
-          gitOverride ||
-          (await getGitSnapshot(cycle.repo).catch(() => ({
-            status: '',
-            diffStat: '',
-            diff: '',
-          })));
         pausedNow = this.pausedCycles.has(cycle.id);
 
         const res = runState.resultObj;
@@ -3198,60 +3511,28 @@ export class LoopExecutor extends EventEmitter {
           error = redactSecrets(stderrText || `agy exited with code ${exitCode}`).slice(0, 600);
         }
 
+        let git;
+        let worktreeStatus = null;
         if (status === 'completed') {
           const enforced = resolveCycleEvidenceGate(cycle, this.config);
           const convId = round.conversationId || res?.conversation_id || cycle.conversationId || null;
-          if (TRUNCATED_MARKER_RE.test(response)) {
-            const recovered = recoverFullFinalResponse(this.config.brainDir, convId);
-            if (recovered) response = recovered;
-          }
-          const brainTelemetry =
-            this.config.brainDir && convId
-              ? collectConversationTelemetry(this.config.brainDir, convId)
-              : {
-                  events: [],
-                  subagents: [],
-                  usage: null,
-                  subagentTokens: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, count: 0 },
-                  combinedUsage: null,
-                };
-          const cliTotal =
-            (Number(res?.usage?.input_tokens) || 0) +
-            (Number(res?.usage?.output_tokens) || 0) +
-            (Number(res?.usage?.cache_read_tokens) || 0);
-          const brainTotal = brainTelemetry.usage
-            ? (brainTelemetry.usage.input_tokens || 0) +
-              (brainTelemetry.usage.output_tokens || 0) +
-              (brainTelemetry.usage.cache_read_tokens || 0)
-            : 0;
-          if (brainTelemetry.combinedUsage && brainTotal >= cliTotal) {
-            finalUsage = brainTelemetry.combinedUsage;
-          } else {
-            finalUsage = mergeUsageWithSubagents(res?.usage || null, brainTelemetry.subagentTokens) || res?.usage || null;
-          }
-          const hasMasterInBrain = brainTelemetry.events.some((e) => e.source === 'master');
-          const cliEvents = hasMasterInBrain
-            ? brainTelemetry.events
-            : [...runState.toolEvents, ...brainTelemetry.events.filter((e) => e.source === 'subagent')];
-          const resolvedBaselineGit = await Promise.resolve(baselineGit).catch(() => null);
-          const gitForEval =
-            resolvedBaselineGit?.isGit && git?.isGit !== false && git?.status
-              ? {
-                  ...git,
-                  dirtyFiles: snapshotDirtyFingerprints(cycle.repo, git.status, {
-                    preferPaths: Object.keys(resolvedBaselineGit.dirtyFiles || {}),
-                  }),
-                }
-              : git;
-          verification = evaluateRoundVerification({
+          const gateRes = await runOverlappedEvidenceGate({
             cycle,
-            git: gitForEval,
-            baselineGit: resolvedBaselineGit,
-            events: cliEvents,
-            subagents: brainTelemetry.subagents,
-            mainResponse: response,
+            gitOverride,
+            baselineGit,
+            brainDir: this.config.brainDir,
+            convId,
+            response,
+            cliToolEvents: runState.toolEvents,
+            usage: res?.usage || null,
             enforced,
+            extraChecks: this.config.evidenceChecks,
           });
+          git = gateRes.git;
+          response = gateRes.finalResponse;
+          finalUsage = gateRes.finalUsage;
+          verification = gateRes.verification;
+          worktreeStatus = gateRes.worktreeStatus;
           willAutoRetry =
             enforced &&
             !verification.passed &&
@@ -3263,6 +3544,14 @@ export class LoopExecutor extends EventEmitter {
           if (willAutoRetry) {
             verification.autoGateTriggered = true;
           }
+        } else {
+          git =
+            gitOverride ||
+            (await getGitSnapshot(cycle.repo).catch(() => ({
+              status: '',
+              diffStat: '',
+              diff: '',
+            })));
         }
 
         this.store.finishRound(cycle.id, round.iteration, {
@@ -3275,11 +3564,12 @@ export class LoopExecutor extends EventEmitter {
           error,
           analise,
           verification,
+          worktreeStatus,
         });
         if (analise?.fixApplied && analise?.fixSummary) {
           try {
             recordCycleLessonsInRepoBrain({
-              repo: cycle.repo,
+              repo: cycle.baseRepo || cycle.repo,
               cycleId: cycle.id,
               analise,
               dataDir: this.store?.dataDir || null,
@@ -3388,15 +3678,15 @@ export class LoopExecutor extends EventEmitter {
           try {
             // Start a fresh non-resumed CLI session with full context & model-tailored prompt when falling back
             const nextPrompt = fallbackPromptBuilder
-              ? fallbackPromptBuilder(nextModel)
+              ? fallbackPromptBuilder(nextModel, runState.resolvedPreflight)
               : promptBuilder
-                ? promptBuilder(nextModel)
+                ? promptBuilder(nextModel, runState.resolvedPreflight)
                 : fallbackPrompt || prompt;
             const nextChild = spawn(exe, buildCliArgs(nextModel, false, nextPrompt), {
               cwd: cycle.repo,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe'],
-              env: { ...process.env, AGY_TOOLKIT_DISABLE_LS_BRIDGE: '1' },
+              env: this._buildWorktreeSpawnEnv(cycle),
             });
             attachChild(nextChild);
             return;
@@ -3437,25 +3727,35 @@ export class LoopExecutor extends EventEmitter {
       });
     };
 
-    const startInitialCli = () => {
+    const startInitialCli = (resolvedPreflight = undefined) => {
       if (runState.stopped || runState.finalizing) {
         void finalize(1, null);
         return;
       }
+      runState.resolvedPreflight = resolvedPreflight;
       try {
-        const child = spawn(exe, buildCliArgs(activeModel, resume, prompt), {
+        const launchPrompt =
+          resolvedPreflight !== undefined && promptBuilder ? promptBuilder(activeModel, resolvedPreflight) : prompt;
+        round.prompt = redactSecrets(String(launchPrompt || '').trim());
+        const child = spawn(exe, buildCliArgs(activeModel, resume, launchPrompt), {
           cwd: cycle.repo,
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, AGY_TOOLKIT_DISABLE_LS_BRIDGE: '1' },
+          env: this._buildWorktreeSpawnEnv(cycle),
         });
         attachChild(child);
       } catch (spawnErr) {
         void finalize(1, spawnErr);
       }
     };
-    if (baselineGit && typeof baselineGit.then === 'function') {
-      void baselineGit.then(startInitialCli, startInitialCli);
+    const hasAsyncPreLaunch =
+      (baselineGit && typeof baselineGit.then === 'function') ||
+      (preflightPromise && typeof preflightPromise.then === 'function');
+    if (hasAsyncPreLaunch) {
+      void Promise.all([
+        Promise.resolve(baselineGit).catch(() => null),
+        preflightPromise ? Promise.resolve(preflightPromise).catch(() => undefined) : Promise.resolve(undefined),
+      ]).then(([, pf]) => startInitialCli(pf));
     } else {
       startInitialCli();
     }
@@ -3959,9 +4259,9 @@ export class LoopExecutor extends EventEmitter {
     return { ok: false, error: `Unknown control action: ${action}` };
   }
 
-  async waitForCycle(cycleId, waitSeconds = 20, { maxWaitSeconds = 45, signal = null } = {}) {
+  async waitForCycle(cycleId, waitSeconds = 20, { maxWaitSeconds = 150, signal = null } = {}) {
     const rawMax = Number(maxWaitSeconds);
-    const cap = Number.isFinite(rawMax) && rawMax >= 0 ? Math.min(45, rawMax) : 45;
+    const cap = Number.isFinite(rawMax) && rawMax >= 0 ? Math.min(150, rawMax) : 150;
     const num = Number(waitSeconds);
     const fallback = Math.min(20, cap);
     const clamped = Number.isFinite(num) ? Math.max(0, Math.min(cap, num)) : fallback;
@@ -4009,6 +4309,11 @@ export class LoopExecutor extends EventEmitter {
       if (run.pollTimer) {
         clearInterval(run.pollTimer);
         run.pollTimer = null;
+      }
+      if (typeof run.cleanupWatchers === 'function') {
+        const clean = run.cleanupWatchers;
+        run.cleanupWatchers = null;
+        clean();
       }
       if (typeof run.cancelSubSession === 'function') {
         const wake = run.cancelSubSession;

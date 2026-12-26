@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -517,22 +517,33 @@ function truncateUtf8Bytes(str, maxBytes) {
 export async function getGitSnapshot(repoRoot, { stagedOnly = false, paths = [] } = {}) {
   const realRoot = fs.realpathSync(repoRoot);
   const cleanPaths = sanitizeGitPaths(realRoot, paths);
-  const branch = (await runGit(realRoot, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim() || null;
+  const pathArgs = cleanPaths.length ? ['--', ...cleanPaths] : [];
+  const diffArgs = stagedOnly ? ['diff', '--cached'] : ['diff'];
+
+  // Overlap independent read-only git inspections concurrently to cut wall latency ~3x
+  const [branchRaw, statusRaw, diffStatRaw, fourthRaw] = await Promise.all([
+    runGit(realRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGit(realRoot, ['-c', 'core.quotepath=false', 'status', '--short', '-uall', ...pathArgs]),
+    runGit(realRoot, [...diffArgs, '--stat', ...pathArgs]),
+    cleanPaths.length > 0
+      ? runGit(realRoot, [...diffArgs, ...pathArgs], { timeoutMs: 8_000 })
+      : runGit(realRoot, ['-c', 'core.quotepath=false', ...diffArgs, '--name-only']),
+  ]);
+
+  const branch = branchRaw?.trim() || null;
   if (branch === null) {
     return { isGit: false, branch: null, status: '', diffStat: '', diff: '', truncated: false };
   }
-  const pathArgs = cleanPaths.length ? ['--', ...cleanPaths] : [];
-  const status = (await runGit(realRoot, ['-c', 'core.quotepath=false', 'status', '--short', '-uall', ...pathArgs])) || '';
-  const diffArgs = stagedOnly ? ['diff', '--cached'] : ['diff'];
-  let diffStat = (await runGit(realRoot, [...diffArgs, '--stat', ...pathArgs])) || '';
+  const status = statusRaw || '';
+  let diffStat = diffStatRaw || '';
   let diff = '';
   let truncated = false;
   let deferredLockFiles = [];
 
   if (cleanPaths.length > 0) {
-    diff = (await runGit(realRoot, [...diffArgs, ...pathArgs], { timeoutMs: 8_000 })) || '';
+    diff = fourthRaw || '';
   } else {
-    const nameOnlyRaw = (await runGit(realRoot, ['-c', 'core.quotepath=false', ...diffArgs, '--name-only'])) || '';
+    const nameOnlyRaw = fourthRaw || '';
     const changedFiles = nameOnlyRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const normalFiles = [];
     for (const f of changedFiles) {
@@ -775,21 +786,7 @@ function extractFileOutlineEntries(ext, lines) {
   return entries;
 }
 
-export function buildPreFlightContextPack({
-  repo,
-  plan = '',
-  contextFiles = [],
-  maxChars = MAX_PREFLIGHT_TOTAL_CHARS,
-} = {}) {
-  const budget = Math.max(0, Number(maxChars) || 0);
-  if (!repo || budget < 80 || !fs.existsSync(repo)) return '';
-  let realRoot;
-  try {
-    realRoot = fs.realpathSync(repo);
-  } catch {
-    return '';
-  }
-
+function extractPreFlightTargetFiles(realRoot, plan = '', contextFiles = []) {
   const candidates = [];
   if (Array.isArray(contextFiles)) {
     for (const f of contextFiles) {
@@ -808,12 +805,10 @@ export function buildPreFlightContextPack({
     if (!rawRel || rawRel.startsWith('/') || rawRel.includes('..')) continue;
     candidates.push(rawRel);
   }
-
   const seen = new Set();
-  const blocks = [];
-  let totalChars = 0;
+  const resolvedTargets = [];
   for (const raw of candidates) {
-    if (blocks.length >= MAX_PREFLIGHT_FILES) break;
+    if (resolvedTargets.length >= MAX_PREFLIGHT_FILES) break;
     const normCand = raw.replace(/\\/g, '/').replace(/^\.\//, '');
     if (!normCand || SECRET_FILE_RE.test(normCand) || LOCKFILE_RE.test(normCand)) continue;
     let full;
@@ -826,7 +821,314 @@ export function buildPreFlightContextPack({
     const dedupeKey = process.platform === 'win32' ? rel.toLowerCase() : rel;
     if (seen.has(dedupeKey) || SECRET_FILE_RE.test(rel) || LOCKFILE_RE.test(rel)) continue;
     seen.add(dedupeKey);
+    resolvedTargets.push({ rel, full });
+  }
+  return resolvedTargets;
+}
 
+export function locateAgyEngineBin(explicitBin = '') {
+  if (explicitBin === null || explicitBin === false) return null;
+  const trimmedExplicit = typeof explicitBin === 'string' ? explicitBin.trim() : '';
+  if (trimmedExplicit) {
+    try {
+      if (fs.existsSync(trimmedExplicit) && fs.statSync(trimmedExplicit).isFile()) {
+        return path.resolve(trimmedExplicit);
+      }
+    } catch {
+      // ignore inaccessible explicit candidate
+    }
+    return null;
+  }
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const candidates = [
+    String(process.env.AGY_ENGINE_BIN || '').trim(),
+    process.platform === 'win32'
+      ? path.join(localAppData, 'Programs', 'agy-engine', 'agy-engine.exe')
+      : path.join(home, '.local', 'bin', 'agy-engine'),
+    path.join(home, '.cargo', 'bin', process.platform === 'win32' ? 'agy-engine.exe' : 'agy-engine'),
+    ...(process.platform === 'win32'
+      ? ['C:\\src\\agy-toolkit\\native\\agy-engine\\target\\release\\agy-engine.exe']
+      : []),
+  ].filter(Boolean);
+
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return path.resolve(cand);
+      }
+    } catch {
+      // ignore inaccessible candidate
+    }
+  }
+  return null;
+}
+
+function execFileWithStdin(exe, args, stdinText, { cwd, timeoutMs = 2000, maxBuffer = 512 * 1024 } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(exe, args, {
+        cwd,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      finish(Object.assign(new Error(`Process timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on('data', (chunk) => {
+      outBytes += chunk.length;
+      if (outBytes > maxBuffer) {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+        finish(new Error('Process stdout exceeded maxBuffer'));
+        return;
+      }
+      outChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (errChunks.length < 16) errChunks.push(chunk);
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => {
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      const stderr = Buffer.concat(errChunks).toString('utf8');
+      if (code === 0) {
+        finish(null, { stdout, stderr });
+      } else {
+        finish(Object.assign(new Error(stderr.trim() || `Process exited with code ${code}`), { code, stdout, stderr }));
+      }
+    });
+    child.stdin.on('error', () => {
+      // ignore EPIPE if child exits early
+    });
+    child.stdin.end(String(stdinText ?? ''), 'utf8');
+  });
+}
+
+function formatOutlineEntry(item) {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object') return '';
+  const file = item.file || item.path || '';
+  const linesTag = Number.isFinite(Number(item.lines)) ? ` (${item.lines} lines)` : '';
+  const syms = Array.isArray(item.symbols)
+    ? item.symbols
+        .slice(0, 24)
+        .map((s) => {
+          if (typeof s === 'string') return s.trim();
+          if (!s || typeof s !== 'object') return '';
+          const ln = s.startLine ?? s.line ?? '?';
+          const kind = s.kind || '';
+          const name = s.name || s.symbol || '';
+          const sig = s.signature && s.signature !== name ? ` — ${String(s.signature).trim()}` : '';
+          return `L${ln} ${kind} ${name}${sig}`.replace(/\s+/g, ' ').trim();
+        })
+        .filter(Boolean)
+        .join('\n')
+    : '';
+  if (file && syms) return `### ${file}${linesTag}\n${syms}`;
+  if (file) return `### ${file}${linesTag}`;
+  return syms;
+}
+
+function formatCallerEntry(item) {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object') return '';
+  const sym = item.symbol || item.name || '';
+  const loc = item.file ? `${item.file}${item.line != null ? `:${item.line}` : ''}` : '';
+  const count = Number.isFinite(Number(item.callerCount)) ? ` (${item.callerCount} callers)` : '';
+  const header = sym ? `${sym}${loc ? ` @ ${loc}` : ''}${count}` : loc;
+  const rows = Array.isArray(item.directCallers)
+    ? item.directCallers
+        .slice(0, 12)
+        .map((c) => {
+          if (typeof c === 'string') return `  - ${c.trim()}`;
+          if (!c || typeof c !== 'object') return '';
+          const cf = c.file || c.path || '';
+          const cl = c.line != null ? `:${c.line}` : '';
+          const enc = c.enclosing ? ` in ${c.enclosing}` : '';
+          const rk = c.refKind ? ` [${c.refKind}]` : '';
+          return `  - ${cf}${cl}${enc}${rk}`.trimEnd();
+        })
+        .filter(Boolean)
+        .join('\n')
+    : '';
+  if (header && rows) return `${header}\n${rows}`;
+  return header || rows;
+}
+
+function formatSliceEntry(item) {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object') return '';
+  const file = item.file || item.path || '';
+  const startLine = item.startLine ?? item.line;
+  const endLine = item.endLine;
+  const range =
+    startLine != null ? (endLine != null && endLine !== startLine ? `:${startLine}-${endLine}` : `:${startLine}`) : '';
+  const sym = item.symbol ? ` (${item.symbol})` : '';
+  const body = String(item.body ?? item.content ?? item.snippet ?? '').trim();
+  if (file && body) return `### ${file}${range}${sym}\n${body}`;
+  if (file) return `### ${file}${range}${sym}`;
+  return body;
+}
+
+function formatMemoryEntry(item) {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object') return '';
+  if (item.kind === 'checkpoint' && item.line) {
+    return `[checkpoint] ${String(item.line).trim()}`;
+  }
+  const tag = item.repo ? `[${item.repo}] ` : item.kind ? `[${item.kind}] ` : '';
+  const title = item.title ? `${String(item.title).trim()}: ` : '';
+  const body = String(
+    item.summary ?? item.snippet ?? item.excerpt ?? item.line ?? item.text ?? item.content ?? item.detail ?? '',
+  ).trim();
+  return `${tag}${title}${body}`.trim();
+}
+
+function formatVaccineEntry(item) {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object') return '';
+  const repoTag = item.repo ? `[${item.repo}] ` : '';
+  const sig = String(item.signature || item.id || '').trim();
+  const cause = String(item.cause || '').trim();
+  const fix = String(item.fix || '').trim();
+  const parts = [];
+  if (cause) parts.push(`cause: ${cause}`);
+  if (fix) parts.push(`fix: ${fix}`);
+  if (sig && parts.length) return `${repoTag}${sig} — ${parts.join(' | ')}`;
+  if (parts.length) return `${repoTag}${parts.join(' | ')}`;
+  return `${repoTag}${sig}`.trim();
+}
+
+export function formatEngineContextPack(pack, maxChars = MAX_PREFLIGHT_TOTAL_CHARS) {
+  const budget = Math.max(0, Number(maxChars) || 0);
+  if (!pack || typeof pack !== 'object' || pack.ok !== true || budget < 80) return '';
+  const sections = [];
+  const pushSection = (heading, raw, formatter) => {
+    if (!raw) return;
+    const list = Array.isArray(raw) ? raw : [raw];
+    const items = list.map(formatter).filter(Boolean);
+    if (items.length === 0) return;
+    sections.push(`## ${heading}\n${items.join('\n')}`);
+  };
+  pushSection('Outlines', pack.outlines, formatOutlineEntry);
+  pushSection('Callers', pack.callers, formatCallerEntry);
+  pushSection('Slices', pack.slices, formatSliceEntry);
+  pushSection('Memory', pack.memory, formatMemoryEntry);
+  pushSection('Vaccines', pack.vaccines, formatVaccineEntry);
+  if (sections.length === 0) return '';
+  const combined = redactSecrets(sections.join('\n\n'));
+  if (combined.length <= budget) return combined;
+  return `${combined.slice(0, Math.max(0, budget - 24)).trimEnd()}\n... [context_pack clipped]`;
+}
+
+export async function buildPreFlightContextPackAsync({
+  repo,
+  title = '',
+  plan = '',
+  contextFiles = [],
+  maxChars = MAX_PREFLIGHT_TOTAL_CHARS,
+  maxBytes = 8192,
+  agyEngineBin = '',
+  timeoutMs = 2000,
+} = {}) {
+  const budget = Math.max(0, Number(maxChars) || 0);
+  if (!repo || budget < 80 || !fs.existsSync(repo)) return '';
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(repo);
+  } catch {
+    return '';
+  }
+
+  let engineExe = null;
+  let enginePrefixArgs = [];
+  if (Array.isArray(agyEngineBin) && agyEngineBin.length > 0 && agyEngineBin[0]) {
+    engineExe = String(agyEngineBin[0]);
+    enginePrefixArgs = agyEngineBin.slice(1).map((a) => String(a));
+  } else {
+    engineExe = locateAgyEngineBin(agyEngineBin);
+  }
+  if (engineExe) {
+    const targets = extractPreFlightTargetFiles(realRoot, plan, contextFiles).map((t) => t.rel);
+    const query = [String(title || '').trim(), String(plan || '').trim().slice(0, 600)]
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+    const inputPayload = {
+      repo: realRoot,
+      query,
+      targets,
+      maxBytes: Math.max(512, Math.min(8192, Number(maxBytes) || 8192)),
+    };
+    try {
+      // Pass JSON payload via stdin (avoids Windows argv length limits and process cmdline exposure)
+      const { stdout } = await execFileWithStdin(
+        engineExe,
+        [...enginePrefixArgs, 'exec', '--op', 'context_pack'],
+        JSON.stringify(inputPayload),
+        {
+          cwd: realRoot,
+          timeoutMs: Math.max(200, Math.min(10_000, Number(timeoutMs) || 2000)),
+          maxBuffer: 512 * 1024,
+        },
+      );
+      const parsed = JSON.parse(String(stdout || '').trim());
+      const formatted = formatEngineContextPack(parsed, budget);
+      if (formatted) return formatted;
+    } catch {
+      // fall back cleanly to JS outline scanner when agy-engine is unavailable or op unsupported
+    }
+  }
+
+  return buildPreFlightContextPack({ repo: realRoot, plan, contextFiles, maxChars: budget });
+}
+
+export function buildPreFlightContextPack({
+  repo,
+  plan = '',
+  contextFiles = [],
+  maxChars = MAX_PREFLIGHT_TOTAL_CHARS,
+} = {}) {
+  const budget = Math.max(0, Number(maxChars) || 0);
+  if (!repo || budget < 80 || !fs.existsSync(repo)) return '';
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(repo);
+  } catch {
+    return '';
+  }
+
+  const resolvedTargets = extractPreFlightTargetFiles(realRoot, plan, contextFiles);
+  const blocks = [];
+  let totalChars = 0;
+  for (const { rel, full } of resolvedTargets) {
     let buf;
     try {
       const st = fs.statSync(full);
@@ -867,6 +1169,226 @@ export function buildPreFlightContextPack({
   }
 
   return blocks.join('\n\n');
+}
+
+export function sanitizeWorktreeSlug(raw, fallback = 'wt') {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 40);
+  return clean || fallback;
+}
+
+export function validateGitRefName(raw, label = 'ref') {
+  const s = String(raw || '').trim();
+  if (
+    !s ||
+    s.length > 120 ||
+    s.startsWith('-') ||
+    s.startsWith('/') ||
+    s.endsWith('/') ||
+    s.startsWith('.') ||
+    s.endsWith('.') ||
+    s.endsWith('.lock') ||
+    s.includes('..') ||
+    s.includes('//') ||
+    s.includes('/.') ||
+    s.includes('.lock/') ||
+    s.includes('@{') ||
+    /[\x00-\x20\x7f~^:?*[\]\\]/.test(s)
+  ) {
+    throw new Error(`Invalid Git ${label}: "${raw}"`);
+  }
+  return s;
+}
+
+export async function createManagedWorktree(
+  baseRepo,
+  { dataDir, worktreeGroup = '', branchName = '', baseRef = 'HEAD' } = {},
+) {
+  const realBase = fs.realpathSync(baseRepo);
+  const safeBaseRef = validateGitRefName(baseRef, 'baseRef');
+  const headOk = await runGit(realBase, ['rev-parse', '--verify', `${safeBaseRef}^{commit}`], { timeoutMs: 5_000 });
+  if (!headOk) {
+    throw new Error(`Repository "${path.basename(realBase)}" does not have a valid Git ref "${safeBaseRef}" for worktree creation.`);
+  }
+  const repoSlug = sanitizeWorktreeSlug(path.basename(realBase), 'repo');
+  const groupSlug = sanitizeWorktreeSlug(worktreeGroup || `wtg-${Date.now().toString(36)}`, 'wtg');
+  const suffix = crypto.randomBytes(3).toString('hex');
+  const rawBranch = String(branchName || '').trim();
+  const finalBranch = rawBranch
+    ? validateGitRefName(rawBranch, 'branchName')
+    : validateGitRefName(`carbon/${groupSlug}/task-${suffix}`, 'branchName');
+  const branchLeaf = sanitizeWorktreeSlug(rawBranch || `task-${suffix}`, `task-${suffix}`);
+
+  const rootDir = path.resolve(dataDir || path.join(os.tmpdir(), 'agy-worktrees'), 'worktrees');
+  fs.mkdirSync(rootDir, { recursive: true });
+  const realRoot = fs.realpathSync(rootDir);
+  const worktreeDir = path.resolve(realRoot, repoSlug, groupSlug, `${branchLeaf}-${suffix}`);
+  if (!isInsideRoot(worktreeDir, realRoot)) {
+    throw new Error('Managed worktree path escapes worktree root.');
+  }
+  fs.mkdirSync(path.dirname(worktreeDir), { recursive: true });
+
+  await execFileAsync(
+    'git',
+    ['--no-optional-locks', 'worktree', 'add', '-b', finalBranch, '--', worktreeDir, safeBaseRef],
+    {
+      cwd: realBase,
+      windowsHide: true,
+      timeout: 20_000,
+      maxBuffer: 2 * 1024 * 1024,
+    },
+  );
+  const realWorktree = fs.realpathSync(worktreeDir);
+  return {
+    baseRepo: realBase,
+    worktreePath: realWorktree,
+    branchName: finalBranch,
+    worktreeGroup: groupSlug,
+    baseRef: safeBaseRef,
+  };
+}
+
+export async function removeManagedWorktree(baseRepo, worktreePath, branchName = '', { dataDir = null } = {}) {
+  if (!baseRepo || !worktreePath) return;
+  const realBase = fs.existsSync(baseRepo) ? fs.realpathSync(baseRepo) : path.resolve(baseRepo);
+  if (dataDir) {
+    const wtRoot = path.resolve(dataDir, 'worktrees');
+    if (fs.existsSync(wtRoot) && !isInsideRoot(path.resolve(worktreePath), fs.realpathSync(wtRoot))) {
+      return;
+    }
+  }
+  try {
+    await execFileAsync(
+      'git',
+      ['--no-optional-locks', 'worktree', 'remove', '--force', '--', worktreePath],
+      { cwd: realBase, windowsHide: true, timeout: 10_000 },
+    );
+  } catch {
+    try {
+      fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    } catch {
+      // ignore
+    }
+    try {
+      await execFileAsync('git', ['--no-optional-locks', 'worktree', 'prune'], {
+        cwd: realBase,
+        windowsHide: true,
+        timeout: 5_000,
+      });
+    } catch {
+      // ignore
+    }
+  }
+  if (branchName) {
+    try {
+      const safeBranch = validateGitRefName(branchName, 'branchName');
+      await execFileAsync('git', ['--no-optional-locks', 'branch', '-D', '--', safeBranch], {
+        cwd: realBase,
+        windowsHide: true,
+        timeout: 5_000,
+      });
+    } catch {
+      // ignore if branch was not created or already removed
+    }
+  }
+}
+
+export async function inspectWorktreeMergeStatus(baseRepo, worktreePath, branchName = '') {
+  const exists = Boolean(worktreePath && fs.existsSync(worktreePath));
+  if (!exists) {
+    return {
+      exists: false,
+      worktreePath: worktreePath || '',
+      branchName: branchName || null,
+      detached: false,
+      dirty: false,
+      dirtyCount: 0,
+      dirtyFiles: [],
+      cleanWorkingTree: true,
+      commitsAhead: 0,
+      branchMergeClean: null,
+      mergeClean: null,
+      conflicts: [],
+    };
+  }
+  const realWt = fs.realpathSync(worktreePath);
+  const realBase = baseRepo && fs.existsSync(baseRepo) ? fs.realpathSync(baseRepo) : realWt;
+
+  const rawExplicitBranch = String(branchName || '').trim();
+  let safeBranch = '';
+  if (rawExplicitBranch) {
+    try {
+      safeBranch = validateGitRefName(rawExplicitBranch, 'branchName');
+    } catch {
+      safeBranch = '';
+    }
+  }
+  const detectedBranch = safeBranch || (await runGit(realWt, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim() || '';
+  const detached = detectedBranch === 'HEAD' || !detectedBranch;
+  let targetRef = '';
+  if (detached) {
+    const wtSha = (await runGit(realWt, ['rev-parse', '--verify', 'HEAD']))?.trim() || '';
+    if (/^[0-9a-f]{7,64}$/i.test(wtSha)) targetRef = wtSha;
+  } else {
+    try {
+      targetRef = validateGitRefName(detectedBranch, 'branchName');
+    } catch {
+      targetRef = '';
+    }
+  }
+
+  const [statusRaw, aheadRaw, mergeRes] = await Promise.all([
+    runGit(realWt, ['-c', 'core.quotepath=false', 'status', '--short', '-uall']),
+    targetRef ? runGit(realBase, ['rev-list', '--count', `HEAD..${targetRef}`]) : Promise.resolve('0'),
+    targetRef
+      ? execFileAsync('git', ['--no-optional-locks', 'merge-tree', '--write-tree', 'HEAD', targetRef], {
+          cwd: realBase,
+          windowsHide: true,
+          timeout: 8_000,
+          maxBuffer: 1024 * 1024,
+        })
+          .then(() => ({ clean: true, conflicts: [] }))
+          .catch((err) => {
+            const out = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}`;
+            const conflicts = out
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter((l) => /^CONFLICT\b/i.test(l))
+              .slice(0, 20);
+            return {
+              clean: err?.code === 1 ? false : null,
+              conflicts,
+            };
+          })
+      : Promise.resolve({ clean: null, conflicts: [] }),
+  ]);
+
+  const dirtyLines = String(statusRaw || '')
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  const dirtyFiles = parseStatusTouchedFiles(statusRaw || '').slice(0, 30);
+  const dirty = dirtyLines.length > 0;
+  const commitsAhead = Math.max(0, Number.parseInt(String(aheadRaw || '0').trim(), 10) || 0);
+  return {
+    exists: true,
+    worktreePath: realWt,
+    branchName: detached ? null : targetRef || null,
+    detached,
+    dirty,
+    dirtyCount: dirtyLines.length,
+    dirtyFiles,
+    cleanWorkingTree: !dirty,
+    commitsAhead,
+    branchMergeClean: mergeRes.clean,
+    // Uncommitted worktree changes mean the worktree is NOT cleanly merge-ready yet
+    mergeClean: dirty ? false : mergeRes.clean,
+    conflicts: mergeRes.conflicts,
+  };
 }
 
 function isAnaliseNoisePath(relPath) {

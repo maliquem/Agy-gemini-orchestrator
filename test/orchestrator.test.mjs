@@ -78,6 +78,7 @@ import {
   readBuildQueueSnapshot,
   readTranscriptProgress,
   recoverFullFinalResponse,
+  runOverlappedEvidenceGate,
 } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import {
@@ -98,9 +99,13 @@ import { DEFAULT_REFRESH_GRACE_MS, OAuth2Server } from '../src/oauth.mjs';
 import {
   MAX_READ_LINES,
   buildPreFlightContextPack,
+  buildPreFlightContextPackAsync,
   captureBaselineSnapshot,
+  createManagedWorktree,
+  formatEngineContextPack,
   getAnaliseSnapshot,
   getGitSnapshot,
+  inspectWorktreeMergeStatus,
   listAllowedReposInfo,
   listRepoFiles,
   readRepoFile,
@@ -108,6 +113,7 @@ import {
   resolveAllowedRepo,
   resolveSafeFile,
   searchRepoCode,
+  validateGitRefName,
 } from '../src/workspace.mjs';
 import {
   MAX_BRAIN_NOTES,
@@ -3403,7 +3409,7 @@ test('17. SSE keepalive on POST /mcp poll_cycle, 25s JSON vs 45s SSE clamping, a
     assert.equal(slowParsed.id, 106);
     assert.equal(slowParsed.result.structuredContent.count, 1);
 
-    // Clamp verification: JSON-only caps wait_seconds at 25s, SSE allows up to 45s
+    // Clamp verification: JSON-only caps wait_seconds at 25s, SSE allows up to 150s
     const waitCalls = [];
     const origWait = executor.waitForCycle.bind(executor);
     executor.waitForCycle = async (cid, waitSec, opts) => {
@@ -3412,11 +3418,11 @@ test('17. SSE keepalive on POST /mcp poll_cycle, 25s JSON vs 45s SSE clamping, a
     };
     const mcpDisp = createMcpDispatcher({ config, store, executor });
     await mcpDisp.handleJsonRpc(
-      { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 45 } } },
+      { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 150 } } },
       { acceptsSse: false },
     );
     await mcpDisp.handleJsonRpc(
-      { jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 45 } } },
+      { jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'poll_cycle', arguments: { cycle_id: cycle.id, wait_seconds: 200 } } },
       { acceptsSse: true },
     );
     executor.waitForCycle = origWait;
@@ -3424,8 +3430,9 @@ test('17. SSE keepalive on POST /mcp poll_cycle, 25s JSON vs 45s SSE clamping, a
     assert.equal(waitCalls.length, 2);
     assert.equal(waitCalls[0].waitSec, MAX_JSON_POLL_WAIT_SEC);
     assert.equal(waitCalls[0].opts.maxWaitSeconds, 25);
+    assert.equal(MAX_SSE_POLL_WAIT_SEC, 150);
     assert.equal(waitCalls[1].waitSec, MAX_SSE_POLL_WAIT_SEC);
-    assert.equal(waitCalls[1].opts.maxWaitSeconds, 45);
+    assert.equal(waitCalls[1].opts.maxWaitSeconds, 150);
 
     // AbortSignal cleanup on waitForCycle: resolves promptly with zero leaked round_finished listeners
     executor.activeRuns.set(cycle.id, { backend: 'cli', repo, rKey: executor._repoKey(repo), iteration: round.iteration });
@@ -9176,6 +9183,379 @@ test('OrchestratorStore auto-supersedes idle repo cycles on createCycle and reco
     assert.equal(reloaded.getCycle('cyc_corum_1').status, 'superseded');
     assert.equal(reloaded.getCycle('cyc_corum_1').supersededBy, 'cyc_corum_2');
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('Phase 2 & 3: MAX_SSE_POLL_WAIT_SEC=150, fs.watch fast wake, agy-engine context_pack fallback, worktree-pool parallel batch, and overlapped Evidence Gate', async () => {
+  const tmp = makeTempDir('orch-phase23-');
+  const repo = path.join(tmp, 'DemoRepo');
+  const dataDir = path.join(tmp, 'data');
+  const brainDir = path.join(tmp, 'brain');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  initGitRepo(repo);
+
+  let mockLsServer = null;
+  let executor = null;
+  try {
+    // 1) agy-engine context_pack real schema + stdin delivery + graceful JS fallback
+    assert.equal(MAX_SSE_POLL_WAIT_SEC, 150);
+    const formatted = formatEngineContextPack(
+      {
+        ok: true,
+        outlines: [
+          {
+            file: 'app.js',
+            lang: 'js',
+            lines: 12,
+            symbols: [{ name: 'add', kind: 'fn', startLine: 1, endLine: 3, exported: true, signature: 'add(a, b)' }],
+          },
+        ],
+        callers: [
+          {
+            symbol: 'add',
+            file: 'app.js',
+            line: 1,
+            callerCount: 1,
+            directCallers: [{ file: 'test.js', line: 12, enclosing: 'runSuite', refKind: 'call' }],
+          },
+        ],
+        slices: [
+          {
+            file: 'app.js',
+            symbol: 'add',
+            startLine: 1,
+            endLine: 3,
+            body: 'export function add(a, b) { const token = "ghp_123456789012345678901234"; return a + b; }',
+          },
+        ],
+        memory: [{ kind: 'checkpoint', line: 'last="Fixed addition sign bug" (today)' }],
+        vaccines: [{ id: 'vac_1', signature: 'wrong_op', cause: 'used minus instead of plus', fix: 'use + operator', repo: 'DemoRepo' }],
+      },
+      4000,
+    );
+    assert.match(formatted, /## Outlines/);
+    assert.match(formatted, /### app\.js \(12 lines\)/);
+    assert.match(formatted, /L1 fn add — add\(a, b\)/);
+    assert.match(formatted, /## Callers/);
+    assert.match(formatted, /test\.js:12 in runSuite \[call\]/);
+    assert.match(formatted, /## Slices/);
+    assert.match(formatted, /### app\.js:1-3 \(add\)/);
+    assert.match(formatted, /\[checkpoint\] last="Fixed addition sign bug"/);
+    assert.match(formatted, /## Vaccines/);
+    assert.match(formatted, /cause: used minus instead of plus \| fix: use \+ operator/);
+    assert.doesNotMatch(formatted, /ghp_123456789012345678901234/, 'context_pack output must redact secrets');
+
+    // Missing/non-existent engine bin falls back cleanly to JS outline scanner
+    const fallbackPack = await buildPreFlightContextPackAsync({
+      repo,
+      title: 'Fix add',
+      plan: 'Inspect app.js and fix return value',
+      agyEngineBin: path.join(tmp, 'nonexistent-agy-engine.exe'),
+    });
+    assert.match(fallbackPack, /### app\.js/);
+    assert.match(fallbackPack, /fn add/);
+
+    // Custom mock agy-engine reads JSON payload from STDIN (never --input argv) and returns real schema
+    const mockEngineJs = path.join(tmp, 'mock-engine.mjs');
+    fs.writeFileSync(
+      mockEngineJs,
+      `import fs from 'node:fs';
+if (process.argv.includes('--input')) {
+  process.stderr.write('unexpected --input argv\\n');
+  process.exit(2);
+}
+const raw = fs.readFileSync(0, 'utf8');
+const input = raw.trim() ? JSON.parse(raw) : {};
+process.stdout.write(JSON.stringify({
+  ok: true,
+  outlines: [{ file: input.targets?.[0] || 'app.js', lines: 3, symbols: [{ name: 'add', kind: 'fn', startLine: 1, signature: 'engine_fn add' }] }],
+  callers: [{ symbol: 'add', file: 'app.js', line: 1, callerCount: 1, directCallers: [{ file: 'caller.js', line: 9, enclosing: 'main', refKind: 'call' }] }],
+  slices: [{ file: 'app.js', symbol: 'add', startLine: 1, endLine: 3, body: 'return a + b;' }],
+  memory: [{ kind: 'checkpoint', line: 'engine_memory_hit' }],
+  vaccines: [{ id: 'v1', signature: 'sig1', cause: 'engine_cause', fix: 'engine_vaccine_hit', repo: 'DemoRepo' }],
+}));\n`,
+      'utf8',
+    );
+    const enginePack = await buildPreFlightContextPackAsync({
+      repo,
+      title: 'Fix add',
+      plan: 'Inspect app.js',
+      agyEngineBin: [process.execPath, mockEngineJs],
+    });
+    assert.match(enginePack, /L1 fn add — engine_fn add/);
+    assert.match(enginePack, /caller\.js:9 in main \[call\]/);
+    assert.match(enginePack, /return a \+ b;/);
+    assert.match(enginePack, /\[checkpoint\] engine_memory_hit/);
+    assert.match(enginePack, /cause: engine_cause \| fix: engine_vaccine_hit/);
+
+    // loadConfig preserves agyEngineBin, contextPackTimeoutMs, childWakeGraceFastMs, and evidenceChecks
+    const customCheckFn = () => ({ ok: true });
+    const cfgOpts = loadConfig({
+      allowedRepos: [repo],
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+      agyEngineBin: [process.execPath, mockEngineJs],
+      contextPackTimeoutMs: 1234,
+      childWakeGraceFastMs: 150,
+      evidenceChecks: [customCheckFn],
+    });
+    assert.deepEqual(cfgOpts.agyEngineBin, [process.execPath, mockEngineJs]);
+    assert.equal(cfgOpts.contextPackTimeoutMs, 1234);
+    assert.equal(cfgOpts.childWakeGraceFastMs, 150);
+    assert.equal(cfgOpts.evidenceChecks.length, 1);
+
+    // validateGitRefName rejects option injection & malformed git refs
+    for (const bad of ['-b', '--evil', '../bad', 'a..b', 'a//b', 'a/.hidden', 'branch.lock', 'bad space', 'a@{0}']) {
+      assert.throws(() => validateGitRefName(bad, 'branchName'), /Invalid Git branchName/);
+    }
+    assert.equal(validateGitRefName('carbon/wtg-1/task-a', 'branchName'), 'carbon/wtg-1/task-a');
+
+    // 2) Debounced fs.watch transcript wake beats a slow 6s pollIntervalMs in <1500ms
+    let convState = 'RUN_STATE_RUNNING';
+    const convId = 'conv_fswatch_fast_1';
+    const logsDir = path.join(brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    mockLsServer = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url.endsWith('/CreateConversation')) {
+        res.end(JSON.stringify({ conversation: { id: convId, state: { runState: 'RUN_STATE_RUNNING' } } }));
+        return;
+      }
+      if (req.url.endsWith('/GetConversation')) {
+        res.end(JSON.stringify({ state: { runState: convState, summary: 'Fast wake done' } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    await new Promise((r) => mockLsServer.listen(0, '127.0.0.1', r));
+    const lsAddr = `127.0.0.1:${mockLsServer.address().port}`;
+
+    const fastConfig = loadConfig({
+      allowedRepos: [repo],
+      executionBackend: 'conversation',
+      lsAddress: lsAddr,
+      csrfToken: 'tok_fast',
+      brainDir,
+      pollIntervalMs: 6000, // 6s fallback poll; fs.watch must wake much faster!
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+      agyEngineBin: null,
+    });
+    const fastStore = new OrchestratorStore(path.join(dataDir, 'fast-wake'));
+    const fastExec = new LoopExecutor({ store: fastStore, config: fastConfig });
+    const fastCycle = fastStore.createCycle({
+      title: 'FS Watch Wake',
+      repo,
+      plan: 'Check app.js',
+      executorModel: 'gemini-helium-medium',
+      autoAnalise: false,
+    });
+    const tWake0 = performance.now();
+    fastExec.startImplementation(fastCycle.id);
+    setTimeout(() => {
+      convState = 'RUN_STATE_IDLE';
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Completed via fast fs.watch wake' })}\n`,
+        'utf8',
+      );
+    }, 180);
+    const settledFast = await fastExec.waitForCycle(fastCycle.id, 5, { maxWaitSeconds: 150 });
+    const wakeElapsedMs = performance.now() - tWake0;
+    assert.equal(settledFast.status, 'awaiting_review');
+    assert.ok(
+      wakeElapsedMs < 2500,
+      `Expected fs.watch fast wake well below 6000ms pollIntervalMs, took ${wakeElapsedMs.toFixed(0)}ms`,
+    );
+    await fastExec.shutdown();
+
+    // 3) Overlapped Evidence Gate runs independent async read-only checks concurrently
+    const tGate0 = performance.now();
+    const gateRes = await runOverlappedEvidenceGate({
+      cycle: { repo, title: 'Gate test', plan: 'Test', verificationProfile: 'headless_core' },
+      gitOverride: { isGit: true, status: '', diffStat: '', diff: '' },
+      baselineGit: { isGit: true, status: '', dirtyFiles: {} },
+      enforced: true,
+      extraChecks: [
+        async () => {
+          await new Promise((r) => setTimeout(r, 110));
+          return { ok: true };
+        },
+        async () => {
+          await new Promise((r) => setTimeout(r, 110));
+          return { ok: false, message: 'Deterministic lint violation in app.js:1' };
+        },
+      ],
+    });
+    const gateElapsedMs = performance.now() - tGate0;
+    assert.ok(gateElapsedMs < 205, `Expected overlapped checks <205ms (2x110ms serial=220ms), took ${gateElapsedMs.toFixed(0)}ms`);
+    assert.equal(gateRes.verification.passed, false);
+    assert.ok(gateRes.verification.missingEvidence.some((m) => m.includes('Deterministic lint violation')));
+
+    // 4) Worktree-pool parallel Carbon cycles via start_cycles_batch (concurrent execution + merge status + no auto-delete)
+    const wtWorkerScript = path.join(tmp, 'mock-wt-worker.mjs');
+    fs.writeFileSync(
+      wtWorkerScript,
+      `import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const cwd = process.cwd();
+const promptIdx = process.argv.indexOf('-p');
+const prompt = promptIdx >= 0 ? process.argv[promptIdx + 1] : '';
+const tag = prompt.includes('Alpha') ? 'alpha' : 'beta';
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv_' + tag, init: { model: 'gemini-helium-medium' } }));
+await new Promise((r) => setTimeout(r, 260));
+fs.writeFileSync(path.join(cwd, tag + '.txt'), tag + '\\n', 'utf8');
+execFileSync('git', ['add', tag + '.txt'], { cwd, windowsHide: true });
+execFileSync('git', ['commit', '-m', 'add ' + tag], { cwd, windowsHide: true });
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'conv_' + tag, response: 'Done ' + tag } }));\n`,
+      'utf8',
+    );
+    const batchStore = new OrchestratorStore(path.join(dataDir, 'batch'));
+    const batchConfig = loadConfig({
+      allowedRepos: [repo],
+      executionBackend: 'cli',
+      agyBin: [process.execPath, wtWorkerScript],
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+      agyEngineBin: null,
+    });
+    executor = new LoopExecutor({ store: batchStore, config: batchConfig });
+    const mcp = createMcpDispatcher({ config: batchConfig, store: batchStore, executor });
+
+    const batchRes = await mcp.callTool('start_cycles_batch', {
+      repo,
+      worktree_group: 'parallel-demo',
+      tasks: [
+        { title: 'Task Alpha', plan: 'Create alpha.txt in isolated worktree', run_analise: false, executor: 'helium-medium' },
+        { title: 'Task Beta', plan: 'Create beta.txt in isolated worktree', run_analise: false, executor: 'helium-medium' },
+      ],
+    });
+    assert.equal(batchRes.isError, undefined, batchRes.content?.[0]?.text);
+    const batchData = batchRes.structuredContent;
+    assert.equal(batchData.ok, true);
+    assert.equal(batchData.count, 2);
+    assert.equal(batchData.cycles[0].started, true);
+    assert.equal(batchData.cycles[1].started, true);
+    assert.notEqual(batchData.cycles[0].worktree_path, batchData.cycles[1].worktree_path);
+    // Both cycles execute concurrently without blocking each other's lock!
+    assert.equal(executor.activeRuns.size, 2);
+
+    const [pA, pB] = await Promise.all([
+      mcp.callTool('poll_cycle', { cycle_id: batchData.cycles[0].cycle_id, wait_seconds: 15 }, { acceptsSse: true }),
+      mcp.callTool('poll_cycle', { cycle_id: batchData.cycles[1].cycle_id, wait_seconds: 15 }, { acceptsSse: true }),
+    ]);
+    assert.equal(pA.structuredContent.status, 'awaiting_review');
+    assert.equal(pB.structuredContent.status, 'awaiting_review');
+    // Worktrees remain preserved on disk and expose clean dry-run merge status + persisted on latest_round
+    assert.ok(fs.existsSync(batchData.cycles[0].worktree_path));
+    assert.ok(fs.existsSync(batchData.cycles[1].worktree_path));
+    assert.equal(pA.structuredContent.worktree_status.exists, true);
+    assert.equal(pA.structuredContent.worktree_status.commitsAhead, 1);
+    assert.equal(pA.structuredContent.worktree_status.cleanWorkingTree, true);
+    assert.equal(pA.structuredContent.worktree_status.mergeClean, true);
+    assert.equal(pB.structuredContent.worktree_status.commitsAhead, 1);
+    assert.equal(pB.structuredContent.worktree_status.mergeClean, true);
+    assert.equal(batchStore.getCycle(batchData.cycles[0].cycle_id).rounds[0].worktreeStatus.mergeClean, true);
+
+    // Dirty uncommitted worktree MUST report dirty=true, cleanWorkingTree=false, mergeClean=false
+    fs.writeFileSync(path.join(batchData.cycles[0].worktree_path, 'uncommitted.txt'), 'wip\n', 'utf8');
+    const dirtyStatus = await inspectWorktreeMergeStatus(
+      repo,
+      batchData.cycles[0].worktree_path,
+      batchData.cycles[0].worktree_branch,
+    );
+    assert.equal(dirtyStatus.dirty, true);
+    assert.equal(dirtyStatus.cleanWorkingTree, false);
+    assert.equal(dirtyStatus.branchMergeClean, true);
+    assert.equal(dirtyStatus.mergeClean, false);
+    assert.ok(dirtyStatus.dirtyFiles.includes('uncommitted.txt'));
+
+    // Detached HEAD in worktree handled cleanly without diffing HEAD..HEAD
+    execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: batchData.cycles[1].worktree_path, windowsHide: true });
+    const detachedStatus = await inspectWorktreeMergeStatus(repo, batchData.cycles[1].worktree_path, '');
+    assert.equal(detachedStatus.detached, true);
+    assert.equal(detachedStatus.commitsAhead, 1);
+    assert.equal(detachedStatus.mergeClean, true);
+
+    // Mid-batch creation failure rolls back already-created worktrees and planned cycles
+    const cyclesBeforeFail = batchStore.listCycles(30).length;
+    const existingBranch = batchData.cycles[0].worktree_branch;
+    const failBatch = await mcp.callTool('start_cycles_batch', {
+      repo,
+      worktree_group: 'wtg_rollback_test',
+      auto_start: false,
+      tasks: [
+        { title: 'Should Rollback 1', plan: 'Task 1', branch_name: 'carbon/rollback/unique-1' },
+        { title: 'Colliding Branch 2', plan: 'Task 2', branch_name: existingBranch },
+      ],
+    });
+    assert.equal(failBatch.isError, true);
+    assert.equal(batchStore.listCycles(30).length, cyclesBeforeFail, 'failed batch must roll back created cycles');
+    const wtListOut = execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' });
+    assert.doesNotMatch(wtListOut, /unique-1/, 'failed batch must roll back already-created worktree');
+
+    // list_cycles filters by worktree_group BEFORE slicing to limit and matches raw & slugified forms
+    batchStore.createCycle({
+      title: 'Newer Unrelated Cycle 1',
+      repo,
+      plan: 'Other 1',
+      executorModel: 'gemini-helium-medium',
+    });
+    batchStore.createCycle({
+      title: 'Newer Unrelated Cycle 2',
+      repo,
+      plan: 'Other 2',
+      executorModel: 'gemini-helium-medium',
+    });
+    const listedFiltered = await mcp.callTool('list_cycles', {
+      worktree_group: 'Parallel Demo!',
+      limit: 2,
+    });
+    assert.equal(listedFiltered.structuredContent.count, 2);
+    const listedExactSlug = await mcp.callTool('list_cycles', {
+      worktree_group: 'parallel-demo',
+      limit: 2,
+    });
+    assert.equal(listedExactSlug.structuredContent.count, 2);
+
+    // 5) Worktree cycle on ConversationService NEVER falls back to baseRepo projectId
+    const isolatedConvStore = new OrchestratorStore(path.join(dataDir, 'wt-conv-iso'));
+    const repoKey = process.platform === 'win32' ? fs.realpathSync(repo).toLowerCase() : fs.realpathSync(repo);
+    const isolatedConvConfig = loadConfig({
+      allowedRepos: [repo],
+      executionBackend: 'conversation',
+      lsAddress: lsAddr,
+      csrfToken: 'tok_fast',
+      projectMap: new Map([[repoKey, { id: 'proj_base_repo_only', folderPath: repo }]]),
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+      agyEngineBin: null,
+    });
+    const isolatedExec = new LoopExecutor({ store: isolatedConvStore, config: isolatedConvConfig });
+    const wtConvCycle = isolatedConvStore.createCycle({
+      title: 'Isolated Worktree Conv',
+      repo: batchData.cycles[0].worktree_path,
+      baseRepo: repo,
+      worktreePath: batchData.cycles[0].worktree_path,
+      worktreeBranch: batchData.cycles[0].worktree_branch,
+      worktreeGroup: 'iso-test',
+      plan: 'Should not reuse baseRepo projectId',
+      executorModel: 'gemini-helium-medium',
+      autoAnalise: false,
+    });
+    isolatedExec.startImplementation(wtConvCycle.id);
+    const failedIso = await isolatedExec.waitForCycle(wtConvCycle.id, 5);
+    assert.equal(failedIso.status, 'failed');
+    assert.match(failedIso.rounds[0].error || '', /refusing to collide on baseRepo projectId/);
+    await isolatedExec.shutdown();
+  } finally {
+    if (executor) await executor.shutdown();
+    if (mockLsServer) await new Promise((r) => mockLsServer.close(r));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

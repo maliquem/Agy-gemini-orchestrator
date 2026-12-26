@@ -13,7 +13,64 @@ import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const MAX_RPC_BODY_BYTES = 256 * 1024;
+const MAX_SSE_CLIENTS = 16;
+const SSE_KEEPALIVE_MS = 25_000;
+const FS_WATCH_DEBOUNCE_MS = 250;
 const CSRF_TOKEN = crypto.randomBytes(16).toString('hex');
+
+function tokensEqualTimingSafe(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length !== bb.length || ba.length === 0) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function injectMonitorBootstrapToken(htmlBuf, csrfToken) {
+  const html = Buffer.isBuffer(htmlBuf) ? htmlBuf.toString('utf8') : String(htmlBuf || '');
+  const snippet = `<script>window.__AGY_TOOLKIT_TOKEN__=${JSON.stringify(csrfToken)};</script>`;
+  const match = html.match(/<head\b[^>]*>/i);
+  if (match && match.index !== undefined) {
+    const insertAt = match.index + match[0].length;
+    return Buffer.from(html.slice(0, insertAt) + snippet + html.slice(insertAt), 'utf8');
+  }
+  return Buffer.from(snippet + html, 'utf8');
+}
+
+function resolveWatchTargets() {
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const toolkitDataDir =
+    process.env.AGY_TOOLKIT_CACHE_DIR ||
+    process.env.AGY_TOOLKIT_DATA_DIR ||
+    path.join(home, '.gemini', 'cache', 'agy-toolkit');
+  const rawOrchDir = String(process.env.AGY_ORCHESTRATOR_DATA_DIR || '').trim();
+  const isolatedMarker = path.join(localAppData, 'AGYDesktop', 'isolated-cli-bridge');
+  const isIsolated =
+    rawOrchDir &&
+    path.resolve(rawOrchDir).toLowerCase() === path.resolve(isolatedMarker).toLowerCase();
+  const carbonLoopDir = rawOrchDir && !isIsolated ? rawOrchDir : path.join(toolkitDataDir, 'carbon-loop');
+  const filaBuildDir = process.env.FILA_BUILD_DIR || path.join(localAppData, 'fila-build');
+  const configDir = process.env.AGY_TOOLKIT_CONFIG_DIR || path.join(home, '.gemini', 'config');
+
+  const rawTargets = [
+    { dir: toolkitDataDir, reason: 'activity' },
+    { dir: carbonLoopDir, reason: 'carbon-loop' },
+    { dir: filaBuildDir, reason: 'fila-build' },
+    { dir: path.join(filaBuildDir, 'fichas'), reason: 'fila-build' },
+    { dir: configDir, reason: 'settings' },
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawTargets) {
+    if (!item.dir) continue;
+    const resolved = path.resolve(item.dir);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ dir: resolved, reason: item.reason });
+  }
+  return out;
+}
 
 function parseArgs(argv) {
   let port = 4878;
@@ -80,6 +137,22 @@ function buildWrapperHtml(csrfToken) {
   'use strict';
   var CSRF = ${tokenJson};
   var frame = document.getElementById('tk-frame');
+  var lastDesktopVisible = window.__AGY_DESKTOP_VISIBLE__ !== false;
+  function relayDesktopVisibility(visible) {
+    lastDesktopVisible = Boolean(visible);
+    try {
+      if (frame && frame.contentWindow) {
+        frame.contentWindow.postMessage(
+          { type: 'agy-desktop-visibility', visible: lastDesktopVisible },
+          window.location.origin
+        );
+      }
+    } catch (_err) {}
+  }
+  window.addEventListener('agy-desktop-visibility', function(ev) {
+    var vis = ev && ev.detail && typeof ev.detail.visible === 'boolean' ? ev.detail.visible : true;
+    relayDesktopVisibility(vis);
+  });
   function relayDesktopHotkey(e) {
     try {
       if (!e || e.repeat || e.altKey || !(e.ctrlKey || e.metaKey)) return;
@@ -106,6 +179,11 @@ function buildWrapperHtml(csrfToken) {
     try {
       if (!frame || !frame.contentWindow) return;
       var cw = frame.contentWindow;
+      cw.__AGY_TOOLKIT_TOKEN__ = CSRF;
+      try {
+        cw.postMessage({ type: 'agy-toolkit-token', token: CSRF }, window.location.origin);
+      } catch (_postErr) {}
+      relayDesktopVisibility(lastDesktopVisible);
       if (cw.__AGY_HOTKEY_RELAY_INSTALLED__) return;
       cw.__AGY_HOTKEY_RELAY_INSTALLED__ = true;
       cw.addEventListener('keydown', relayDesktopHotkey, true);
@@ -125,8 +203,16 @@ function buildWrapperHtml(csrfToken) {
       frame.contentWindow.postMessage({
         jsonrpc: '2.0',
         id: msg.id,
-        result: { protocolVersion: pv, hostContext: { theme: 'dark' } }
+        result: {
+          protocolVersion: pv,
+          hostContext: {
+            theme: 'dark',
+            sseToken: CSRF,
+            sseUrl: '/api/events?token=' + encodeURIComponent(CSRF)
+          }
+        }
       }, window.location.origin);
+      relayDesktopVisibility(lastDesktopVisible);
       return;
     }
     if (msg.method === 'ping') {
@@ -239,12 +325,149 @@ async function main() {
   const wrapperHtml = Buffer.from(buildWrapperHtml(CSRF_TOKEN), 'utf8');
   let actualPort = preferredPort;
 
+  const sseClients = new Set();
+  const activeWatchers = new Map(); // normalized dir -> FSWatcher
+  let pendingReasons = new Set();
+  let dirtyDebounceTimer = null;
+
+  const dropSseClient = (clientRes, { forceDestroy = false } = {}) => {
+    sseClients.delete(clientRes);
+    try {
+      if (forceDestroy) {
+        if (!clientRes.destroyed) clientRes.destroy();
+      } else if (!clientRes.writableEnded && !clientRes.destroyed) {
+        clientRes.end();
+      }
+    } catch {
+      // ignore closed socket
+    }
+  };
+
+  const writeSseFrame = (clientRes, frame) => {
+    if (clientRes.writableEnded || clientRes.destroyed) {
+      sseClients.delete(clientRes);
+      return;
+    }
+    if (clientRes.writableNeedDrain && clientRes.writableLength > 64 * 1024) {
+      dropSseClient(clientRes, { forceDestroy: true });
+      return;
+    }
+    try {
+      clientRes.write(frame);
+    } catch {
+      dropSseClient(clientRes, { forceDestroy: true });
+    }
+  };
+
+  const broadcastDirtyNow = (reasonsList) => {
+    if (sseClients.size === 0) return;
+    const reasons = Array.isArray(reasonsList) && reasonsList.length > 0 ? reasonsList : ['change'];
+    const payload = JSON.stringify({
+      reason: reasons[0],
+      reasons,
+      ts: new Date().toISOString(),
+    });
+    const frame = `event: dirty\ndata: ${payload}\n\n`;
+    for (const clientRes of [...sseClients]) {
+      writeSseFrame(clientRes, frame);
+    }
+  };
+
+  const scheduleDirtyBroadcast = (reason) => {
+    pendingReasons.add(String(reason || 'change'));
+    if (dirtyDebounceTimer) return;
+    dirtyDebounceTimer = setTimeout(() => {
+      dirtyDebounceTimer = null;
+      const batch = [...pendingReasons];
+      pendingReasons = new Set();
+      broadcastDirtyNow(batch);
+    }, FS_WATCH_DEBOUNCE_MS);
+    dirtyDebounceTimer.unref?.();
+  };
+
+  const ensureStateWatchers = () => {
+    for (const target of resolveWatchTargets()) {
+      const key = process.platform === 'win32' ? target.dir.toLowerCase() : target.dir;
+      if (activeWatchers.has(key)) continue;
+      try {
+        if (!fs.existsSync(target.dir)) continue;
+        const watcher = fs.watch(target.dir, { persistent: false }, () => {
+          scheduleDirtyBroadcast(target.reason);
+        });
+        watcher.on('error', () => {
+          activeWatchers.delete(key);
+          try {
+            watcher.close();
+          } catch {
+            // ignore
+          }
+        });
+        activeWatchers.set(key, watcher);
+      } catch {
+        // non-fatal when optional telemetry dir is absent or unwritable
+      }
+    }
+  };
+  ensureStateWatchers();
+
+  const sseKeepaliveTimer = setInterval(() => {
+    if (sseClients.size === 0) return;
+    ensureStateWatchers();
+    for (const clientRes of [...sseClients]) {
+      writeSseFrame(clientRes, ': keepalive\n\n');
+    }
+  }, SSE_KEEPALIVE_MS);
+  sseKeepaliveTimer.unref?.();
+
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', `http://127.0.0.1:${actualPort}`);
     const pathname = urlObj.pathname;
 
     if (req.method === 'GET' && pathname === '/healthz') {
-      sendJson(res, 200, { ok: true, service: 'agy-toolkit-host', toolkitDir });
+      sendJson(res, 200, { ok: true, service: 'agy-toolkit-host', toolkitDir, sseClients: sseClients.size });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/events') {
+      const expectedOrigin = `http://127.0.0.1:${actualPort}`;
+      const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+      const origin = String(req.headers.origin || '');
+      const referer = String(req.headers.referer || '');
+      const queryToken = String(urlObj.searchParams.get('token') || '');
+      const headerToken = String(req.headers['x-agy-toolkit-csrf'] || '');
+      const suppliedToken = queryToken || headerToken;
+      const originBad = Boolean(origin && origin !== expectedOrigin);
+      const refererBad = Boolean(referer && !referer.startsWith(`${expectedOrigin}/`) && referer !== expectedOrigin);
+      if (fetchSite === 'cross-site' || originBad || refererBad || !tokensEqualTimingSafe(suppliedToken, CSRF_TOKEN)) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: invalid SSE token or Origin' }, true);
+        return;
+      }
+
+      while (sseClients.size >= MAX_SSE_CLIENTS) {
+        const oldest = sseClients.values().next().value;
+        if (!oldest) break;
+        dropSseClient(oldest, { forceDestroy: true });
+      }
+      ensureStateWatchers();
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      sseClients.add(res);
+      const cleanup = () => {
+        sseClients.delete(res);
+        req.off('close', cleanup);
+        res.off('close', cleanup);
+        res.off('error', cleanup);
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      writeSseFrame(res, ': connected\n\n');
       return;
     }
 
@@ -271,7 +494,8 @@ async function main() {
         return;
       }
       try {
-        const htmlBuf = fs.readFileSync(monitorHtmlPath);
+        const rawHtmlBuf = fs.readFileSync(monitorHtmlPath);
+        const htmlBuf = injectMonitorBootstrapToken(rawHtmlBuf, CSRF_TOKEN);
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Length': String(htmlBuf.length),
@@ -289,7 +513,7 @@ async function main() {
       const expectedOrigin = `http://127.0.0.1:${actualPort}`;
       const origin = String(req.headers.origin || '');
       const csrf = String(req.headers['x-agy-toolkit-csrf'] || '');
-      if (csrf !== CSRF_TOKEN || origin !== expectedOrigin) {
+      if (!tokensEqualTimingSafe(csrf, CSRF_TOKEN) || origin !== expectedOrigin) {
         // Reject immediately without reading an unauthenticated body; the wrapper backfills reply.id = msg.id.
         sendJson(
           res,
@@ -364,6 +588,7 @@ async function main() {
             togglesOverride: toggles,
             allowBackground: true,
           });
+          scheduleDirtyBroadcast('rpc_toggle');
           sendJson(res, 200, {
             jsonrpc: '2.0',
             id,
@@ -378,6 +603,7 @@ async function main() {
             moduleFilter: args.moduleFilter || 'all',
             allowBackground: true,
           });
+          scheduleDirtyBroadcast('rpc_action');
           sendJson(res, 200, {
             jsonrpc: '2.0',
             id,
@@ -433,6 +659,22 @@ async function main() {
   process.stdout.write(`[toolkit-host] Listening at http://127.0.0.1:${actualPort}\n`);
 
   const shutdown = () => {
+    if (dirtyDebounceTimer) {
+      clearTimeout(dirtyDebounceTimer);
+      dirtyDebounceTimer = null;
+    }
+    clearInterval(sseKeepaliveTimer);
+    for (const watcher of activeWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    activeWatchers.clear();
+    for (const clientRes of [...sseClients]) {
+      dropSseClient(clientRes);
+    }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 500).unref();
   };

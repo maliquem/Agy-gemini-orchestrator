@@ -8,13 +8,46 @@
 </head>
 <body>
 <div id="app" class="shell col">
-  <header class="topbar btw" role="banner">
-    <div class="tb-l row">
-      <div class="brand row" title="AGY Gemini Orchestrator">
-        <svg class="ico ico-b" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.2 16.8 6.1v7.8L10 17.8 3.2 13.9V6.1L10 2.2ZM10 6.2 13.6 12.6H6.4L10 6.2Z"/></svg>
-        <span class="bname">AGY</span>
+  <header class="topbar col" role="banner">
+    <div id="tb-top" class="tb-top btw">
+      <div class="tb-l row">
+        <div class="brand row" title="AGY Gemini Orchestrator">
+          <svg class="ico ico-b" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.2 16.8 6.1v7.8L10 17.8 3.2 13.9V6.1L10 2.2ZM10 6.2 13.6 12.6H6.4L10 6.2Z"/></svg>
+          <span class="bname">AGY</span>
+        </div>
+        <span class="vsep" aria-hidden="true"></span>
+        <div class="row tb-tools" role="toolbar" aria-label="Atalhos">
+          <button type="button" class="btn bg" data-a="oh" title="Antigravity Hub"><i data-ic="hub"></i><span id="agy-l">Antigravity</span></button>
+          <button type="button" class="btn bg" data-a="or" title="Antigravity Remoto"><i data-ic="rem"></i><span>Remoto</span></button>
+          <button type="button" class="btn bg" data-a="ot" title="AGY Toolkit"><i data-ic="tk"></i><span>Toolkit</span></button>
+          <button type="button" class="btn bg" data-a="oc" title="Google Colab"><i data-ic="col"></i><span>Colab</span></button>
+          <button type="button" id="b-split" class="btn bg" data-a="sp" aria-pressed="false" title="Dividir tela (Ctrl+\)"><i data-ic="sp"></i><span>Dividir</span></button>
+          <button type="button" id="b-swap" class="b-ico" data-a="swp" aria-label="Inverter painéis" title="Inverter painéis (Ctrl+Shift+\)" hidden><i data-ic="swp"></i></button>
+          <div id="sp-pres" class="row sp-pres" role="group" aria-label="Proporção da tela dividida" hidden>
+            <button type="button" class="btn bg xs num" data-a="spr" data-r="0.5" aria-pressed="false" title="Divisão 50:50">50:50</button>
+            <button type="button" class="btn bg xs num" data-a="spr" data-r="0.65" aria-pressed="false" title="Divisão 65:35">65:35</button>
+          </div>
+          <button type="button" id="b-cmd" class="btn bg cmd-btn" data-a="mc" aria-haspopup="dialog" aria-controls="cmd-modal" aria-label="Paleta de comandos (Ctrl+K)" title="Paleta de comandos (Ctrl+K)">
+            <i data-ic="cmd"></i>
+            <kbd class="kbd">Ctrl+K</kbd>
+          </button>
+        </div>
       </div>
-      <span class="vsep" aria-hidden="true"></span>
+      <div class="tb-r row">
+        <button type="button" id="usage-capsule" class="cap row" data-a="ou" aria-label="Usage Monitor"></button>
+        <span class="vsep" aria-hidden="true"></span>
+        <button type="button" id="b-drv" class="btn bg" data-a="md" aria-haspopup="dialog" aria-controls="drive-modal" title="Google Drive e Colab"><span id="drv-dot" class="dot d-slp" aria-hidden="true"></span><span>Drive</span><span id="drv-cnt" class="bcnt num" hidden>0</span></button>
+        <button type="button" id="b-nb3" class="btn bg" data-a="mn3" aria-haspopup="dialog" aria-controls="nb3-modal" title="Fila NB3 (Nano Banana 3)"><span id="nb3-dot" class="dot d-slp" aria-hidden="true"></span><span id="nb3-lbl">NB3</span><span id="nb3-cnt" class="bcnt num" hidden>0</span></button>
+        <button type="button" class="btn bg" data-a="mp" aria-haspopup="dialog" aria-controls="plugins-modal" title="Plugins e extensões"><i data-ic="plg"></i><span>Plugins</span></button>
+        <button type="button" class="btn bg" data-a="mh" aria-haspopup="dialog" aria-controls="host-modal"><span id="h-dot" class="dot d-ok" aria-hidden="true"></span><span id="h-lbl">Local 24/7</span></button>
+        <div id="win-ctrls" class="win-ctrls" role="group" aria-label="Controles da janela">
+          <button type="button" id="b-wmin" class="wctrl" data-a="wmin" aria-label="Minimizar" title="Minimizar"><svg class="wico" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 5.5h8"/></svg></button>
+          <button type="button" id="b-wmax" class="wctrl" data-a="wmax" aria-label="Maximizar" title="Maximizar"><svg class="wico" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5h7v7h-7z"/></svg></button>
+          <button type="button" id="b-wcls" class="wctrl wcls" data-a="wcls" aria-label="Fechar" title="Fechar"><svg class="wico" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.6 1.6l6.8 6.8M8.4 1.6L1.6 8.4"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <div id="tb-tabs" class="tb-tabs row" role="region" aria-label="Abas abertas">
       <div id="gem-grp" class="ggrp row" role="group" aria-label="Conversas Gemini">
         <button type="button" id="gem-dd-btn" class="gbtn row" data-a="gd" aria-haspopup="dialog" aria-controls="gem-pop" aria-expanded="false" title="Conversas Gemini">
           <span id="gem-dot" class="dot" aria-hidden="true"></span>
@@ -29,31 +62,6 @@
       </div>
       <span class="vsep" aria-hidden="true"></span>
       <div id="tab-strip" class="tabs row" role="tablist" aria-label="Abas"></div>
-      <span class="vsep" aria-hidden="true"></span>
-      <div class="row" role="toolbar" aria-label="Atalhos">
-        <button type="button" class="btn bg" data-a="oh" title="Antigravity Hub"><i data-ic="hub"></i><span id="agy-l">Antigravity</span></button>
-        <button type="button" class="btn bg" data-a="or" title="Antigravity Remoto"><i data-ic="rem"></i><span>Remoto</span></button>
-        <button type="button" class="btn bg" data-a="ot" title="AGY Toolkit"><i data-ic="tk"></i><span>Toolkit</span></button>
-        <button type="button" class="btn bg" data-a="oc" title="Google Colab"><i data-ic="col"></i><span>Colab</span></button>
-        <button type="button" id="b-split" class="btn bg" data-a="sp" aria-pressed="false" title="Dividir tela (Ctrl+\)"><i data-ic="sp"></i><span>Dividir</span></button>
-        <button type="button" id="b-swap" class="b-ico" data-a="swp" aria-label="Inverter painéis" title="Inverter painéis (Ctrl+Shift+\)" hidden><i data-ic="swp"></i></button>
-        <div id="sp-pres" class="row sp-pres" role="group" aria-label="Proporção da tela dividida" hidden>
-          <button type="button" class="btn bg xs num" data-a="spr" data-r="0.5" aria-pressed="false" title="Divisão 50:50">50:50</button>
-          <button type="button" class="btn bg xs num" data-a="spr" data-r="0.65" aria-pressed="false" title="Divisão 65:35">65:35</button>
-        </div>
-      </div>
-    </div>
-    <div class="tb-r row">
-      <button type="button" id="b-cmd" class="btn bg cmd-btn" data-a="mc" aria-haspopup="dialog" aria-controls="cmd-modal" aria-label="Paleta de comandos (Ctrl+K)" title="Paleta de comandos (Ctrl+K)">
-        <i data-ic="cmd"></i>
-        <kbd class="kbd">Ctrl+K</kbd>
-      </button>
-      <button type="button" id="usage-capsule" class="cap row" data-a="ou" aria-label="Usage Monitor"></button>
-      <span class="vsep" aria-hidden="true"></span>
-      <button type="button" id="b-drv" class="btn bg" data-a="md" aria-haspopup="dialog" aria-controls="drive-modal" title="Google Drive e Colab"><span id="drv-dot" class="dot d-slp" aria-hidden="true"></span><span>Drive</span><span id="drv-cnt" class="bcnt num" hidden>0</span></button>
-      <button type="button" id="b-nb3" class="btn bg" data-a="mn3" aria-haspopup="dialog" aria-controls="nb3-modal" title="Fila NB3 (Nano Banana 3)"><span id="nb3-dot" class="dot d-slp" aria-hidden="true"></span><span id="nb3-lbl">NB3</span><span id="nb3-cnt" class="bcnt num" hidden>0</span></button>
-      <button type="button" class="btn bg" data-a="mp" aria-haspopup="dialog" aria-controls="plugins-modal" title="Plugins e extensões"><i data-ic="plg"></i><span>Plugins</span></button>
-      <button type="button" class="btn bg" data-a="mh" aria-haspopup="dialog" aria-controls="host-modal"><span id="h-dot" class="dot d-ok" aria-hidden="true"></span><span id="h-lbl">Local 24/7</span></button>
     </div>
   </header>
 
@@ -109,7 +117,19 @@
       <div class="row"><h2 id="gp-t" class="m-t">Conversas Gemini</h2><span id="gp-cnt" class="sub num">0</span></div>
       <div class="row"><button type="button" class="btn bp sm" data-a="og">Nova conversa</button><button type="button" class="b-ico" data-x="1" aria-label="Fechar"><i data-ic="x"></i></button></div>
     </div>
-    <div id="gem-proj" class="pbar-proj col" aria-label="Workspaces de projetos" hidden></div>
+    <div id="gem-proj" class="pbar-proj col" aria-label="Workspaces de projetos" hidden>
+      <div class="gp-repo-hd btw">
+        <div class="row"><span class="lbl">Workspaces em 1 clique</span><span id="gp-repo-cnt" class="bcnt num">0</span></div>
+        <span class="sub">+ dividir com Toolkit</span>
+      </div>
+      <div class="gp-repo-srch row">
+        <i data-ic="cmd"></i>
+        <label class="sr" for="gp-repo-q">Pesquisar repositório</label>
+        <input id="gp-repo-q" class="gp-repo-q" type="search" placeholder="Pesquisar repositório..." autocomplete="off"/>
+        <button type="button" id="gp-repo-clr" class="ta gp-repo-clr" data-a="rqc" aria-label="Limpar busca" title="Limpar busca" hidden><i data-ic="x"></i></button>
+      </div>
+      <div id="gp-repo-list" class="gp-repo-list col" role="list" aria-label="Repositórios"></div>
+    </div>
     <div id="gem-list" class="glist" aria-label="Conversas Gemini"></div>
     <p id="gp-msg" class="fb gp-fb" role="status" hidden></p>
     <datalist id="repo-dl"></datalist>
@@ -150,11 +170,15 @@
       <section id="dm-vis" class="dm-vis col" aria-label="Evidências visuais" hidden>
         <div class="dm-stage"><img id="dm-img" class="dm-img" alt="Captura visual do ciclo"/></div>
         <div class="btw wrap">
-          <span id="dm-vcap" class="sub"></span>
+          <div class="row wrap dm-vleft">
+            <span id="dm-vcap" class="sub"></span>
+            <div id="dm-vacts" class="row" hidden></div>
+          </div>
           <div id="dm-thumbs" class="row wrap"></div>
         </div>
       </section>
       <div id="dm-sum" class="dm-sum mono" hidden></div>
+      <section id="dm-files" class="dm-files col" aria-label="Arquivos alterados" hidden></section>
       <div id="dm-diff" class="dpre mono" role="region" aria-label="Diff unificado"></div>
     </div>
     <div class="m-ft btw wrap">

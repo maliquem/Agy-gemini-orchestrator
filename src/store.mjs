@@ -194,6 +194,10 @@ export class OrchestratorStore {
       title: cycle.title,
       repoName: cycle.repoName,
       repoPath: cycle.repo,
+      ...(cycle.baseRepo ? { baseRepo: cycle.baseRepo } : {}),
+      ...(cycle.worktreePath ? { worktreePath: cycle.worktreePath } : {}),
+      ...(cycle.worktreeBranch ? { worktreeBranch: cycle.worktreeBranch } : {}),
+      ...(cycle.worktreeGroup ? { worktreeGroup: cycle.worktreeGroup } : {}),
       status: cycle.status,
       iteration: cycle.iteration,
       maxIterations: cycle.maxIterations,
@@ -813,6 +817,10 @@ export class OrchestratorStore {
   createCycle({
     title,
     repo,
+    baseRepo = '',
+    worktreePath = '',
+    worktreeBranch = '',
+    worktreeGroup = '',
     plan,
     acceptanceCriteria = [],
     executorModel,
@@ -829,11 +837,17 @@ export class OrchestratorStore {
     enforceEvidenceGate,
   }) {
     const now = new Date().toISOString();
+    const resolvedWorktree = worktreePath ? path.resolve(worktreePath) : '';
+    const resolvedBaseRepo = baseRepo ? path.resolve(baseRepo) : path.resolve(repo);
+    const effectiveRepo = resolvedWorktree || resolvedBaseRepo;
     const cycle = {
       id: `cyc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
       title: String(title || 'Carbon Task').trim().slice(0, 140),
-      repo: path.resolve(repo),
-      repoName: path.basename(path.resolve(repo)),
+      repo: effectiveRepo,
+      repoName: path.basename(resolvedBaseRepo),
+      ...(resolvedWorktree ? { baseRepo: resolvedBaseRepo, worktreePath: resolvedWorktree } : {}),
+      ...(worktreeBranch ? { worktreeBranch: String(worktreeBranch).trim() } : {}),
+      ...(worktreeGroup ? { worktreeGroup: String(worktreeGroup).trim() } : {}),
       executorModel,
       ...(autoAnalise !== undefined ? { autoAnalise: Boolean(autoAnalise) } : {}),
       ...(goldQualityMode !== undefined ? { goldQualityMode: String(goldQualityMode) } : {}),
@@ -872,6 +886,18 @@ export class OrchestratorStore {
     });
     this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'created'));
     return cycle;
+  }
+
+  deleteCycleById(cycleId) {
+    const id = String(cycleId || '').trim();
+    if (!id) return false;
+    const before = this.state.cycles.length;
+    this.state.cycles = this.state.cycles.filter((c) => c && c.id !== id);
+    if (this.state.cycles.length === before) return false;
+    this._markCycleDeleted(id, Date.now());
+    this._removeCycleArtifacts(id);
+    this._persist();
+    return true;
   }
 
   beginRound(cycleId, { kind = 'implement', prompt, model }) {
@@ -1144,6 +1170,7 @@ export class OrchestratorStore {
       error = null,
       analise = null,
       verification = null,
+      worktreeStatus = null,
     },
   ) {
     const cycle = this.getCycle(cycleId);
@@ -1163,6 +1190,28 @@ export class OrchestratorStore {
     round.error = error ? redactSecrets(String(error)) : null;
     round.analise = sanitizeAnalise(analise);
     round.verification = sanitizeVerification(verification);
+    if (worktreeStatus && typeof worktreeStatus === 'object') {
+      round.worktreeStatus = {
+        exists: Boolean(worktreeStatus.exists),
+        worktreePath: String(worktreeStatus.worktreePath || ''),
+        branchName: worktreeStatus.branchName ? String(worktreeStatus.branchName) : null,
+        detached: Boolean(worktreeStatus.detached),
+        dirty: Boolean(worktreeStatus.dirty),
+        dirtyCount: Math.max(0, Math.trunc(Number(worktreeStatus.dirtyCount) || 0)),
+        dirtyFiles: sanitizeStringList(worktreeStatus.dirtyFiles, 30, 240),
+        cleanWorkingTree: Boolean(worktreeStatus.cleanWorkingTree),
+        commitsAhead: Math.max(0, Math.trunc(Number(worktreeStatus.commitsAhead) || 0)),
+        branchMergeClean:
+          worktreeStatus.branchMergeClean === null || worktreeStatus.branchMergeClean === undefined
+            ? null
+            : Boolean(worktreeStatus.branchMergeClean),
+        mergeClean:
+          worktreeStatus.mergeClean === null || worktreeStatus.mergeClean === undefined
+            ? null
+            : Boolean(worktreeStatus.mergeClean),
+        conflicts: sanitizeStringList(worktreeStatus.conflicts, 20, 240),
+      };
+    }
 
     if (cycle.status !== 'stopped' && cycle.status !== 'paused') {
       if (status === 'completed') cycle.status = 'awaiting_review';

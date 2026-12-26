@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -70,6 +70,7 @@ const MAX_VISUAL_ARTIFACT_INDEX: usize = 4;
 const MAX_AUTO_CONTINUE_STREAK: u8 = 3;
 const MAX_AUTO_RETRY_ERRORS: u8 = 2;
 const DELIVERY_SWEEP_TICK_SECS: u64 = 2;
+const DOM_OPEN_LOCAL_COOLDOWN_MS: u64 = 400;
 
 #[derive(Default)]
 struct TunnelWatchdogState {
@@ -299,6 +300,7 @@ struct CoreState {
     auto_retry_streaks: HashMap<String, (u8, u64)>,
     mcp_self_heal_attempted: HashSet<String>,
     last_selector_health_overall: HashMap<String, String>,
+    last_dom_open_local_ms: HashMap<String, u64>,
 }
 
 fn parse_numbered_tab_label(label: &str) -> Option<u64> {
@@ -567,7 +569,19 @@ impl CoreState {
             auto_retry_streaks: HashMap::new(),
             mcp_self_heal_attempted: HashSet::new(),
             last_selector_health_overall: HashMap::new(),
+            last_dom_open_local_ms: HashMap::new(),
         }
+    }
+
+    fn allow_dom_open_local_path(&mut self, label: &str, now_ms: u64) -> bool {
+        if let Some(&prev_ms) = self.last_dom_open_local_ms.get(label) {
+            if now_ms.saturating_sub(prev_ms) < DOM_OPEN_LOCAL_COOLDOWN_MS {
+                return false;
+            }
+        }
+        self.last_dom_open_local_ms
+            .insert(label.to_string(), now_ms);
+        true
     }
 
     fn to_persisted_workspace(&self) -> PersistedWorkspaceState {
@@ -1011,33 +1025,676 @@ fn validate_google_oauth_url(raw: &str) -> Result<String, String> {
 }
 
 fn open_oauth_url_in_system_browser(validated_url: &str) -> Result<(), String> {
+    open_url_in_default_browser(validated_url).map(|_| ())
+}
+
+/// Routing destination chosen by [`classify_local_open_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalOpenMode {
+    Browser,
+    ExplorerSelect,
+    ExplorerOpen,
+}
+
+impl LocalOpenMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::ExplorerSelect => "explorer_select",
+            Self::ExplorerOpen => "explorer_open",
+        }
+    }
+}
+
+/// Validated target parsed from a Windows path, `file://` URI, or `http(s)://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedOpenTarget {
+    HttpUrl(String),
+    LocalPath {
+        path: PathBuf,
+        query: Option<String>,
+        fragment: Option<String>,
+    },
+}
+
+/// Strip Windows extended-length verbatim prefix (`\\?\`) so Explorer and display paths stay clean.
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+        {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// Percent-decode a UTF-8 URI path component while rejecting embedded NUL (`%00`) and malformed escapes.
+pub fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Malformed percent-encoding in file URI.".into());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid hex escape in file URI.".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid hex escape in file URI.".to_string())?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 {
+                return Err("Null byte (%00) is forbidden in file URI.".into());
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err("Null byte is forbidden in path.".into());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "File URI contains invalid UTF-8 bytes.".into())
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn normalize_windows_drive_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for (idx, ch) in raw.chars().enumerate() {
+        let mapped = if ch == '/' { '\\' } else { ch };
+        if idx == 0 {
+            out.push(mapped.to_ascii_uppercase());
+            prev_sep = false;
+            continue;
+        }
+        if mapped == '\\' {
+            if !prev_sep {
+                out.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            out.push(mapped);
+            prev_sep = false;
+        }
+    }
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+fn has_uri_scheme_prefix(s: &str) -> bool {
+    let Some(colon_idx) = s.find(':') else {
+        return false;
+    };
+    if colon_idx < 2 {
+        return false;
+    }
+    let prefix = &s[..colon_idx];
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Parse and strictly validate a local path, `file://` URI, or `http(s)://` URL.
+pub fn parse_open_target(raw: &str) -> Result<ParsedOpenTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Path or URL cannot be empty.".into());
+    }
+    if trimmed.len() > 4096 {
+        return Err("Path or URL exceeds maximum length (4096).".into());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("Path or URL contains forbidden control or null characters.".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid HTTP(S) URL: {e}"))?;
+        if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+            return Err("HTTP(S) URL is missing a valid host.".into());
+        }
+        return Ok(ParsedOpenTarget::HttpUrl(parsed.to_string()));
+    }
+
+    if lower.starts_with("file:") {
+        if !lower.starts_with("file://") {
+            return Err("Invalid file URI: must start with file:///.".into());
+        }
+        let after_scheme = &trimmed[7..];
+        let mut normalized_uri = if has_windows_drive_prefix(after_scheme) {
+            format!("file:///{after_scheme}")
+        } else {
+            format!("file://{after_scheme}")
+        };
+        // Convert raw Windows backslashes in the URI path portion (before ? or #) into forward slashes.
+        let split_at = normalized_uri
+            .find(['?', '#'])
+            .unwrap_or(normalized_uri.len());
+        if normalized_uri[..split_at].contains('\\') {
+            let head = normalized_uri[..split_at].replace('\\', "/");
+            let tail = &normalized_uri[split_at..];
+            normalized_uri = format!("{head}{tail}");
+        }
+
+        let parsed =
+            url::Url::parse(&normalized_uri).map_err(|e| format!("Invalid file:// URI: {e}"))?;
+        if parsed.scheme() != "file" {
+            return Err("URI must use file:// scheme.".into());
+        }
+        if let Some(host) = parsed.host_str() {
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return Err(format!(
+                    "Remote file:// host '{host}' is blocked for security; only local paths are allowed."
+                ));
+            }
+        }
+        let decoded = percent_decode_utf8(parsed.path())?;
+        if decoded.chars().any(|c| c == '\0' || c.is_control() || c == '"') {
+            return Err("Decoded file:// path contains forbidden characters.".into());
+        }
+        // Reject any UNC / device-namespace bypass regardless of slash direction (//, \\, /\, \/, \\?\UNC\)
+        let slash_norm = decoded.replace('\\', "/");
+        let slash_norm_lc = slash_norm.to_ascii_lowercase();
+        if slash_norm.starts_with("//")
+            || slash_norm_lc.starts_with("//?/unc/")
+            || slash_norm_lc.starts_with("/?/unc/")
+        {
+            return Err("Remote UNC file:// paths are blocked for security.".into());
+        }
+
+        let clean_path = if decoded.starts_with('/') && has_windows_drive_prefix(&decoded[1..]) {
+            normalize_windows_drive_path(&decoded[1..])
+        } else if has_windows_drive_prefix(&decoded) {
+            normalize_windows_drive_path(&decoded)
+        } else {
+            #[cfg(not(target_os = "windows"))]
+            if decoded.starts_with('/') && decoded.len() > 1 {
+                decoded
+            } else {
+                return Err("file:// URI did not resolve to an absolute local path.".into());
+            }
+            #[cfg(target_os = "windows")]
+            return Err("file:// URI on Windows must resolve to a local drive path (e.g. C:\\...).".into());
+        };
+
+        return Ok(ParsedOpenTarget::LocalPath {
+            path: PathBuf::from(clean_path),
+            query: parsed.query().map(str::to_string),
+            fragment: parsed.fragment().map(str::to_string),
+        });
+    }
+
+    if trimmed.contains('"') {
+        return Err("Local path contains forbidden quote characters.".into());
+    }
+
+    let raw_slash_norm_lc = lower.replace('\\', "/");
+    if raw_slash_norm_lc.starts_with("//?/unc/") {
+        return Err("Remote UNC paths are blocked for security.".into());
+    }
+    let stripped = strip_windows_verbatim_prefix(trimmed);
+    let stripped_slash_norm = stripped.replace('\\', "/");
+    if stripped_slash_norm.starts_with("//") {
+        return Err("Remote UNC paths are blocked for security.".into());
+    }
+
+    if has_windows_drive_prefix(&stripped) {
+        let normalized = normalize_windows_drive_path(&stripped);
+        return Ok(ParsedOpenTarget::LocalPath {
+            path: PathBuf::from(normalized),
+            query: None,
+            fragment: None,
+        });
+    }
+
+    if has_uri_scheme_prefix(trimmed) {
+        return Err("Unsupported or unsafe URI scheme.".into());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if stripped.starts_with('/') && stripped.len() > 1 {
+        return Ok(ParsedOpenTarget::LocalPath {
+            path: PathBuf::from(stripped),
+            query: None,
+            fragment: None,
+        });
+    }
+
+    Err("Target must be an absolute local path, file:// URI, or http(s):// URL.".into())
+}
+
+/// Return true if the file path has an `.html` or `.htm` extension (case-insensitive).
+pub fn is_html_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+        .unwrap_or(false)
+}
+
+/// Return true if the file path has a web-safe static content extension permitted for `LocalOpenMode::Browser`.
+/// Strictly blocks executable and script formats (`.exe`, `.bat`, `.cmd`, `.ps1`, `.msi`, etc.).
+pub fn is_web_safe_browser_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "html"
+                    | "htm"
+                    | "svg"
+                    | "pdf"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "gif"
+                    | "txt"
+                    | "json"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Return true only when `raw` parses as a validated local filesystem path (never `HttpUrl`).
+pub fn is_dom_open_local_path_allowed(raw: &str) -> bool {
+    matches!(parse_open_target(raw), Ok(ParsedOpenTarget::LocalPath { .. }))
+}
+
+/// Classify how a local filesystem path should be opened based on type, extension, and optional explicit action.
+pub fn classify_local_open_mode(
+    path: &Path,
+    is_dir: bool,
+    action: Option<&str>,
+) -> Result<LocalOpenMode, String> {
+    let norm = action
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match norm.as_deref() {
+        None | Some("auto") => {
+            if is_dir {
+                Ok(LocalOpenMode::ExplorerOpen)
+            } else if is_html_path(path) {
+                Ok(LocalOpenMode::Browser)
+            } else {
+                Ok(LocalOpenMode::ExplorerSelect)
+            }
+        }
+        Some("browser") => {
+            if is_dir {
+                Ok(LocalOpenMode::ExplorerOpen)
+            } else if is_web_safe_browser_path(path) {
+                Ok(LocalOpenMode::Browser)
+            } else {
+                Err(format!(
+                    "Refusing to open non-web file '{}' in browser; reveal it in Explorer instead.",
+                    path.display()
+                ))
+            }
+        }
+        Some("explorer") => {
+            if is_dir {
+                Ok(LocalOpenMode::ExplorerOpen)
+            } else {
+                Ok(LocalOpenMode::ExplorerSelect)
+            }
+        }
+        Some(other) => Err(format!(
+            "Unsupported open action '{other}'. Expected 'browser', 'explorer', or null."
+        )),
+    }
+}
+
+/// Parse the value payload from a Windows `reg.exe query` output regardless of OS locale (`(Default)`, `(padrão)`, etc.).
+pub fn parse_reg_query_value(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        for reg_type in ["REG_EXPAND_SZ", "REG_SZ"] {
+            if let Some(pos) = line.find(reg_type) {
+                let value = line[pos + reg_type.len()..].trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for var in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LocalAppData",
+        "SystemRoot",
+        "WinDir",
+    ] {
+        let token = format!("%{var}%");
+        if let Ok(val) = std::env::var(var) {
+            // Case-insensitive token replacement
+            let mut result = String::with_capacity(out.len());
+            let lower_out = out.to_ascii_lowercase();
+            let lower_tok = token.to_ascii_lowercase();
+            let mut cursor = 0;
+            while let Some(rel) = lower_out[cursor..].find(&lower_tok) {
+                let start = cursor + rel;
+                result.push_str(&out[cursor..start]);
+                result.push_str(&val);
+                cursor = start + token.len();
+            }
+            result.push_str(&out[cursor..]);
+            out = result;
+        }
+    }
+    out
+}
+
+/// Extract the browser executable path from a Windows registry `shell\open\command` template.
+pub fn parse_browser_exe_from_registry_command(cmd_template: &str) -> Option<String> {
+    let trimmed = cmd_template.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        rest[..end].trim()
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(exe_idx) = lower.find(".exe") {
+            trimmed[..exe_idx + 4].trim()
+        } else {
+            trimmed.split_whitespace().next()?
+        }
+    };
+    let expanded = expand_windows_env_vars(raw_exe);
+    if expanded.is_empty()
+        || expanded.chars().any(|c| c == '\0' || c.is_control())
+        || !expanded.to_ascii_lowercase().ends_with(".exe")
+    {
+        return None;
+    }
+    Some(expanded)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_default_browser_exe() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let user_choice = std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "/v",
+            "ProgId",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok();
+
+    if let Some(out) = user_choice.filter(|o| o.status.success()) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(prog_id) = parse_reg_query_value(&stdout) {
+            let safe_prog_id = !prog_id.is_empty()
+                && prog_id.len() <= 128
+                && prog_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if safe_prog_id {
+                let key = format!(r"HKCR\{prog_id}\shell\open\command");
+                if let Ok(cmd_out) = std::process::Command::new("reg.exe")
+                    .args(["query", &key, "/ve"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    if cmd_out.status.success() {
+                        let cmd_stdout = String::from_utf8_lossy(&cmd_out.stdout);
+                        if let Some(cmd_template) = parse_reg_query_value(&cmd_stdout) {
+                            if let Some(exe) = parse_browser_exe_from_registry_command(&cmd_template) {
+                                let p = PathBuf::from(&exe);
+                                if p.is_file() {
+                                    return Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to standard installed Windows browsers so .html still opens in a real browser (not an IDE)
+    let candidates = [
+        r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+        r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+        r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+        r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+        r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+        r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+        r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"%LocalAppData%\BraveSoftware\Brave-Browser\Application\brave.exe",
+    ];
+    for cand in candidates {
+        let expanded = expand_windows_env_vars(cand);
+        let p = PathBuf::from(&expanded);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn build_file_url_for_browser(
+    canonical_path: &Path,
+    query: Option<&str>,
+    fragment: Option<&str>,
+) -> Result<String, String> {
+    let mut url = url::Url::from_file_path(canonical_path)
+        .map_err(|_| format!("Failed converting '{}' to file:// URL.", canonical_path.display()))?;
+    if let Some(q) = query.filter(|s| !s.is_empty()) {
+        url.set_query(Some(q));
+    }
+    if let Some(f) = fragment.filter(|s| !s.is_empty()) {
+        url.set_fragment(Some(f));
+    }
+    Ok(url.to_string())
+}
+
+fn open_url_in_default_browser(url_str: &str) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
+        if let Some(browser_exe) = resolve_windows_default_browser_exe() {
+            std::process::Command::new(&browser_exe)
+                .arg(url_str)
+                .spawn()
+                .map_err(|e| {
+                    format!(
+                        "Failed launching default browser '{}': {e}",
+                        browser_exe.display()
+                    )
+                })?;
+            return Ok(browser_exe.to_string_lossy().to_string());
+        }
+        // Defense-in-depth: never invoke rundll32 ShellExecute on non-web file:// targets
+        let lower_u = url_str.to_ascii_lowercase();
+        let rundll_safe = lower_u.starts_with("https://")
+            || lower_u.starts_with("http://")
+            || matches!(
+                parse_open_target(url_str),
+                Ok(ParsedOpenTarget::LocalPath { ref path, .. }) if is_web_safe_browser_path(path)
+            );
+        if !rundll_safe {
+            return Err("Refusing rundll32 fallback for non-web target.".into());
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("rundll32.exe")
             .arg("url.dll,FileProtocolHandler")
-            .arg(validated_url)
+            .arg(url_str)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("Failed opening OAuth browser via rundll32: {e}"))?;
-        return Ok(());
+            .map_err(|e| format!("Failed opening URL via rundll32: {e}"))?;
+        return Ok("rundll32.exe".into());
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(validated_url)
+            .arg(url_str)
             .spawn()
-            .map_err(|e| format!("Failed opening OAuth browser: {e}"))?;
-        return Ok(());
+            .map_err(|e| format!("Failed opening URL in browser: {e}"))?;
+        return Ok("open".into());
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(validated_url)
+            .arg(url_str)
             .spawn()
-            .map_err(|e| format!("Failed opening OAuth browser: {e}"))?;
+            .map_err(|e| format!("Failed opening URL in browser: {e}"))?;
+        return Ok("xdg-open".into());
+    }
+}
+
+fn open_path_in_explorer(canonical_clean_path: &str, select_file: bool) -> Result<(), String> {
+    if canonical_clean_path.is_empty()
+        || canonical_clean_path
+            .chars()
+            .any(|c| c == '\0' || c == '"' || c.is_control())
+    {
+        return Err("Refusing to open path containing unsafe characters.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if select_file {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{canonical_clean_path}\""))
+                .spawn()
+                .map_err(|e| format!("Failed revealing file in Windows Explorer: {e}"))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(canonical_clean_path)
+                .spawn()
+                .map_err(|e| format!("Failed opening folder in Windows Explorer: {e}"))?;
+        }
         return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if select_file {
+            cmd.arg("-R");
+        }
+        cmd.arg(canonical_clean_path)
+            .spawn()
+            .map_err(|e| format!("Failed opening path in Finder: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let target = if select_file {
+            Path::new(canonical_clean_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| canonical_clean_path.to_string())
+        } else {
+            canonical_clean_path.to_string()
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed opening path in file manager: {e}"))?;
+        return Ok(());
+    }
+}
+
+/// Smart cross-layer opener used by both `open_local_path` and child WebView link interceptors.
+/// Routes `.html`/`.htm` & `http(s)://` URLs to the real Windows default browser, directories to Windows Explorer,
+/// and all other local files to Windows Explorer `/select,` (highlight without executing).
+pub(crate) fn open_local_or_external_target(
+    raw_path: &str,
+    action: Option<&str>,
+) -> Result<Value, String> {
+    match parse_open_target(raw_path)? {
+        ParsedOpenTarget::HttpUrl(url_str) => {
+            if action
+                .map(str::trim)
+                .map(|s| s.eq_ignore_ascii_case("explorer"))
+                .unwrap_or(false)
+            {
+                return Err("Cannot open an HTTP(S) URL in Windows Explorer.".into());
+            }
+            let launcher = open_url_in_default_browser(&url_str)?;
+            Ok(json!({
+                "ok": true,
+                "mode": LocalOpenMode::Browser.as_str(),
+                "target": url_str,
+                "launcher": launcher,
+            }))
+        }
+        ParsedOpenTarget::LocalPath {
+            path,
+            query,
+            fragment,
+        } => {
+            let meta = fs::metadata(&path)
+                .map_err(|_| format!("Local path does not exist: {}", path.display()))?;
+            let canonical_raw = fs::canonicalize(&path).unwrap_or(path);
+            let canonical_clean = strip_windows_verbatim_prefix(&canonical_raw.to_string_lossy());
+            let canonical_path = PathBuf::from(&canonical_clean);
+            let mode = classify_local_open_mode(&canonical_path, meta.is_dir(), action)?;
+            match mode {
+                LocalOpenMode::Browser => {
+                    let file_url = build_file_url_for_browser(
+                        &canonical_path,
+                        query.as_deref(),
+                        fragment.as_deref(),
+                    )?;
+                    let launcher = open_url_in_default_browser(&file_url)?;
+                    Ok(json!({
+                        "ok": true,
+                        "mode": mode.as_str(),
+                        "target": file_url,
+                        "path": canonical_clean,
+                        "launcher": launcher,
+                    }))
+                }
+                LocalOpenMode::ExplorerSelect => {
+                    open_path_in_explorer(&canonical_clean, true)?;
+                    Ok(json!({
+                        "ok": true,
+                        "mode": mode.as_str(),
+                        "target": canonical_clean,
+                    }))
+                }
+                LocalOpenMode::ExplorerOpen => {
+                    open_path_in_explorer(&canonical_clean, false)?;
+                    Ok(json!({
+                        "ok": true,
+                        "mode": mode.as_str(),
+                        "target": canonical_clean,
+                    }))
+                }
+            }
+        }
     }
 }
 
@@ -3816,6 +4473,74 @@ async fn set_ram_guard_minutes(
 }
 
 #[tauri::command]
+async fn open_local_path(
+    webview: Webview,
+    path: String,
+    action: Option<String>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    tokio::task::spawn_blocking(move || open_local_or_external_target(&path, action.as_deref()))
+        .await
+        .map_err(|e| format!("Failed joining local opener task: {e}"))?
+}
+
+#[tauri::command]
+async fn window_minimize(window: tauri::Window, webview: Webview) -> Result<(), String> {
+    ensure_shell_webview(&webview)?;
+    window
+        .minimize()
+        .map_err(|e| format!("Failed minimizing window: {e}"))
+}
+
+#[tauri::command]
+async fn window_toggle_maximize(
+    app: AppHandle,
+    window: tauri::Window,
+    webview: Webview,
+) -> Result<bool, String> {
+    ensure_shell_webview(&webview)?;
+    let currently_max = window
+        .is_maximized()
+        .map_err(|e| format!("Failed reading window maximize state: {e}"))?;
+    if currently_max {
+        window
+            .unmaximize()
+            .map_err(|e| format!("Failed unmaximizing window: {e}"))?;
+    } else {
+        window
+            .maximize()
+            .map_err(|e| format!("Failed maximizing window: {e}"))?;
+    }
+    let is_max = window.is_maximized().unwrap_or(!currently_max);
+    let _ = app.emit("agy:window-state", json!({ "maximized": is_max }));
+    Ok(is_max)
+}
+
+#[tauri::command]
+async fn window_close(window: tauri::Window, webview: Webview) -> Result<(), String> {
+    ensure_shell_webview(&webview)?;
+    window
+        .close()
+        .map_err(|e| format!("Failed closing window: {e}"))
+}
+
+#[tauri::command]
+async fn window_start_dragging(window: tauri::Window, webview: Webview) -> Result<(), String> {
+    ensure_shell_webview(&webview)?;
+    window
+        .start_dragging()
+        .map_err(|e| format!("Failed starting window drag: {e}"))
+}
+
+#[tauri::command]
+async fn window_is_maximized(window: tauri::Window, webview: Webview) -> Result<bool, String> {
+    ensure_shell_webview(&webview)?;
+    window
+        .is_maximized()
+        .map_err(|e| format!("Failed reading window maximize state: {e}"))
+}
+
+#[tauri::command]
 async fn actuate_gemini_decision(
     app: AppHandle,
     webview: Webview,
@@ -3987,6 +4712,32 @@ async fn gemini_dom_event(
         if let Ok(res) = serde_json::from_value::<DeliveryResult>(payload) {
             if !res.delivery_id.is_empty() {
                 state.core.write().await.delivery.resolve_waiter(res);
+            }
+        }
+        return Ok(());
+    }
+
+    // Fast-path 1b: Local file:// link clicked inside Gemini WebView (Chromium blocks file:// from https://)
+    if event == "open_local_path" {
+        if let Some(raw_path) = payload
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if is_dom_open_local_path_allowed(raw_path) {
+                let allowed = state
+                    .core
+                    .write()
+                    .await
+                    .allow_dom_open_local_path(&effective_label, now_unix_ms());
+                if allowed {
+                    let owned_path = raw_path.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = open_local_or_external_target(&owned_path, None);
+                    })
+                    .await;
+                }
             }
         }
         return Ok(());
@@ -4973,6 +5724,32 @@ async fn colab_dom_event(
     } else {
         caller_label
     };
+
+    // Fast-path: Local file:// link clicked inside Colab WebView
+    if event == "open_local_path" {
+        if let Some(raw_path) = payload
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if is_dom_open_local_path_allowed(raw_path) {
+                let allowed = state
+                    .core
+                    .write()
+                    .await
+                    .allow_dom_open_local_path(&effective_label, now_unix_ms());
+                if allowed {
+                    let owned_path = raw_path.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = open_local_or_external_target(&owned_path, None);
+                    })
+                    .await;
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let now_secs = now_unix_secs();
     let mut emitted_notice: Option<(NoticeItem, bool)> = None;
@@ -9286,6 +10063,7 @@ pub fn run() {
     let persister_exit = persister.clone();
     let services_exit = services.clone();
     let core_resize = core.clone();
+    let last_win_maximized = Arc::new(AtomicI8::new(-1));
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -9317,6 +10095,12 @@ pub fn run() {
             set_overlay_open,
             set_notifications_muted,
             set_ram_guard_minutes,
+            open_local_path,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            window_start_dragging,
+            window_is_maximized,
             actuate_gemini_decision,
             gemini_dom_event,
             colab_dom_event,
@@ -9415,7 +10199,13 @@ pub fn run() {
         .on_window_event(move |window, event| {
             if window.label() == "main" {
                 if let WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } = event {
+                    let maximized = window.is_maximized().unwrap_or(false);
+                    let next_flag = if maximized { 1i8 } else { 0i8 };
+                    let prev_flag = last_win_maximized.swap(next_flag, Ordering::AcqRel);
                     let app_handle = window.app_handle().clone();
+                    if prev_flag != next_flag {
+                        let _ = app_handle.emit("agy:window-state", json!({ "maximized": maximized }));
+                    }
                     let core_ref = core_resize.clone();
                     tauri::async_runtime::spawn(async move {
                         let layout = core_ref.read().await.layout_state();
@@ -10313,7 +11103,44 @@ mod tests {
         assert!(audited_commands.contains(&"drive_upload_file".to_string()));
         assert!(audited_commands.contains(&"drive_download_file".to_string()));
         assert!(audited_commands.contains(&"manage_colab_watch_job".to_string()));
-        assert!(audited_commands.len() >= 40);
+        assert!(audited_commands.contains(&"open_local_path".to_string()));
+        assert!(audited_commands.contains(&"window_minimize".to_string()));
+        assert!(audited_commands.contains(&"window_toggle_maximize".to_string()));
+        assert!(audited_commands.contains(&"window_close".to_string()));
+        assert!(audited_commands.contains(&"window_start_dragging".to_string()));
+        assert!(audited_commands.contains(&"window_is_maximized".to_string()));
+        assert!(audited_commands.len() >= 46);
+
+        // Verify frameless main window config and default capability window permissions
+        let tauri_conf_raw = include_str!("../tauri.conf.json");
+        let tauri_conf: Value = serde_json::from_str(tauri_conf_raw).expect("valid tauri.conf.json");
+        let main_win = &tauri_conf["app"]["windows"][0];
+        assert_eq!(main_win.get("label").and_then(Value::as_str), Some("main"));
+        assert_eq!(main_win.get("decorations").and_then(Value::as_bool), Some(false));
+        assert_eq!(main_win.get("resizable").and_then(Value::as_bool), Some(true));
+
+        let def_cap_raw = include_str!("../capabilities/default.json");
+        let def_cap: Value = serde_json::from_str(def_cap_raw).expect("valid default.json");
+        let def_perms: Vec<&str> = def_cap
+            .get("permissions")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        // Window actions execute strictly via shell-guarded Rust commands (no over-scoped core:window:allow-* in shared default.json)
+        for forbidden_perm in [
+            "core:window:allow-start-dragging",
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-close",
+            "core:window:allow-is-maximized",
+        ] {
+            assert!(
+                !def_perms.contains(&forbidden_perm),
+                "capabilities/default.json must not over-scope '{forbidden_perm}' to child webviews"
+            );
+        }
 
         // Verify least-privilege child-hotkeys capability JSON (colab-* isolated exclusively in colab-bridge.json)
         let cap_raw = include_str!("../capabilities/child-hotkeys.json");
@@ -10796,6 +11623,209 @@ mod tests {
         assert_eq!(
             find_gemini_tab_for_nb3(&tabs, None, None, Some(r"C:\src\ShadowHearts")).map(|t| t.label.as_str()),
             Some("gemini-nb3")
+        );
+    }
+
+    #[test]
+    fn parses_file_uris_and_windows_paths_with_security_hardening() {
+        // Standard file:/// URI with percent-encoded spaces, UTF-8, and fragment
+        let parsed = parse_open_target(
+            "file:///C:/Users/Jael/My%20Docs/relat%C3%B3rio%20final.html#sec-2",
+        )
+        .expect("valid file URI");
+        assert_eq!(
+            parsed,
+            ParsedOpenTarget::LocalPath {
+                path: PathBuf::from(r"C:\Users\Jael\My Docs\relatório final.html"),
+                query: None,
+                fragment: Some("sec-2".into()),
+            }
+        );
+
+        // Two-slash file://C:/... and raw backslash file:///C:\... variants normalize cleanly
+        let two_slash = parse_open_target("file://c:/src/demo/preview.htm?v=1").unwrap();
+        assert_eq!(
+            two_slash,
+            ParsedOpenTarget::LocalPath {
+                path: PathBuf::from(r"C:\src\demo\preview.htm"),
+                query: Some("v=1".into()),
+                fragment: None,
+            }
+        );
+        let backslashes = parse_open_target(r"file:///C:\src\demo\shot.png").unwrap();
+        assert_eq!(
+            backslashes,
+            ParsedOpenTarget::LocalPath {
+                path: PathBuf::from(r"C:\src\demo\shot.png"),
+                query: None,
+                fragment: None,
+            }
+        );
+
+        // Verbatim \\?\ prefix stripping and forward-slash Windows paths
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\src\Agy-gemini-orchestrator\README.md"),
+            r"C:\src\Agy-gemini-orchestrator\README.md"
+        );
+        let verbatim = parse_open_target(r"\\?\c:\Users\Jael\My Folder\report.html").unwrap();
+        assert_eq!(
+            verbatim,
+            ParsedOpenTarget::LocalPath {
+                path: PathBuf::from(r"C:\Users\Jael\My Folder\report.html"),
+                query: None,
+                fragment: None,
+            }
+        );
+        let fwd = parse_open_target("c:/src//Agy/test/index.html").unwrap();
+        assert_eq!(
+            fwd,
+            ParsedOpenTarget::LocalPath {
+                path: PathBuf::from(r"C:\src\Agy\test\index.html"),
+                query: None,
+                fragment: None,
+            }
+        );
+
+        // HTTP/HTTPS passthrough
+        let https = parse_open_target("https://example.com/docs?q=1").unwrap();
+        assert_eq!(
+            https,
+            ParsedOpenTarget::HttpUrl("https://example.com/docs?q=1".into())
+        );
+
+        // Reject null bytes, remote UNC/SMB hosts (including mixed-slash %5C bypasses), dangerous schemes, quotes, and relative paths
+        for bad in [
+            "",
+            "   ",
+            "file:///C:/foo%00bar.html",
+            "file://evil.example.com/share/payload.exe",
+            "file:///%5Cevil-server/share/a.html",
+            "file:///%5C%5C%3F%5CUNC%5Cevil/share/a.html",
+            "file:////evil-server/share/a.html",
+            r"file:///\/evil-server/share/a.html",
+            r"/\evil-server/share/a.html",
+            r"\\evil-server\share\file.html",
+            r"\\?\UNC\evil-server\share\file.html",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "vbscript:msgbox(1)",
+            "C:\\foo\\bad\"quote.txt",
+            "C:\\foo\nbar.txt",
+            "relative/path/file.html",
+        ] {
+            assert!(
+                parse_open_target(bad).is_err(),
+                "Expected parse_open_target to reject '{bad}'"
+            );
+        }
+        #[cfg(target_os = "windows")]
+        assert!(
+            parse_open_target("file:///etc/passwd").is_err(),
+            "Non-drive Unix file:// paths must be rejected on Windows"
+        );
+    }
+
+    #[test]
+    fn classifies_local_open_modes_and_parses_windows_browser_registry() {
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\report.html"), false, None).unwrap(),
+            LocalOpenMode::Browser
+        );
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\INDEX.HTM"), false, None).unwrap(),
+            LocalOpenMode::Browser
+        );
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\report.html"), false, Some("explorer"))
+                .unwrap(),
+            LocalOpenMode::ExplorerSelect
+        );
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\sprite.png"), false, None).unwrap(),
+            LocalOpenMode::ExplorerSelect
+        );
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\manifest.json"), false, None).unwrap(),
+            LocalOpenMode::ExplorerSelect
+        );
+        // Web-safe extensions allowed for explicit action="browser"
+        for safe in [
+            r"C:\out\preview.svg",
+            r"C:\out\doc.pdf",
+            r"C:\out\shot.png",
+            r"C:\out\pic.jpeg",
+            r"C:\out\log.txt",
+            r"C:\out\data.json",
+        ] {
+            assert_eq!(
+                classify_local_open_mode(Path::new(safe), false, Some("browser")).unwrap(),
+                LocalOpenMode::Browser
+            );
+        }
+        // Executable/script formats rejected for action="browser" (still safely highlight in Explorer when action=None)
+        for dangerous in [
+            r"C:\out\tool.exe",
+            r"C:\out\run.bat",
+            r"C:\out\run.cmd",
+            r"C:\out\script.ps1",
+            r"C:\out\setup.msi",
+        ] {
+            assert!(
+                classify_local_open_mode(Path::new(dangerous), false, Some("browser")).is_err(),
+                "Expected browser action to reject executable '{dangerous}'"
+            );
+            assert_eq!(
+                classify_local_open_mode(Path::new(dangerous), false, None).unwrap(),
+                LocalOpenMode::ExplorerSelect
+            );
+        }
+
+        // DOM open_local_path gate rejects HttpUrl and enforces 400ms per-tab cooldown
+        assert!(is_dom_open_local_path_allowed("file:///C:/out/report.html"));
+        assert!(!is_dom_open_local_path_allowed("https://example.com/"));
+        assert!(!is_dom_open_local_path_allowed("file:///%5Cevil-server/share/a.html"));
+        let mut core = CoreState::new(HostConfig::default());
+        assert!(core.allow_dom_open_local_path("gemini-1", 10_000));
+        assert!(!core.allow_dom_open_local_path("gemini-1", 10_150));
+        assert!(core.allow_dom_open_local_path("colab-1", 10_150));
+        assert!(core.allow_dom_open_local_path("gemini-1", 10_400));
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\batch_dir"), true, None).unwrap(),
+            LocalOpenMode::ExplorerOpen
+        );
+        assert_eq!(
+            classify_local_open_mode(Path::new(r"C:\out\batch_dir"), true, Some("explorer"))
+                .unwrap(),
+            LocalOpenMode::ExplorerOpen
+        );
+        assert!(
+            classify_local_open_mode(Path::new(r"C:\out\a.txt"), false, Some("shell")).is_err()
+        );
+
+        // Localized Windows reg.exe outputs (PT-BR `(padrão)` and EN `(Default)` and `ProgId`)
+        let reg_progid = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice\r\n    ProgId    REG_SZ    ChromeHTML\r\n";
+        assert_eq!(
+            parse_reg_query_value(reg_progid).as_deref(),
+            Some("ChromeHTML")
+        );
+
+        let reg_cmd_pt = "\r\nHKEY_CLASSES_ROOT\\ChromeHTML\\shell\\open\\command\r\n    (padrão)    REG_SZ    \"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --single-argument %1\r\n";
+        let tpl = parse_reg_query_value(reg_cmd_pt).expect("pt-br reg value");
+        assert_eq!(
+            parse_browser_exe_from_registry_command(&tpl).as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+
+        let reg_cmd_ff = r#""C:\Program Files\Mozilla Firefox\firefox.exe" -osint -url "%1""#;
+        assert_eq!(
+            parse_browser_exe_from_registry_command(reg_cmd_ff).as_deref(),
+            Some(r"C:\Program Files\Mozilla Firefox\firefox.exe")
+        );
+
+        let reg_cmd_unquoted = r#"C:\Custom Browser\vivaldi.exe --new-tab %1"#;
+        assert_eq!(
+            parse_browser_exe_from_registry_command(reg_cmd_unquoted).as_deref(),
+            Some(r"C:\Custom Browser\vivaldi.exe")
         );
     }
 }

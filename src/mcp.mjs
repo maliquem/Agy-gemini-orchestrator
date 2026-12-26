@@ -22,13 +22,18 @@ import {
   removeRepoBrainNote,
 } from './repo_brain.mjs';
 import {
+  createManagedWorktree,
   getGitSnapshot,
+  inspectWorktreeMergeStatus,
   listAllowedReposInfo,
   listRepoFiles,
   readRepoFile,
   readRepoSlices,
+  removeManagedWorktree,
   resolveAllowedRepo,
+  sanitizeWorktreeSlug,
   searchRepoCode,
+  validateGitRefName,
 } from './workspace.mjs';
 
 export const SERVER_INFO = Object.freeze({
@@ -38,7 +43,7 @@ export const SERVER_INFO = Object.freeze({
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 export const MAX_JSON_POLL_WAIT_SEC = 25;
-export const MAX_SSE_POLL_WAIT_SEC = 45;
+export const MAX_SSE_POLL_WAIT_SEC = 150;
 
 export const TOOLS = [
   {
@@ -191,19 +196,70 @@ export const TOOLS = [
           type: 'boolean',
           description: 'Automatically enforce post-session Evidence Gate (tests after last edit + agy-vision + multimodal visual inspection for visual/L10N profiles) before yielding awaiting_review.',
         },
+        use_worktree: {
+          type: 'boolean',
+          description: 'Create an isolated managed git worktree for this cycle so multiple cycles can execute concurrently on the same repository without locking each other (never auto-deleted before approval).',
+        },
+        worktree_group: {
+          type: 'string',
+          description: 'Optional group name for parallel worktree cycles (implicitly enables use_worktree=true).',
+        },
+        worktree_branch: {
+          type: 'string',
+          description: 'Optional branch name for the isolated git worktree.',
+        },
       },
       required: ['title', 'repo', 'plan'],
     },
   },
   {
-    name: 'poll_cycle',
+    name: 'start_cycles_batch',
     description:
-      'Waits up to wait_seconds (max 45s) for an active execution round and returns current status, live steps, and (when complete) Neon/Helium’s summary plus git diff ready for Carbon’s review.',
+      'Launches 1 to 8 independent Carbon Loop cycles in parallel against isolated managed git worktrees of the same repository (sharing build caches via SCCACHE_DIR/CARGO_TARGET_DIR when applicable). Worktrees are preserved for verification and review and expose merge/conflict status via poll_cycle.',
     inputSchema: {
       type: 'object',
       properties: {
-        cycle_id: { type: 'string', description: 'Cycle ID returned by start_cycle.' },
-        wait_seconds: { type: 'integer', description: 'Seconds to wait before returning (0-45, default 20/25).' },
+        repo: { type: 'string', description: 'Target repo name or full path from list_repos.' },
+        worktree_group: { type: 'string', description: 'Optional batch group identifier (auto-generated if omitted).' },
+        auto_start: { type: 'boolean', description: 'Start execution immediately for all batch cycles (default true).' },
+        tasks: {
+          type: 'array',
+          description: 'Array of 1..8 independent task specs to execute concurrently in isolated git worktrees.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              plan: { type: 'string' },
+              acceptance_criteria: { type: 'array', items: { type: 'string' } },
+              executor: { type: 'string' },
+              effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh'] },
+              model_reason: { type: 'string' },
+              max_iterations: { type: 'integer' },
+              carbon_notes: { type: 'string' },
+              run_analise: { type: 'boolean' },
+              verification_profile: { type: 'string', enum: [...VALID_VERIFICATION_PROFILES] },
+              visual_targets: { type: 'array', items: { type: 'string' } },
+              immutable_files: { type: 'array', items: { type: 'string' } },
+              context_files: { type: 'array', items: { type: 'string' } },
+              enforce_evidence_gate: { type: 'boolean' },
+              branch_name: { type: 'string' },
+            },
+            required: ['title', 'plan'],
+          },
+        },
+      },
+      required: ['repo', 'tasks'],
+    },
+  },
+  {
+    name: 'poll_cycle',
+    description:
+      'Waits up to wait_seconds (max 150s over SSE, 25s over JSON) for an active execution round and returns current status, live steps, worktree merge/conflict status (if applicable), and (when complete) Neon/Helium’s summary plus git diff ready for Carbon’s review.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cycle_id: { type: 'string', description: 'Cycle ID returned by start_cycle or start_cycles_batch.' },
+        wait_seconds: { type: 'integer', description: 'Seconds to wait before returning (0-150 on SSE / 0-25 on JSON, default 90 on SSE / 25 on JSON).' },
         since_step: { type: 'integer', description: 'Optional 0-based slice start (pass previous total_steps to receive only new steps).' },
         response_offset: { type: 'integer', description: 'Optional character offset for latest_round.response pagination.' },
         response_max_chars: { type: 'integer', description: 'Optional maximum characters of latest_round.response to return.' },
@@ -249,12 +305,13 @@ export const TOOLS = [
   },
   {
     name: 'list_cycles',
-    description: 'Lists recent Carbon Loop cycles with their plans, statuses, and latest Carbon reviews.',
+    description: 'Lists recent Carbon Loop cycles with their plans, statuses, worktree info, and latest Carbon reviews.',
     inputSchema: {
       type: 'object',
       properties: {
         limit: { type: 'integer', description: 'Number of cycles to return (default 10, max 30).' },
         cycle_id: { type: 'string', description: 'Optional single cycle_id to return full details for.' },
+        worktree_group: { type: 'string', description: 'Optional filter for cycles belonging to a parallel worktree group.' },
         response_offset: { type: 'integer', description: 'Optional character offset for round responses when cycle_id is provided.' },
         response_max_chars: { type: 'integer', description: 'Optional max characters for round responses when cycle_id is provided.' },
       },
@@ -506,6 +563,7 @@ export function summarizeCycleForPoll(
     blockedStreak = 0,
     acceptsSse = false,
     buildQueue = undefined,
+    worktreeStatus = null,
     sinceStep = undefined,
     responseOffset = undefined,
     responseMaxChars = undefined,
@@ -518,7 +576,7 @@ export function summarizeCycleForPoll(
   const consecutiveBlocked = queueBlocked ? Math.max(0, Number(blockedStreak) || 0) : 0;
 
   let nextAction = running
-    ? `Execution still running. Call poll_cycle again (wait_seconds=${acceptsSse ? 20 : MAX_JSON_POLL_WAIT_SEC}) until status becomes "awaiting_review".`
+    ? `Execution still running. Call poll_cycle again (wait_seconds=${acceptsSse ? 90 : MAX_JSON_POLL_WAIT_SEC}) until status becomes "awaiting_review".`
     : cycle.status === 'awaiting_review'
       ? 'Review the executor response and git diff below, then call submit_review(verdict="approved"|"changes_requested", summary=..., feedback=...).'
       : cycle.status === 'approved'
@@ -544,6 +602,16 @@ export function summarizeCycleForPoll(
     cycle_id: cycle.id,
     title: cycle.title,
     repo: cycle.repoName,
+    ...(cycle.worktreePath
+      ? {
+          worktree_path: cycle.worktreePath,
+          worktree_branch: cycle.worktreeBranch || null,
+          worktree_group: cycle.worktreeGroup || null,
+          ...(worktreeStatus || latest?.worktreeStatus
+            ? { worktree_status: worktreeStatus || latest?.worktreeStatus }
+            : {}),
+        }
+      : {}),
     status: cycle.status,
     running,
     iteration: cycle.iteration,
@@ -771,7 +839,7 @@ export function createMcpDispatcher({
             return errText('start_cycle is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
           }
           const liveDefaults = resolveLiveCycleDefaults(config);
-          const repo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
+          const baseRepo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
           const title = String(args.title || '').trim();
           if (!title) return errText('title is required.');
           const plan = String(args.plan || '').trim();
@@ -795,8 +863,20 @@ export function createMcpDispatcher({
             Math.min(5, Number(args.max_iterations ?? liveDefaults.maxIterations) || liveDefaults.maxIterations),
           );
 
+          const requestedWtGroup = String(args.worktree_group || '').trim();
+          const wantWorktree = Boolean(args.use_worktree) || Boolean(requestedWtGroup);
+          let wtInfo = null;
+          if (wantWorktree) {
+            wtInfo = await createManagedWorktree(baseRepo, {
+              dataDir: store?.dataDir,
+              worktreeGroup: requestedWtGroup,
+              branchName: args.worktree_branch || '',
+            });
+          }
+          const targetRepo = wtInfo ? wtInfo.worktreePath : baseRepo;
+
           if (args.auto_start !== false) {
-            const busyOwner = executor.getRepoLockOwner(repo);
+            const busyOwner = executor.getRepoLockOwner(baseRepo, wtInfo?.worktreePath || '');
             if (busyOwner) {
               return errText(`Repository is busy with active cycle ${busyOwner}.`);
             }
@@ -816,8 +896,8 @@ export function createMcpDispatcher({
           const requestedVerificationProfile = args.verification_profile || 'auto';
           let verificationProfile = resolveVerificationProfile({
             verificationProfile: requestedVerificationProfile,
-            repo,
-            repoName: path.basename(repo),
+            repo: targetRepo,
+            repoName: path.basename(baseRepo),
             title,
             plan,
             acceptanceCriteria: args.acceptance_criteria,
@@ -836,7 +916,11 @@ export function createMcpDispatcher({
               : Boolean(args.enforce_evidence_gate);
           const cycle = store.createCycle({
             title,
-            repo,
+            repo: targetRepo,
+            baseRepo,
+            worktreePath: wtInfo?.worktreePath || '',
+            worktreeBranch: wtInfo?.branchName || '',
+            worktreeGroup: wtInfo?.worktreeGroup || '',
             plan,
             acceptanceCriteria: args.acceptance_criteria,
             executorModel,
@@ -866,10 +950,182 @@ export function createMcpDispatcher({
             enforce_evidence_gate: enforceEvidenceGate,
             auto_analise: autoAnalise,
             max_iterations: maxIterations,
+            ...(wtInfo
+              ? {
+                  worktree_path: wtInfo.worktreePath,
+                  worktree_branch: wtInfo.branchName,
+                  worktree_group: wtInfo.worktreeGroup,
+                }
+              : {}),
             started: launch.started,
             next_action: launch.started
-              ? 'Call poll_cycle(cycle_id, wait_seconds=20) to track Neon/Helium execution.'
+              ? 'Call poll_cycle(cycle_id, wait_seconds=90) to track Neon/Helium execution.'
               : 'Cycle saved as planned.',
+          });
+        }
+
+        case 'start_cycles_batch': {
+          if (readOnly) {
+            return errText('start_cycles_batch is only available on the running HTTP server (`node src/cli.mjs serve`), not in local stdio inspection mode.');
+          }
+          const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+          if (tasks.length === 0) return errText('tasks must be a non-empty array of 1..8 items.');
+          if (tasks.length > 8) return errText(`Too many batch tasks (${tasks.length}); maximum is 8.`);
+          const liveDefaults = resolveLiveCycleDefaults(config);
+          const baseRepo = resolveAllowedRepo(args.repo, resolveLiveAllowedRepos(config));
+          const groupId = String(args.worktree_group || `wtg_${Date.now().toString(36)}`).trim();
+          const autoStart = args.auto_start !== false;
+
+          // Pre-validate all task payloads, model routing, and explicit branch names before creating any worktree
+          const validatedTasks = [];
+          const seenBranches = new Set();
+          for (let i = 0; i < tasks.length; i++) {
+            const t = tasks[i];
+            if (!t || typeof t !== 'object') return errText(`tasks[${i}] must be an object.`);
+            const title = String(t.title || '').trim();
+            if (!title) return errText(`tasks[${i}].title is required.`);
+            const plan = String(t.plan || '').trim();
+            if (!plan) return errText(`tasks[${i}].plan is required.`);
+            const explicitBranch = String(t.branch_name || '').trim();
+            if (explicitBranch) {
+              validateGitRefName(explicitBranch, 'branchName');
+              const bKey = explicitBranch.toLowerCase();
+              if (seenBranches.has(bKey)) {
+                return errText(`Duplicate branch_name "${explicitBranch}" in start_cycles_batch.`);
+              }
+              seenBranches.add(bKey);
+            }
+            const effectiveExecArg = t.executor || liveDefaults.defaultExecutor || 'auto';
+            const autoRouted =
+              !t.effort && ['auto', 'model-router', 'router'].includes(String(effectiveExecArg).trim().toLowerCase())
+                ? classifyCycleWithModelRouter({ title, plan })
+                : null;
+            const executorModel = autoRouted
+              ? autoRouted.modelId
+              : resolveCycleExecutorModel({
+                  executor: t.executor,
+                  effort: t.effort || '',
+                  defaultExecutor: liveDefaults.defaultExecutor,
+                  title,
+                  plan,
+                });
+            validatedTasks.push({ t, title, plan, explicitBranch, autoRouted, executorModel });
+          }
+
+          // Create worktrees sequentially to avoid .git admin index lock races; roll back cleanly on mid-batch failure
+          const prepared = [];
+          const createdWorktrees = [];
+          try {
+            for (const item of validatedTasks) {
+              const { t, title, plan, explicitBranch, autoRouted, executorModel } = item;
+              const maxIterations = Math.max(
+                1,
+                Math.min(5, Number(t.max_iterations ?? liveDefaults.maxIterations) || liveDefaults.maxIterations),
+              );
+              const wtInfo = await createManagedWorktree(baseRepo, {
+                dataDir: store?.dataDir,
+                worktreeGroup: groupId,
+                branchName: explicitBranch,
+              });
+              createdWorktrees.push(wtInfo);
+              const modelReason =
+                String(t.model_reason || '').trim() ||
+                (autoRouted?.reasons?.length ? `model-router: ${autoRouted.reasons.join('; ')}` : '');
+              const combinedNotes = [
+                modelReason ? `Model choice (${executorModel}): ${modelReason}` : '',
+                String(t.carbon_notes || '').trim(),
+              ]
+                .filter(Boolean)
+                .join('\n');
+              const autoAnalise = t.run_analise === undefined ? liveDefaults.autoAnalise : Boolean(t.run_analise);
+              const requestedVerificationProfile = t.verification_profile || 'auto';
+              let verificationProfile = resolveVerificationProfile({
+                verificationProfile: requestedVerificationProfile,
+                repo: wtInfo.worktreePath,
+                repoName: path.basename(baseRepo),
+                title,
+                plan,
+                acceptanceCriteria: t.acceptance_criteria,
+              });
+              if (
+                !liveDefaults.enableVisualQaLoop &&
+                String(requestedVerificationProfile).trim().toLowerCase() === 'auto' &&
+                verificationProfile !== 'headless_core'
+              ) {
+                verificationProfile = 'headless_core';
+              }
+              const promptProfile = resolvePromptProfile(executorModel, { title, plan }).mode;
+              const enforceEvidenceGate =
+                t.enforce_evidence_gate === undefined
+                  ? liveDefaults.autoEvidenceGate
+                  : Boolean(t.enforce_evidence_gate);
+              const cycle = store.createCycle({
+                title,
+                repo: wtInfo.worktreePath,
+                baseRepo,
+                worktreePath: wtInfo.worktreePath,
+                worktreeBranch: wtInfo.branchName,
+                worktreeGroup: wtInfo.worktreeGroup,
+                plan,
+                acceptanceCriteria: t.acceptance_criteria,
+                executorModel,
+                maxIterations,
+                carbonNotes: combinedNotes,
+                autoAnalise,
+                verificationProfile,
+                requestedVerificationProfile,
+                promptProfile,
+                visualTargets: t.visual_targets,
+                immutableFiles: t.immutable_files,
+                contextFiles: t.context_files,
+                enforceEvidenceGate,
+              });
+              prepared.push({ cycle, wtInfo, executorModel, verificationProfile, promptProfile });
+            }
+          } catch (batchErr) {
+            for (const { cycle } of prepared) {
+              try {
+                store.deleteCycleById?.(cycle.id);
+              } catch {
+                // best-effort rollback
+              }
+            }
+            for (const wt of createdWorktrees) {
+              await removeManagedWorktree(baseRepo, wt.worktreePath, wt.branchName, { dataDir: store?.dataDir }).catch(
+                () => {},
+              );
+            }
+            throw batchErr;
+          }
+
+          const results = prepared.map(({ cycle, wtInfo, executorModel, verificationProfile, promptProfile }) => {
+            let launch = { started: false };
+            if (autoStart) {
+              launch = executor.startImplementation(cycle.id);
+            }
+            return {
+              cycle_id: cycle.id,
+              title: cycle.title,
+              status: store.getCycle(cycle.id).status,
+              executor_model: executorModel,
+              verification_profile: verificationProfile,
+              prompt_profile: promptProfile,
+              worktree_path: wtInfo.worktreePath,
+              worktree_branch: wtInfo.branchName,
+              worktree_group: wtInfo.worktreeGroup,
+              started: launch.started,
+            };
+          });
+
+          return okJson({
+            ok: true,
+            worktree_group: results[0]?.worktree_group || groupId,
+            repo: path.basename(baseRepo),
+            count: results.length,
+            cycles: results,
+            next_action: autoStart
+              ? 'All worktree cycles launched in parallel. Call poll_cycle(cycle_id, wait_seconds=90) to monitor completion and inspect worktree_status before merging.'
+              : 'All worktree cycles created as planned.',
           });
         }
 
@@ -888,13 +1144,29 @@ export function createMcpDispatcher({
             const running = existing.status === 'executing';
             const buildQueue = readBuildQueueSnapshot();
             const blockedStreak = updateBlockedStreak(existing, running, buildQueue);
-            return okJson(summarizeCycleForPoll(existing, running, { blockedStreak, acceptsSse, buildQueue, ...pollSliceOpts }));
+            const worktreeStatus =
+              !running && existing.worktreePath
+                ? await inspectWorktreeMergeStatus(
+                    existing.baseRepo || existing.repo,
+                    existing.worktreePath,
+                    existing.worktreeBranch || '',
+                  ).catch(() => null)
+                : null;
+            return okJson(
+              summarizeCycleForPoll(existing, running, {
+                blockedStreak,
+                acceptsSse,
+                buildQueue,
+                worktreeStatus,
+                ...pollSliceOpts,
+              }),
+            );
           }
           const maxWaitSeconds = acceptsSse ? MAX_SSE_POLL_WAIT_SEC : MAX_JSON_POLL_WAIT_SEC;
-          const rawWait = args.wait_seconds === undefined ? (acceptsSse ? 20 : MAX_JSON_POLL_WAIT_SEC) : Number(args.wait_seconds);
+          const rawWait = args.wait_seconds === undefined ? (acceptsSse ? 90 : MAX_JSON_POLL_WAIT_SEC) : Number(args.wait_seconds);
           const waitSec = Number.isFinite(rawWait)
             ? Math.max(0, Math.min(maxWaitSeconds, rawWait))
-            : Math.min(20, maxWaitSeconds);
+            : Math.min(90, maxWaitSeconds);
           const updated = await executor.waitForCycle(cycleId, waitSec, {
             maxWaitSeconds,
             signal: rpcCtx?.signal || null,
@@ -912,7 +1184,23 @@ export function createMcpDispatcher({
           }
           const buildQueue = readBuildQueueSnapshot();
           const blockedStreak = updateBlockedStreak(updated, running, buildQueue);
-          return okJson(summarizeCycleForPoll(updated, running, { blockedStreak, acceptsSse, buildQueue, ...pollSliceOpts }));
+          const worktreeStatus =
+            !running && updated.worktreePath
+              ? await inspectWorktreeMergeStatus(
+                  updated.baseRepo || updated.repo,
+                  updated.worktreePath,
+                  updated.worktreeBranch || '',
+                ).catch(() => null)
+              : null;
+          return okJson(
+            summarizeCycleForPoll(updated, running, {
+              blockedStreak,
+              acceptsSse,
+              buildQueue,
+              worktreeStatus,
+              ...pollSliceOpts,
+            }),
+          );
         }
 
         case 'submit_review': {
@@ -935,7 +1223,7 @@ export function createMcpDispatcher({
           if (normVerdict === 'changes_requested') {
             try {
               recordCycleLessonsInRepoBrain({
-                repo: updated.repo,
+                repo: updated.baseRepo || updated.repo,
                 cycleId,
                 review: {
                   verdict: normVerdict,
@@ -1014,23 +1302,41 @@ export function createMcpDispatcher({
               }),
             });
           }
-          const cycles = store.listCycles(args.limit || 10, { fresh: readOnly }).map((c) => {
-            const latest = c.rounds[c.rounds.length - 1] || null;
-            return {
-              cycle_id: c.id,
-              title: c.title,
-              repo: c.repoName,
-              status: c.status,
-              executor_model: c.executorModel,
-              verification_profile: c.verificationProfile || null,
-              prompt_profile: c.promptProfile || null,
-              iteration: `${c.iteration}/${c.maxIterations}`,
-              plan_preview: c.plan.slice(0, 260),
-              latest_verification: latest?.verification || null,
-              latest_review: latest?.review || null,
-              updated_at: c.updatedAt,
-            };
-          });
+          const wtGroupFilter = String(args.worktree_group || '').trim();
+          const wtGroupSlug = wtGroupFilter ? sanitizeWorktreeSlug(wtGroupFilter, '') : '';
+          const requestedLimit = Math.max(1, Math.min(30, Number(args.limit) || 10));
+          const allCycles = store.listCycles(wtGroupFilter ? Number.MAX_SAFE_INTEGER : requestedLimit, { fresh: readOnly });
+          const filteredCycles = wtGroupFilter
+            ? allCycles.filter((c) => {
+                const g = String(c.worktreeGroup || '').trim();
+                if (!g) return false;
+                return g === wtGroupFilter || (wtGroupSlug && sanitizeWorktreeSlug(g, '') === wtGroupSlug);
+              })
+            : allCycles;
+          const cycles = filteredCycles.slice(0, requestedLimit).map((c) => {
+              const latest = c.rounds[c.rounds.length - 1] || null;
+              return {
+                cycle_id: c.id,
+                title: c.title,
+                repo: c.repoName,
+                ...(c.worktreePath
+                  ? {
+                      worktree_path: c.worktreePath,
+                      worktree_branch: c.worktreeBranch || null,
+                      worktree_group: c.worktreeGroup || null,
+                    }
+                  : {}),
+                status: c.status,
+                executor_model: c.executorModel,
+                verification_profile: c.verificationProfile || null,
+                prompt_profile: c.promptProfile || null,
+                iteration: `${c.iteration}/${c.maxIterations}`,
+                plan_preview: c.plan.slice(0, 260),
+                latest_verification: latest?.verification || null,
+                latest_review: latest?.review || null,
+                updated_at: c.updatedAt,
+              };
+            });
           return okJson({ count: cycles.length, cycles });
         }
 

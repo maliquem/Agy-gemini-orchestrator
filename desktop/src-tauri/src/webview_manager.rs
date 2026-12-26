@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl};
 use url::Url;
 
-pub const TOP_BAR_HEIGHT: f64 = 48.0;
+pub const TOP_BAR_HEIGHT: f64 = 70.0;
 pub const DEFAULT_DOCK_WIDTH: f64 = 388.0;
 pub const MIN_DOCK_WIDTH: f64 = 320.0;
 pub const MAX_DOCK_WIDTH: f64 = 520.0;
@@ -399,6 +399,182 @@ pub fn build_child_hotkey_relay_script() -> &'static str {
 })();"#
 }
 
+/// Decision returned by [`classify_new_window_request`] for WebView2 `window.open` / `target="_blank"` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWindowDecision {
+    /// Allow WebView2 to open a native child popup sharing the exact same profile/cookies and live `window.opener`.
+    AllowNativePopup,
+    /// Intercept and route through AGY Desktop's smart opener (default browser or Windows Explorer), denying the popup.
+    OpenExternally,
+    /// Deny completely (unsafe/unsupported schemes such as `javascript:`, `data:`, etc.).
+    Deny,
+}
+
+/// Decision returned by [`classify_navigation_request`] for top-level child WebView navigations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationDecision {
+    /// Permit the child WebView to navigate in place.
+    AllowInWebview,
+    /// Route through AGY Desktop's smart opener and cancel in-webview navigation.
+    OpenExternallyAndCancel,
+    /// Block navigation without launching anything externally.
+    Cancel,
+}
+
+fn host_is_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Match regional Google ccTLD auth hosts such as `accounts.google.com.br`, `accounts.google.co.uk`, `accounts.google.de`.
+fn is_google_regional_host_prefix(host: &str, subdomain: &str) -> bool {
+    let prefix = format!("{subdomain}.google.");
+    let Some(rest) = host.strip_prefix(&prefix) else {
+        return false;
+    };
+    let is_two_ascii_letters = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase());
+    if is_two_ascii_letters(rest) {
+        return true;
+    }
+    if let Some(cc) = rest.strip_prefix("com.") {
+        return is_two_ascii_letters(cc);
+    }
+    if let Some(cc) = rest.strip_prefix("co.") {
+        return is_two_ascii_letters(cc);
+    }
+    false
+}
+
+/// Return true if `url` is a trusted Google Auth / Colab OAuth popup target that must stay inside WebView2
+/// so `window.opener.postMessage(...)` and shared WebView2 cookies work seamlessly (e.g. `drive.mount`).
+pub fn is_trusted_google_oauth_popup_url(kind: TabKind, url: &Url) -> bool {
+    if url.scheme().eq_ignore_ascii_case("about") {
+        // Google Colab and Google OAuth SDKs frequently call `window.open("", ...)` / `window.open("about:blank", ...)`
+        // synchronously on click and then redirect the popup to `accounts.google.com/o/oauth2/...`.
+        return url.as_str().eq_ignore_ascii_case("about:blank")
+            && matches!(kind, TabKind::Colab | TabKind::Gemini | TabKind::AgyRemote);
+    }
+    if url.scheme() != "https" {
+        return false;
+    }
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+
+    if host_is_or_subdomain(&host, "accounts.google.com")
+        || is_google_regional_host_prefix(&host, "accounts")
+        || matches!(
+            host.as_str(),
+            "accounts.youtube.com"
+                | "myaccount.google.com"
+                | "consent.google.com"
+                | "gds.google.com"
+                | "oauth2.googleapis.com"
+        )
+    {
+        return true;
+    }
+
+    if host_is_or_subdomain(&host, "google.com") {
+        let path_lc = url.path().to_ascii_lowercase();
+        if path_lc.contains("/o/oauth2")
+            || path_lc.contains("/oauth2")
+            || path_lc.contains("/signin/oauth")
+            || path_lc.contains("/servicelogin")
+            || path_lc.contains("/accountchooser")
+        {
+            return true;
+        }
+    }
+
+    if kind == TabKind::Colab
+        && host != "googleusercontent.com"
+        && host_is_or_subdomain(&host, "googleusercontent.com")
+    {
+        return true;
+    }
+
+    if matches!(kind, TabKind::Colab | TabKind::Gemini | TabKind::AgyRemote) {
+        if host_is_or_subdomain(&host, "colab.research.google.com")
+            || host_is_or_subdomain(&host, "colab.google")
+            || host == "drive.google.com"
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Classify a `window.open` / `target="_blank"` request from a child WebView.
+pub fn classify_new_window_request(kind: TabKind, url: &Url) -> NewWindowDecision {
+    if is_trusted_google_oauth_popup_url(kind, url) {
+        return NewWindowDecision::AllowNativePopup;
+    }
+    match url.scheme() {
+        "file" | "https" | "http" => NewWindowDecision::OpenExternally,
+        _ => NewWindowDecision::Deny,
+    }
+}
+
+/// Return true if `url` belongs to Google/Colab/Gemini app or sign-in infrastructure allowed for in-webview navigation.
+pub fn is_in_app_google_navigation_host(url: &Url) -> bool {
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    host_is_or_subdomain(&host, "google.com")
+        || host_is_or_subdomain(&host, "googleusercontent.com")
+        || host_is_or_subdomain(&host, "gstatic.com")
+        || host_is_or_subdomain(&host, "googleapis.com")
+        || host_is_or_subdomain(&host, "youtube.com")
+        || host_is_or_subdomain(&host, "colab.google")
+        || host_is_or_subdomain(&host, "withgoogle.com")
+        || host == "g.co"
+        || is_google_regional_host_prefix(&host, "accounts")
+        || is_google_regional_host_prefix(&host, "www")
+}
+
+/// Classify a top-level navigation inside a child WebView.
+pub fn classify_navigation_request(kind: TabKind, url: &Url) -> NavigationDecision {
+    match url.scheme() {
+        "file" => {
+            if matches!(kind, TabKind::AgyToolkit | TabKind::PluginPanel) {
+                NavigationDecision::AllowInWebview
+            } else {
+                NavigationDecision::OpenExternallyAndCancel
+            }
+        }
+        "about" | "blob" | "data" => NavigationDecision::AllowInWebview,
+        "https" | "http" => {
+            if matches!(kind, TabKind::Gemini | TabKind::Colab) {
+                if is_in_app_google_navigation_host(url) {
+                    NavigationDecision::AllowInWebview
+                } else {
+                    NavigationDecision::OpenExternallyAndCancel
+                }
+            } else {
+                NavigationDecision::AllowInWebview
+            }
+        }
+        _ => NavigationDecision::Cancel,
+    }
+}
+
 /// Validate a Google Colab or Drive HTTPS URL strictly restricted to official Colab/Drive hosts.
 pub fn validate_colab_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
@@ -492,11 +668,29 @@ fn current_main_stage_bounds(app: &AppHandle, dock_width: f64) -> Result<StageBo
     Ok(current_main_dual_stage_bounds(app, dock_width, false, DEFAULT_SPLIT_RATIO)?.primary)
 }
 
+/// Static Trusted-Types-safe script notifying a visibility-aware child WebView (`toolkit-monitor`)
+/// whether it is currently shown on stage (`visible = true`) or parked off-screen (`visible = false`).
+/// Deduplicates repeated relayout calls via `window.__AGY_DESKTOP_VISIBLE__`.
+pub fn build_desktop_visibility_script(visible: bool) -> &'static str {
+    if visible {
+        "(function(){try{if(window.__AGY_DESKTOP_VISIBLE__===true)return;window.__AGY_DESKTOP_VISIBLE__=true;window.dispatchEvent(new CustomEvent('agy-desktop-visibility',{detail:{visible:true}}));}catch(_e){}})();"
+    } else {
+        "(function(){try{if(window.__AGY_DESKTOP_VISIBLE__===false)return;window.__AGY_DESKTOP_VISIBLE__=false;window.dispatchEvent(new CustomEvent('agy-desktop-visibility',{detail:{visible:false}}));}catch(_e){}})();"
+    }
+}
+
+fn is_visibility_aware_webview(label: &str) -> bool {
+    label == "toolkit-monitor"
+}
+
 /// Park a live child WebView off-screen at a non-zero viewport size so DOM observers stay live.
 pub fn park_webview(app: &AppHandle, label: &str) {
     if let Some(wv) = app.get_webview(label) {
         let _ = wv.set_position(LogicalPosition::new(PARK_POS_X, TOP_BAR_HEIGHT));
         let _ = wv.set_size(LogicalSize::new(PARK_SIZE_W, PARK_SIZE_H));
+        if is_visibility_aware_webview(label) {
+            let _ = wv.eval(build_desktop_visibility_script(false));
+        }
     }
 }
 
@@ -505,6 +699,9 @@ pub fn position_webview(app: &AppHandle, label: &str, bounds: StageBounds) {
     if let Some(wv) = app.get_webview(label) {
         let _ = wv.set_position(LogicalPosition::new(bounds.x, bounds.y));
         let _ = wv.set_size(LogicalSize::new(bounds.width, bounds.height));
+        if is_visibility_aware_webview(label) {
+            let _ = wv.eval(build_desktop_visibility_script(true));
+        }
     }
 }
 
@@ -744,6 +941,8 @@ pub fn open_or_focus_child_webview_in_bounds(
     if kind == TabKind::AgyToolkit {
         // AGY Toolkit renders `/monitor.html` inside a same-origin `<iframe id="tk-frame">`;
         // inject into all frames so Ctrl+K / Ctrl+\ / Ctrl+Shift+\ work while focused in the monitor.
+        // Do NOT bake boot-time `overlay_open` into initialization_script (a later reload would reset visibility);
+        // live visibility is pushed dynamically via eval on park/show transitions.
         builder = builder.initialization_script_for_all_frames(build_child_hotkey_relay_script());
     } else if matches!(
         kind,
@@ -767,6 +966,34 @@ pub fn open_or_focus_child_webview_in_bounds(
         }
     }
 
+    let new_win_kind = kind;
+    builder = builder.on_new_window(move |url, _features| {
+        match classify_new_window_request(new_win_kind, &url) {
+            NewWindowDecision::AllowNativePopup => tauri::webview::NewWindowResponse::Allow,
+            NewWindowDecision::OpenExternally => {
+                let target = url.to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = crate::open_local_or_external_target(&target, None);
+                });
+                tauri::webview::NewWindowResponse::Deny
+            }
+            NewWindowDecision::Deny => tauri::webview::NewWindowResponse::Deny,
+        }
+    });
+
+    let nav_kind = kind;
+    builder = builder.on_navigation(move |url| match classify_navigation_request(nav_kind, url) {
+        NavigationDecision::AllowInWebview => true,
+        NavigationDecision::OpenExternallyAndCancel => {
+            let target = url.to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = crate::open_local_or_external_target(&target, None);
+            });
+            false
+        }
+        NavigationDecision::Cancel => false,
+    });
+
     let (pos, size) = if overlay_open {
         (
             LogicalPosition::new(PARK_POS_X, TOP_BAR_HEIGHT),
@@ -782,6 +1009,12 @@ pub fn open_or_focus_child_webview_in_bounds(
     main_win
         .add_child(builder, pos, size)
         .map_err(|e| format!("Failed creating child WebView '{label}': {e}"))?;
+
+    if is_visibility_aware_webview(label) && overlay_open {
+        if let Some(wv) = app.get_webview(label) {
+            let _ = wv.eval(build_desktop_visibility_script(false));
+        }
+    }
 
     Ok(())
 }
@@ -1078,9 +1311,10 @@ mod tests {
         let b = compute_stage_bounds(1440.0, 900.0, 388.0);
         assert_eq!(b.dock_width, 388.0);
         assert_eq!(b.x, 388.0);
-        assert_eq!(b.y, 48.0);
+        assert_eq!(b.y, TOP_BAR_HEIGHT);
+        assert_eq!(b.y, 70.0);
         assert_eq!(b.width, 1052.0);
-        assert_eq!(b.height, 852.0);
+        assert_eq!(b.height, 830.0);
 
         // Extreme narrow/wide dock clamps cleanly
         let b_low = compute_stage_bounds(1366.0, 768.0, 100.0);
@@ -1237,5 +1471,168 @@ mod tests {
         assert!(!script.contains("outerHTML"));
         assert!(!script.contains("eval("));
         assert!(!script.contains("new Function"));
+    }
+
+    #[test]
+    fn builds_desktop_visibility_event_scripts_and_deduplicates_state() {
+        let show = build_desktop_visibility_script(true);
+        let hide = build_desktop_visibility_script(false);
+        assert!(show.contains("window.__AGY_DESKTOP_VISIBLE__===true"));
+        assert!(show.contains("agy-desktop-visibility"));
+        assert!(show.contains("detail:{visible:true}"));
+        assert!(hide.contains("window.__AGY_DESKTOP_VISIBLE__===false"));
+        assert!(hide.contains("agy-desktop-visibility"));
+        assert!(hide.contains("detail:{visible:false}"));
+        assert!(!show.contains("innerHTML"));
+        assert!(!hide.contains("eval("));
+        assert!(is_visibility_aware_webview("toolkit-monitor"));
+        assert!(!is_visibility_aware_webview("gemini-1"));
+    }
+
+    #[test]
+    fn classifies_colab_and_gemini_oauth_popups_and_external_links() {
+        let allow_colab_urls = [
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=colab",
+            "https://accounts.google.com.br/ServiceLogin?continue=https://colab.research.google.com/",
+            "https://accounts.youtube.com/accounts/SetSID?ssdc=1",
+            "https://colab.research.google.com/tun/m/auth",
+            "https://abc123.colab.googleusercontent.com/oauth",
+            "https://drive.google.com/picker",
+            "https://myaccount.google.com/permissions",
+            "https://consent.google.com/m?continue=https://colab.research.google.com/",
+            "https://gds.google.com/web/chip",
+            "https://oauth2.googleapis.com/tokeninfo",
+            "https://www.google.com/o/oauth2/auth",
+            "about:blank",
+        ];
+        for raw in allow_colab_urls {
+            let u = Url::parse(raw).unwrap();
+            assert_eq!(
+                classify_new_window_request(TabKind::Colab, &u),
+                NewWindowDecision::AllowNativePopup,
+                "Expected AllowNativePopup for Colab URL {raw}"
+            );
+        }
+
+        // Gemini also permits about:blank + Google OAuth popups, while *.googleusercontent.com is scoped to Colab
+        assert_eq!(
+            classify_new_window_request(TabKind::Gemini, &Url::parse("about:blank").unwrap()),
+            NewWindowDecision::AllowNativePopup
+        );
+        assert_eq!(
+            classify_new_window_request(
+                TabKind::Gemini,
+                &Url::parse("https://accounts.google.com/o/oauth2/auth").unwrap()
+            ),
+            NewWindowDecision::AllowNativePopup
+        );
+        assert_eq!(
+            classify_new_window_request(
+                TabKind::Gemini,
+                &Url::parse("https://lh3.googleusercontent.com/image").unwrap()
+            ),
+            NewWindowDecision::OpenExternally
+        );
+
+        // Non-Google tabs do NOT allow about:blank popups
+        assert_eq!(
+            classify_new_window_request(TabKind::AgyToolkit, &Url::parse("about:blank").unwrap()),
+            NewWindowDecision::Deny
+        );
+
+        // Unrelated external URLs and spoofed lookalike hosts route externally, never as native popups
+        let external_urls = [
+            "https://github.com/owner/repo",
+            "https://evil.example.com/o/oauth2/auth",
+            "https://accounts.google.com.evil.com/o/oauth2/auth",
+            "https://notgoogle.com/login",
+            "https://googleusercontent.com/bare-root",
+            "http://accounts.google.com/o/oauth2/auth",
+            "file:///C:/Users/Jael/report.html",
+            "file:///C:/Users/Jael/output.png",
+        ];
+        for raw in external_urls {
+            let u = Url::parse(raw).unwrap();
+            assert_eq!(
+                classify_new_window_request(TabKind::Colab, &u),
+                NewWindowDecision::OpenExternally,
+                "Expected OpenExternally for URL {raw}"
+            );
+            assert_eq!(
+                classify_new_window_request(TabKind::Gemini, &u),
+                NewWindowDecision::OpenExternally,
+                "Expected OpenExternally for Gemini URL {raw}"
+            );
+        }
+
+        // Dangerous schemes are strictly denied
+        for raw in ["javascript:alert(1)", "data:text/html,<script>alert(1)</script>"] {
+            let u = Url::parse(raw).unwrap();
+            assert_eq!(
+                classify_new_window_request(TabKind::Colab, &u),
+                NewWindowDecision::Deny
+            );
+            assert_eq!(
+                classify_new_window_request(TabKind::Gemini, &u),
+                NewWindowDecision::Deny
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_child_webview_navigations_for_file_and_external_urls() {
+        let file_html = Url::parse("file:///C:/src/demo/preview.html").unwrap();
+        assert_eq!(
+            classify_navigation_request(TabKind::Gemini, &file_html),
+            NavigationDecision::OpenExternallyAndCancel
+        );
+        assert_eq!(
+            classify_navigation_request(TabKind::Colab, &file_html),
+            NavigationDecision::OpenExternallyAndCancel
+        );
+        assert_eq!(
+            classify_navigation_request(TabKind::AgyToolkit, &file_html),
+            NavigationDecision::AllowInWebview
+        );
+        assert_eq!(
+            classify_navigation_request(TabKind::PluginPanel, &file_html),
+            NavigationDecision::AllowInWebview
+        );
+
+        // In-app Google navigation stays inside Gemini / Colab
+        for raw in [
+            "https://gemini.google.com/app/abc123",
+            "https://colab.research.google.com/drive/1abc",
+            "https://accounts.google.com/v3/signin",
+            "https://accounts.google.com.br/CheckCookie",
+            "https://abc.colab.googleusercontent.com/index.html",
+        ] {
+            let u = Url::parse(raw).unwrap();
+            assert_eq!(
+                classify_navigation_request(TabKind::Gemini, &u),
+                NavigationDecision::AllowInWebview
+            );
+            assert_eq!(
+                classify_navigation_request(TabKind::Colab, &u),
+                NavigationDecision::AllowInWebview
+            );
+        }
+
+        // Non-Google external URLs in Gemini/Colab open in system browser without navigating away
+        let ext = Url::parse("https://docs.rs/tauri/latest/tauri/").unwrap();
+        assert_eq!(
+            classify_navigation_request(TabKind::Gemini, &ext),
+            NavigationDecision::OpenExternallyAndCancel
+        );
+        assert_eq!(
+            classify_navigation_request(TabKind::Colab, &ext),
+            NavigationDecision::OpenExternallyAndCancel
+        );
+        // Spoofed domain rejected from in-app navigation
+        let spoof = Url::parse("https://accounts.google.com.evil.com/phish").unwrap();
+        assert_eq!(
+            classify_navigation_request(TabKind::Gemini, &spoof),
+            NavigationDecision::OpenExternallyAndCancel
+        );
     }
 }

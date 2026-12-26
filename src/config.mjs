@@ -1262,6 +1262,21 @@ export function loadConfig(overrides = {}) {
     parseBoolOption(fileCfg.nb3AutoWake) ??
     true;
   const projectMap = overrides.projectMap || null;
+  const agyEngineBin =
+    overrides.agyEngineBin !== undefined
+      ? overrides.agyEngineBin
+      : process.env.AGY_ENGINE_BIN ?? fileCfg.agyEngineBin ?? '';
+  const parsedContextPackTimeout = Number(overrides.contextPackTimeoutMs ?? fileCfg.contextPackTimeoutMs);
+  const contextPackTimeoutMs =
+    Number.isFinite(parsedContextPackTimeout) && parsedContextPackTimeout > 0
+      ? Math.trunc(parsedContextPackTimeout)
+      : 2000;
+  const parsedChildWakeGraceFast = Number(overrides.childWakeGraceFastMs ?? fileCfg.childWakeGraceFastMs);
+  const childWakeGraceFastMs =
+    Number.isFinite(parsedChildWakeGraceFast) && parsedChildWakeGraceFast > 0
+      ? Math.trunc(parsedChildWakeGraceFast)
+      : 200;
+  const evidenceChecks = Array.isArray(overrides.evidenceChecks) ? overrides.evidenceChecks : [];
 
   if (noAuth && (publicUrl || (host !== '127.0.0.1' && host !== 'localhost'))) {
     throw new Error('Refusing --no-auth when publicUrl is set or host is non-loopback.');
@@ -1329,6 +1344,10 @@ export function loadConfig(overrides = {}) {
     nb3LegacyDir,
     nb3AutoWake,
     projectMap,
+    agyEngineBin,
+    contextPackTimeoutMs,
+    childWakeGraceFastMs,
+    evidenceChecks,
   };
 }
 

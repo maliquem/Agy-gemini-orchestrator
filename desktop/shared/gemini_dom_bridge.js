@@ -4638,6 +4638,61 @@
     doc.addEventListener('change', onDecisionInteraction, true);
   }
 
+  const LOCAL_PATH_HREF_RE = /^(?:file:\/\/|(?:\\\\\?\\)?[A-Za-z]:[\\/])/i;
+
+  function extractLocalLinkHref(anchor) {
+    if (!anchor) return '';
+    const attrHref =
+      typeof anchor.getAttribute === 'function' ? String(anchor.getAttribute('href') || '').trim() : '';
+    if (attrHref && LOCAL_PATH_HREF_RE.test(attrHref)) return attrHref;
+    const propHref = String(anchor.href || '').trim();
+    if (propHref && LOCAL_PATH_HREF_RE.test(propHref)) return propHref;
+    return '';
+  }
+
+  function findClickedAnchor(ev) {
+    if (!ev) return null;
+    if (typeof ev.composedPath === 'function') {
+      try {
+        const path = ev.composedPath();
+        if (Array.isArray(path)) {
+          for (const node of path) {
+            if (node && node.nodeType === 1 && String(node.tagName || '').toUpperCase() === 'A') {
+              return node;
+            }
+          }
+        }
+      } catch {
+        // ignore composedPath errors in synthetic DOMs
+      }
+    }
+    const target = ev.target?.nodeType === 3 ? ev.target.parentElement : ev.target;
+    if (!target) return null;
+    if (String(target.tagName || '').toUpperCase() === 'A') return target;
+    return typeof target.closest === 'function' ? target.closest('a[href]') : null;
+  }
+
+  let localLinkClickHandler = null;
+
+  function bindLocalLinkInterceptor() {
+    const doc = getDoc();
+    if (!doc || typeof doc.addEventListener !== 'function') return;
+    const onLocalLinkClick = (ev) => {
+      if (!ev || ev.isTrusted === false) return;
+      if (typeof ev.button === 'number' && ev.button !== 0) return;
+      const anchor = findClickedAnchor(ev);
+      if (!anchor || anchor.closest?.(`#${HOST_ID}`)) return;
+      const localHref = extractLocalLinkHref(anchor);
+      if (!localHref) return;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+      emitToDesktop('open_local_path', { path: localHref });
+    };
+    localLinkClickHandler = onLocalLinkClick;
+    doc.addEventListener('click', onLocalLinkClick, true);
+  }
+
   function startHeartbeatTimer() {
     clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(sendHeartbeat, state.heartbeatMs);
@@ -4707,10 +4762,14 @@
         doc.removeEventListener('pointerdown', decisionInteractionHandler, true);
         doc.removeEventListener('change', decisionInteractionHandler, true);
       }
+      if (localLinkClickHandler) {
+        doc.removeEventListener('click', localLinkClickHandler, true);
+      }
     }
     domReadyHandler = null;
     typingHandler = null;
     decisionInteractionHandler = null;
+    localLinkClickHandler = null;
     state.pendingForceRecheck = false;
     state.pendingMentionBody = '';
     state.lastObservedBaseText = '';
@@ -4784,6 +4843,7 @@
       deepQuerySelectorAll,
       auditSelectors,
       normalizeDecisionCard,
+      extractLocalLinkHref,
     },
   };
 
@@ -4793,6 +4853,7 @@
   }
 
   bindTypingTrackers();
+  bindLocalLinkInterceptor();
   attachDomObserver();
   const doc = getDoc();
   if (doc && !doc.documentElement && typeof doc.addEventListener === 'function') {

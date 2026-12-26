@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1200,8 +1202,10 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
 
   const invoked = [];
   const postedBack = [];
+  const postedVis = [];
   let frameKeydown = null;
   let winMessage = null;
+  let winVisListener = null;
   let attachCalls = 0;
   const frameContentWindow = {
     addEventListener(ev, fn, cap) {
@@ -1211,7 +1215,11 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
       }
     },
     postMessage(msg, origin) {
-      postedBack.push(`${msg?.id}:${msg?.error?.code}:${origin}`);
+      if (msg?.type === 'agy-desktop-visibility') {
+        postedVis.push(`${msg.visible}:${origin}`);
+      } else if (msg?.jsonrpc === '2.0') {
+        postedBack.push(`${msg?.id}:${msg?.error?.code ?? msg?.result?.hostContext?.sseToken ?? 'ok'}:${origin}`);
+      }
     },
   };
   let loadHandler = null;
@@ -1222,6 +1230,7 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
   vm.runInNewContext(scriptMatch[1], {
     window: {
       location: { origin: 'http://127.0.0.1:4878' },
+      __AGY_DESKTOP_VISIBLE__: false,
       __TAURI_INTERNALS__: {
         invoke: (cmd, args) => {
           invoked.push(`${cmd}:${args?.action}`);
@@ -1230,9 +1239,11 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
       },
       addEventListener(ev, fn) {
         if (ev === 'message') winMessage = fn;
+        if (ev === 'agy-desktop-visibility') winVisListener = fn;
       },
     },
     document: { getElementById: () => frameEl },
+    encodeURIComponent,
     fetch: () => Promise.resolve({
       json: () => Promise.resolve({
         jsonrpc: '2.0',
@@ -1248,6 +1259,14 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
   // Second load event must NOT double-attach because __AGY_HOTKEY_RELAY_INSTALLED__ guards it
   loadHandler?.();
   assert.equal(attachCalls, 1);
+  // Initial visibility seeded from __AGY_DESKTOP_VISIBLE__=false and relayed on event changes
+  assert.equal(typeof winVisListener, 'function');
+  assert.equal(postedVis[0], 'false:http://127.0.0.1:4878');
+  winVisListener({ detail: { visible: true } });
+  winVisListener({ detail: { visible: false } });
+  assert.equal(postedVis.at(-2), 'true:http://127.0.0.1:4878');
+  assert.equal(postedVis.at(-1), 'false:http://127.0.0.1:4878');
+  assert.equal(frameContentWindow.__AGY_TOOLKIT_TOKEN__, '0123456789abcdef0123456789abcdef');
 
   const fire = (opts) => {
     let prevented = false;
@@ -1283,15 +1302,23 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
     'child_hotkey_event:swap_split',
   ]);
 
-  // Wrapper backfills reply.id = msg.id when /api/rpc immediately returns 403 with id: null
+  // ui/initialize returns sseToken + sseUrl in hostContext, and 403 backfills reply.id = msg.id
   assert.equal(typeof winMessage, 'function');
+  winMessage({
+    source: frameContentWindow,
+    origin: 'http://127.0.0.1:4878',
+    data: { jsonrpc: '2.0', id: 7, method: 'ui/initialize', params: { protocolVersion: '2026-01-26' } },
+  });
   winMessage({
     source: frameContentWindow,
     origin: 'http://127.0.0.1:4878',
     data: { jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'monitor_snapshot' } },
   });
   await new Promise((r) => setImmediate(r));
-  assert.deepEqual(postedBack, ['42:-32003:http://127.0.0.1:4878']);
+  assert.deepEqual(postedBack, [
+    '7:0123456789abcdef0123456789abcdef:http://127.0.0.1:4878',
+    '42:-32003:http://127.0.0.1:4878',
+  ]);
 
   // 2. rDockHd surfaces queuePaused state in #q-p pill class and tooltip, and app.js guards 'pu' in BUSY
   const appJsSrc = fs.readFileSync(path.resolve(__dirname, '..', 'desktop', 'ui', 'app.js'), 'utf8');
@@ -1306,4 +1333,398 @@ test('desktop UI & toolkit host: iframe hotkey relay, CSRF 403 id backfill, pu B
   ui.patch({ toolkit: { queueRunning: 1, queuePending: 0, queuePaused: false } });
   assert.equal(getEl('q-p').className, 'pill num q');
   assert.doesNotMatch(getEl('q-p').title, /\(pausada\)/);
+});
+
+test('toolkit_host_server.mjs: /api/events enforces timing-safe token+origin and pushes debounced dirty SSE events', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tk-sse-'));
+  const mockTkDir = path.join(tmp, 'mock-toolkit');
+  const watchCacheDir = path.join(tmp, 'cache');
+  const watchFilaDir = path.join(tmp, 'fila-created-after-boot');
+  const watchCfgDir = path.join(tmp, 'cfg');
+  fs.mkdirSync(path.join(mockTkDir, 'modules', 'dashboard', 'lib'), { recursive: true });
+  fs.mkdirSync(path.join(mockTkDir, 'modules', 'dashboard', 'ui'), { recursive: true });
+  fs.mkdirSync(watchCacheDir, { recursive: true });
+  // Intentionally do NOT create watchFilaDir before boot to test lazy watcher re-arming!
+  fs.mkdirSync(watchCfgDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(mockTkDir, 'modules', 'dashboard', 'lib', 'monitor.mjs'),
+    `export async function getDashboardSnapshot() { return { ok: true, modules: [] }; }
+export function setToggleState() { return {}; }
+export async function runDashboardAction() { return { ok: true }; }\n`,
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(mockTkDir, 'modules', 'dashboard', 'ui', 'monitor.html'),
+    '<!doctype html><html><head><title>Mock</title></head><body>ok</body></html>',
+    'utf8',
+  );
+
+  const hostScript = path.resolve(__dirname, '..', 'desktop', 'shared', 'toolkit_host_server.mjs');
+  const child = spawn(process.execPath, [hostScript, '--port', '0', '--toolkit-dir', mockTkDir], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      AGY_TOOLKIT_CACHE_DIR: watchCacheDir,
+      FILA_BUILD_DIR: watchFilaDir,
+      AGY_TOOLKIT_CONFIG_DIR: watchCfgDir,
+    },
+  });
+
+  try {
+    const baseUrl = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('toolkit_host_server did not start in 5s')), 5000);
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const m = buf.match(/http:\/\/127\.0\.0\.1:\d+/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[0]);
+        }
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`toolkit_host_server exited early (${code})`));
+      });
+    });
+
+    // Extract CSRF token from injected /monitor.html bootstrap script
+    const monResp = await fetch(`${baseUrl}/monitor.html`);
+    assert.equal(monResp.status, 200);
+    const monHtml = await monResp.text();
+    const tokMatch = monHtml.match(/window\.__AGY_TOOLKIT_TOKEN__="([0-9a-f]{32})"/);
+    assert.ok(tokMatch, 'monitor.html must receive injected __AGY_TOOLKIT_TOKEN__');
+    const token = tokMatch[1];
+
+    // 1) Missing token, invalid token, and cross-origin requests are rejected with 403
+    assert.equal((await fetch(`${baseUrl}/api/events`)).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/events?token=${'0'.repeat(32)}`)).status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/events?token=${token}`, { headers: { Origin: 'https://evil.example' } })).status,
+      403,
+    );
+
+    // 2) Valid token opens SSE stream and receives debounced dirty event upon fs write
+    const ac = new AbortController();
+    const sseResp = await fetch(`${baseUrl}/api/events?token=${token}`, {
+      headers: { Origin: baseUrl },
+      signal: ac.signal,
+    });
+    assert.equal(sseResp.status, 200);
+    assert.match(sseResp.headers.get('content-type') || '', /text\/event-stream/i);
+
+    const reader = sseResp.body.getReader();
+    const decoder = new TextDecoder();
+    let sseText = '';
+    const readUntil = async (predicate, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate(sseText)) return true;
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((r) => setTimeout(() => r({ timeout: true }), Math.max(20, deadline - Date.now()))),
+        ]);
+        if (chunk?.timeout) break;
+        if (chunk?.done) break;
+        sseText += decoder.decode(chunk.value, { stream: true });
+      }
+      return predicate(sseText);
+    };
+
+    assert.equal(await readUntil((t) => t.includes(': connected')), true);
+
+    // Mutate activity.jsonl inside watched cache dir -> should emit debounced event: dirty
+    fs.writeFileSync(path.join(watchCacheDir, 'activity.jsonl'), '{"title":"ping"}\n', 'utf8');
+    assert.equal(
+      await readUntil((t) => t.includes('event: dirty') && t.includes('"activity"')),
+      true,
+      `Expected debounced dirty SSE event, got: ${sseText}`,
+    );
+    ac.abort();
+
+    // 3) Lazy watcher re-arming: watchFilaDir did not exist at boot; create it now,
+    // reconnect /api/events (which invokes ensureStateWatchers()), write a queue file, and verify dirty event arrives.
+    fs.mkdirSync(watchFilaDir, { recursive: true });
+    const ac2 = new AbortController();
+    const sseResp2 = await fetch(`${baseUrl}/api/events?token=${token}`, {
+      headers: { Origin: baseUrl },
+      signal: ac2.signal,
+    });
+    assert.equal(sseResp2.status, 200);
+    const reader2 = sseResp2.body.getReader();
+    let sseText2 = '';
+    const readUntil2 = async (predicate, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate(sseText2)) return true;
+        const chunk = await Promise.race([
+          reader2.read(),
+          new Promise((r) => setTimeout(() => r({ timeout: true }), Math.max(20, deadline - Date.now()))),
+        ]);
+        if (chunk?.timeout || chunk?.done) break;
+        sseText2 += decoder.decode(chunk.value, { stream: true });
+      }
+      return predicate(sseText2);
+    };
+    assert.equal(await readUntil2((t) => t.includes(': connected')), true);
+    fs.writeFileSync(path.join(watchFilaDir, 'fila-state.json'), '{"running":1}\n', 'utf8');
+    assert.equal(
+      await readUntil2((t) => t.includes('event: dirty') && t.includes('"fila-build"')),
+      true,
+      `Expected lazily re-armed fila-build dirty SSE event, got: ${sseText2}`,
+    );
+    ac2.abort();
+
+    // 4) Static hardening guards: backpressure uses clientRes.destroy() & webview_manager.rs never bakes overlay_open into initialization_script
+    const hostSrc = fs.readFileSync(hostScript, 'utf8');
+    assert.match(hostSrc, /clientRes\.destroy\(\)/);
+    assert.match(hostSrc, /const ensureStateWatchers\s*=\s*\(\)\s*=>/);
+    const wvMgrSrc = fs.readFileSync(
+      path.resolve(__dirname, '..', 'desktop', 'src-tauri', 'src', 'webview_manager.rs'),
+      'utf8',
+    );
+    assert.doesNotMatch(wvMgrSrc, /initialization_script[^\n;]*build_desktop_visibility_script/);
+    assert.match(wvMgrSrc, /wv\.eval\(build_desktop_visibility_script\(false\)\)/);
+  } finally {
+    child.kill();
+    await new Promise((r) => child.once('exit', r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('desktop UI: 2-tier topbar structure, 70px total height, and Windows titlebar controls', async () => {
+  const htmlSrc = fs.readFileSync(path.resolve(__dirname, '..', 'desktop', 'ui', 'index.html'), 'utf8');
+  const cssSrc = fs.readFileSync(path.resolve(__dirname, '..', 'desktop', 'ui', 'styles.css'), 'utf8');
+
+  // Verify exact 2-tier header split & CSS tokens matching Rust TOP_BAR_HEIGHT = 70.0
+  assert.match(cssSrc, /--tb-top-h:36px/);
+  assert.match(cssSrc, /--tb-tabs-h:34px/);
+  assert.match(cssSrc, /--tb-h:calc\(var\(--tb-top-h\) \+ var\(--tb-tabs-h\)\)/);
+  assert.match(cssSrc, /\.tb-tabs\{flex:1 1 0;height:calc\(var\(--tb-tabs-h\) - 1px\)/);
+
+  const tbTopStart = htmlSrc.indexOf('id="tb-top"');
+  const tbTabsStart = htmlSrc.indexOf('id="tb-tabs"');
+  const headerEnd = htmlSrc.indexOf('</header>');
+  assert.ok(tbTopStart > 0 && tbTabsStart > tbTopStart && headerEnd > tbTabsStart);
+  const tbTopHtml = htmlSrc.slice(tbTopStart, tbTabsStart);
+  const tbTabsHtml = htmlSrc.slice(tbTabsStart, headerEnd);
+
+  // Row 1 holds command/app/status controls + Windows window controls
+  for (const needle of ['Antigravity', 'Remoto', 'Toolkit', 'Colab', 'Dividir', 'Ctrl+K', 'usage-capsule', 'b-drv', 'b-nb3', 'Plugins', 'Local 24/7', 'win-ctrls', 'b-wmin', 'b-wmax', 'b-wcls']) {
+    assert.ok(tbTopHtml.includes(needle), `#tb-top must include ${needle}`);
+  }
+  assert.equal(tbTopHtml.includes('id="tab-strip"'), false, '#tab-strip must NOT be inside #tb-top');
+  assert.equal(tbTopHtml.includes('id="gem-grp"'), false, '#gem-grp must NOT be inside #tb-top');
+  assert.equal(htmlSrc.includes('data-tauri-drag-region'), false, 'must NOT combine data-tauri-drag-region with JS window_* drag/maximize handlers');
+  assert.match(cssSrc, /\.mb-top\{align-items:flex-start;padding-top:calc\(var\(--tb-h\) \+ 6px\)\}/);
+  assert.match(APP_JS_SOURCE, /e\.preventDefault\(\);inv\('window_start_dragging'\)/);
+
+  // Row 2 holds dedicated Gemini button & open tabs strip
+  assert.ok(tbTabsHtml.includes('id="gem-grp"'), '#tb-tabs must include #gem-grp');
+  assert.ok(tbTabsHtml.includes('id="tab-strip"'), '#tb-tabs must include #tab-strip');
+  assert.ok(htmlSrc.includes('id="gp-repo-q"'), '#gem-pop must include searchable #gp-repo-q');
+  assert.ok(htmlSrc.includes('id="gp-repo-list"'), '#gem-pop must include scrollable #gp-repo-list');
+  assert.ok(htmlSrc.includes('id="dm-files"'), '#diff-modal must include #dm-files');
+
+  // Runtime window state sync & DEMO mocks
+  const listeners = new Map();
+  const { ui, getEl } = loadDesktopUi({
+    invokeImpl: async () => ({ ok: true }),
+    listenImpl: async (ev, fn) => {
+      listeners.set(ev, fn);
+      return () => {};
+    },
+  });
+  await ui.bindTauri();
+  assert.ok(listeners.has('agy:window-state'), 'bindTauri must subscribe to agy:window-state');
+  listeners.get('agy:window-state')({ payload: { maximized: true } });
+  assert.equal(ui.U.winMax, true);
+  assert.equal(getEl('b-wmax').getAttribute('aria-label'), 'Restaurar');
+  listeners.get('agy:window-state')({ payload: { maximized: false } });
+  assert.equal(ui.U.winMax, false);
+  assert.equal(getEl('b-wmax').getAttribute('aria-label'), 'Maximizar');
+
+  assert.equal(ui.DEMO.window_minimize().ok, true);
+  assert.equal(ui.DEMO.window_toggle_maximize(), true);
+  assert.equal(ui.DEMO.window_is_maximized(), true);
+  assert.equal(ui.DEMO.window_start_dragging().ok, true);
+  assert.equal(ui.DEMO.window_close().ok, true);
+
+  // oPop anchors directly below Row 2 (#tb-tabs, >= 70px)
+  getEl('gem-grp').getBoundingClientRect = () => ({ left: 12, top: 36, bottom: 66, width: 200, height: 30 });
+  await ui.oPop();
+  assert.equal(getEl('gem-pop').style.top, '70px');
+  assert.equal(getEl('gem-pop').style.left, '12px');
+});
+
+test('desktop UI: searchable repository list in #gem-pop filters 35 repos cleanly with empty state', () => {
+  const { ui, getEl } = loadDesktopUi();
+  ui.S.repos = Array.from({ length: 35 }, (_, i) => {
+    const idx = i + 1;
+    if (idx === 12) return { name: 'Prisma', path: 'C:\\src\\Prisma', branch: 'hdr-144', dirty: true };
+    if (idx === 24) return { name: 'Agy-gemini-orchestrator', path: 'C:\\src\\Agy-gemini-orchestrator', branch: 'main', dirty: false };
+    return { name: `Projeto-${String(idx).padStart(2, '0')}`, path: `C:\\src\\Projeto-${idx}`, branch: 'main', dirty: idx % 5 === 0 };
+  });
+
+  // 1. Unfiltered shows count 35 and compact rows with Dividir button
+  ui.U.repoQ = '';
+  const allMatches = ui.rGemRepos();
+  assert.equal(allMatches.length, 35);
+  assert.equal(getEl('gem-proj').hidden, false);
+  assert.equal(getEl('gp-repo-cnt').textContent, '35');
+  assert.equal(getEl('gp-repo-clr').hidden, true);
+  const allHtml = getEl('gp-repo-list').innerHTML;
+  assert.equal((allHtml.match(/class="gp-repo-row"/g) || []).length, 35);
+  assert.match(allHtml, /data-a="pw" data-repo="Prisma"/);
+  assert.match(allHtml, /data-a="pws" data-repo="Prisma"/);
+  assert.match(allHtml, />Dividir</);
+
+  // 2. Case-insensitive live filter narrows list down cleanly
+  ui.U.repoQ = 'PRIS';
+  const filtMatches = ui.rGemRepos();
+  assert.equal(filtMatches.length, 1);
+  assert.equal(filtMatches[0].name, 'Prisma');
+  assert.equal(getEl('gp-repo-cnt').textContent, '1/35');
+  assert.equal(getEl('gp-repo-clr').hidden, false);
+  assert.match(getEl('gp-repo-list').innerHTML, /Prisma/);
+  assert.doesNotMatch(getEl('gp-repo-list').innerHTML, /Projeto-01/);
+
+  // 3. Empty state renders when nothing matches
+  ui.U.repoQ = 'nao-existe-xyz';
+  const emptyMatches = ui.rGemRepos();
+  assert.equal(emptyMatches.length, 0);
+  assert.equal(getEl('gp-repo-cnt').textContent, '0/35');
+  assert.match(getEl('gp-repo-list').innerHTML, /Nenhum repositório encontrado\./);
+});
+
+test('desktop UI: open_local_path wiring across NB3 modal, Diff modal, notices, and DEMO mock', async () => {
+  const calls = [];
+  const { ui, getEl } = loadDesktopUi({
+    invokeImpl: async (cmd, args) => {
+      calls.push([cmd, args]);
+      return { ok: true, mode: args?.action || 'auto', target: args?.path };
+    },
+  });
+
+  ui.S.repos = [{ name: 'Agy-gemini-orchestrator', path: 'C:\\src\\Agy-gemini-orchestrator', branch: 'main', dirty: true }];
+
+  // 1. Helper classification, resolution, diff file parsing & safe linkification
+  assert.equal(ui.isHtmlPath('C:\\out\\report.html'), true);
+  assert.equal(ui.isHtmlPath('file:///C:/out/preview.HTM?v=1'), true);
+  assert.equal(ui.isHtmlPath('C:\\out\\atlas.png'), false);
+  assert.equal(
+    ui.resolveRepoLocalPath('work/ampliadas/logo.png', 'Agy-gemini-orchestrator'),
+    'C:\\src\\Agy-gemini-orchestrator\\work\\ampliadas\\logo.png',
+  );
+  assert.equal(ui.resolveRepoLocalPath('file:///C:/tmp/a.html', 'Agy-gemini-orchestrator'), 'file:///C:/tmp/a.html');
+
+  const diffFiles = ui.extractDiffFiles(
+    ' M desktop/ui/index.html\n?? work/preview.html\nR  old.js -> new.js',
+    'diff --git a/desktop/ui/index.html b/desktop/ui/index.html\ndiff --git a/src/a.rs b/src/a.rs',
+  );
+  assert.deepEqual([...diffFiles], ['desktop/ui/index.html', 'work/preview.html', 'new.js', 'src/a.rs']);
+
+  const linked = ui.linkifyLocalPaths('Veja C:\\out\\relatorio.html e https://example.com/a.html e <script>x</script>');
+  assert.match(linked, /data-a="open-path" data-path="C:\\out\\relatorio\.html" data-op-act="browser"/);
+  assert.doesNotMatch(linked, /data-path="https:\/\/example\.com/);
+  assert.doesNotMatch(linked, /<script>x<\/script>/);
+  assert.match(linked, /&lt;script&gt;x&lt;\/script&gt;/);
+
+  // 2. openLocalPath routes .html -> browser and general file -> null (smart auto)
+  await ui.openLocalPath('C:\\out\\relatorio.html');
+  await ui.openLocalPath('C:\\out\\logo.png');
+  assert.deepEqual(
+    calls.map(([c, a]) => [c, { ...a }]),
+    [
+      ['open_local_path', { path: 'C:\\out\\relatorio.html', action: 'browser' }],
+      ['open_local_path', { path: 'C:\\out\\logo.png', action: null }],
+    ],
+  );
+
+  // 3. #nb3-modal makes output paths, destDir, and manifestPath clickable
+  ui.S.nb3 = {
+    running: true,
+    paused: false,
+    counts: { queued: 0, running: 0, validating: 0, completed: 1, failed: 0, cancelled: 0, paused: 0, total: 1 },
+    activeItems: [],
+    recentItems: [
+      { id: 'done-1', repo: 'Agy-gemini-orchestrator', inputPath: 'work/in/hero.png', deliveredPath: 'work/ampliadas/hero.png', status: 'completed', attempts: 1, maxAttempts: 3 },
+    ],
+    batches: [
+      { id: 'b-1', label: 'Batch 1', repo: 'Agy-gemini-orchestrator', status: 'completed', completed: 1, total: 1, destDir: 'work/ampliadas', manifestPath: 'C:\\src\\Agy-gemini-orchestrator\\work\\ampliadas\\manifest.json' },
+    ],
+  };
+  ui.U.mod = 'nb3-modal';
+  ui.U.nb3Tab = 'done';
+  ui.rNb3Modal(true);
+  const doneHtml = getEl('nb3-list').innerHTML;
+  assert.match(doneHtml, /data-a="open-path" data-path="C:\\src\\Agy-gemini-orchestrator\\work\\ampliadas\\hero\.png"/);
+  ui.U.nb3Tab = 'batches';
+  ui.rNb3Modal(true);
+  const batchHtml = getEl('nb3-list').innerHTML;
+  assert.match(batchHtml, /data-a="open-path" data-path="C:\\src\\Agy-gemini-orchestrator\\work\\ampliadas" data-op-act="explorer"/);
+  assert.match(batchHtml, /data-a="open-path" data-path="C:\\src\\Agy-gemini-orchestrator\\work\\ampliadas\\manifest\.json"/);
+
+  // 4. #diff-modal surfaces clickable changed files & visual artifact actions
+  ui.S.cycles = [
+    {
+      id: 'c-links',
+      repoName: 'Agy-gemini-orchestrator',
+      repoPath: 'C:\\src\\Agy-gemini-orchestrator',
+      title: 'Links test',
+      status: 'awaiting_review',
+      iteration: 1,
+      visualArtifacts: [{ index: 0, fileName: 'qa.png', path: 'C:\\src\\Agy-gemini-orchestrator\\work\\qa.png', label: 'QA Frame' }],
+    },
+  ];
+  ui.U.dmId = 'c-links';
+  ui.U.dmVisIdx = 0;
+  ui.U.dmData = {
+    title: 'Links test',
+    repoName: 'Agy-gemini-orchestrator',
+    status: 'awaiting_review',
+    iteration: 1,
+    gitStatus: ' M work/report.html\n M desktop/ui/app.js',
+    diffPreview: '+ok',
+  };
+  ui.rDiffModal(true);
+  assert.equal(getEl('dm-files').hidden, false);
+  const dmFilesHtml = getEl('dm-files').innerHTML;
+  assert.match(dmFilesHtml, /data-a="open-path" data-path="C:\\src\\Agy-gemini-orchestrator\\work\\report\.html" data-op-act="browser"/);
+  assert.match(dmFilesHtml, /Navegador/);
+  assert.match(dmFilesHtml, /data-a="open-path" data-path="C:\\src\\Agy-gemini-orchestrator\\desktop\\ui\\app\.js"/);
+  assert.equal(getEl('dm-vacts').hidden, false);
+  assert.match(getEl('dm-vacts').innerHTML, /data-a="open-path" data-path="C:\\src\\Agy-gemini-orchestrator\\work\\qa\.png" data-op-act="explorer"/);
+  assert.doesNotMatch(getEl('dm-vacts').innerHTML, />Abrir</, 'non-HTML artifact must render only a single Pasta button');
+
+  // Visual artifact with bare fileName only (no real path) must hide #dm-vacts instead of fabricating a fake path
+  ui.S.cycles[0].visualArtifacts = [{ index: 0, fileName: 'qa.png', label: 'QA Frame' }];
+  ui.rDiffModal(true);
+  assert.equal(getEl('dm-vacts').hidden, true);
+  assert.equal(getEl('dm-vacts').innerHTML, '');
+
+  // HTML visual artifact with real path renders both Abrir HTML and Pasta
+  ui.S.cycles[0].visualArtifacts = [{ index: 0, fileName: 'report.html', path: 'C:\\src\\Agy-gemini-orchestrator\\work\\report.html', label: 'HTML Report' }];
+  ui.rDiffModal(true);
+  assert.equal(getEl('dm-vacts').hidden, false);
+  assert.match(getEl('dm-vacts').innerHTML, />Abrir HTML</);
+  assert.match(getEl('dm-vacts').innerHTML, />Pasta</);
+
+  // 5. Notices linkify local paths & expose explicit path button
+  ui.S.notices = [
+    { id: 'n-path', ts: Date.now(), category: 'system', severity: 'ok', title: 'Relatório pronto', detail: 'Salvo em C:\\out\\index.html', filePath: 'C:\\out\\index.html' },
+  ];
+  ui.U.f = 'all';
+  ui.rNotices();
+  const notHtml = getEl('not-slot').innerHTML;
+  assert.match(notHtml, /data-a="open-path" data-path="C:\\out\\index\.html" data-op-act="browser"/);
+  assert.match(notHtml, /Abrir HTML/);
+
+  // 6. DEMO.open_local_path mock works
+  const demoHtmlRes = ui.DEMO.open_local_path({ path: 'C:\\out\\page.html' });
+  assert.deepEqual({ ...demoHtmlRes }, { ok: true, path: 'C:\\out\\page.html', action: 'browser' });
+  const demoFileRes = ui.DEMO.open_local_path({ path: 'C:\\out\\shot.png' });
+  assert.deepEqual({ ...demoFileRes }, { ok: true, path: 'C:\\out\\shot.png', action: 'explorer' });
 });

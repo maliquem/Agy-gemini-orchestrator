@@ -2903,6 +2903,8 @@ mod tests {
         assert!(wrapper_html.contains("attachFrameHotkeys"));
         assert!(wrapper_html.contains("child_hotkey_event"));
         assert!(wrapper_html.contains("IntlBackslash"));
+        assert!(wrapper_html.contains("agy-desktop-visibility"));
+        assert!(wrapper_html.contains("/api/events?token="));
         let csrf_marker = "var CSRF = \"";
         let start = wrapper_html
             .find(csrf_marker)
@@ -2913,6 +2915,43 @@ mod tests {
         assert_eq!(csrf.len(), 32);
 
         let origin = tk_url.trim_end_matches('/');
+        // GET /monitor.html injects window.__AGY_TOOLKIT_TOKEN__ for same-origin SSE subscription
+        let mon_html = client
+            .get(format!("{origin}/monitor.html"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(mon_html.contains(&format!("window.__AGY_TOOLKIT_TOKEN__=\"{csrf}\"")));
+
+        // GET /api/events rejects missing/wrong token with 403 and accepts valid token with text/event-stream
+        let bad_sse = client
+            .get(format!("{origin}/api/events?token=invalid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sse.status().as_u16(), 403);
+        let mut ok_sse = client
+            .get(format!("{origin}/api/events?token={csrf}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_sse.status().as_u16(), 200);
+        let ct = ok_sse
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(ct.contains("text/event-stream"), "expected text/event-stream, got {ct}");
+        let first_chunk = tokio::time::timeout(Duration::from_secs(3), ok_sse.chunk())
+            .await
+            .expect("SSE initial comment chunk should arrive immediately")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first_chunk).contains(": connected"));
+        drop(ok_sse);
         // Missing CSRF must be rejected immediately with 403 and id: null (no unauthenticated body read;
         // the wrapper iframe bridge backfills reply.id = msg.id on its side).
         let bad_resp = client
