@@ -108,7 +108,54 @@ Você também pode abrir diretamente `desktop/src-tauri/target/release/agy-deskt
 - **Menu Consolidado de Conversas Gemini & Abas Arrastáveis:** botão único de conversas Gemini na barra superior com auto-nomeação pelo DOM, renomeação personalizada com restauração imediata, associação por repositório e reordenação por arrastar e soltar nas abas e na lista de conversas.
 - **Instalador Inteligente de Plugins de Terceiros:** o modal **Plugins** instala, atualiza e remove repositórios GitHub ou pastas locais em `~/.gemini/config/plugins/`, roteando automaticamente hooks, MCP, skills, cápsula superior e painéis web.
 - **Cápsula Usage Monitor na Barra Superior:** exibe `tokens/s`, cota `5h` e cota `Semanal` em tempo real com alertas automáticos de cota e acesso em 1 clique ao painel web (ou instalação em 1 clique quando ausente).
+- **Google Drive (OAuth 2.0 PKCE em 1 clique) & Monitoramento Nativo do Google Colab:** botão **Drive** na barra superior abre o modal unificado **Google Drive e Colab** (autenticação OAuth 2.0 PKCE direta via API v3 sem depender de Google Drive for Desktop ou `rclone`, com fallback opcional para pasta local/`rclone`), navegador de arquivos com abertura em 1 clique de notebooks `.ipynb` em aba nativa **Colab** (ou lado a lado na direita), envio/download confinados ao repositório, gerenciamento de lotes Colab vigiados (`Lotes Colab`) e barra de progresso ao vivo (`#drv-slot`) na Central AGY. Abas **Colab** compartilham o login persistente do WebView2 e ficam protegidas contra auto-hibernação em segundo plano.
 - **Modo Multi-PC Remoto:** no modal **Host**, alterne entre **Local 24/7** e **PC Remoto** apontando para a URL do servidor remoto (requer `"allowRemoteBridge": true` no servidor e autenticação via cabeçalho `X-Agy-Bridge-Token`).
+
+## Google Drive & Google Colab (OAuth 2.0 PKCE, CLI e MCP)
+
+O orquestrador integra transferência de pacotes pesados (texturas, lotes de upscale/OCR, `.zip`/`.7z`) e acompanhamento de notebooks GPU/TPU diretamente com a **Google Drive API v3** usando **OAuth 2.0 PKCE local** (sem precisar instalar DriveFS ou `rclone`; pasta local do Drive e `rclone` continuam suportados como fallback).
+
+### 1. Autenticação rápida (1 clique)
+
+- **Pelo AGY Desktop:** clique em **Drive** na barra superior (ou `Ctrl+K` → **Google Drive e lotes Colab**), abra **Configurar**, cole o JSON OAuth Desktop do Google Cloud (ou Client ID) e clique em **Conectar Google (OAuth)**.
+- **Pela CLI:**
+  ```powershell
+  # Configurar credencial OAuth Desktop e abrir login no navegador
+  node .\src\cli.mjs drive auth --client-json .\client_secret.json --folder AGY-Colab
+
+  # Verificar status, conta conectada e uso de armazenamento
+  node .\src\cli.mjs drive status
+  ```
+
+### 2. Comandos CLI (`cli.mjs drive`)
+
+```powershell
+# Listar pasta ou buscar arquivos (notebooks .ipynb já trazem colabUrl)
+node .\src\cli.mjs drive list --path AGY-Colab --query upscale
+
+# Enviar arquivo do repositório para o Drive (com validação de confinamento e bloqueio de segredos)
+node .\src\cli.mjs drive upload --repo MeuJogo --src work/pack_in.zip --dest AGY-Colab/MeuJogo/pack_in.zip
+
+# Baixar do Drive para o repositório (verificação MD5 em streaming + rename atômico)
+node .\src\cli.mjs drive download --repo MeuJogo --path AGY-Colab/MeuJogo/pack_out.zip --dest work/drive/pack_out.zip
+
+# Registrar vigia automático de saída do Google Colab (baixa assim que o notebook gerar versão nova)
+node .\src\cli.mjs drive watch --repo MeuJogo --path AGY-Colab/MeuJogo/pack_out.zip --dest work/colab/pack_out.zip --notebook https://colab.research.google.com/drive/<ID>
+
+# Listar ou cancelar lotes vigiados
+node .\src\cli.mjs drive jobs
+node .\src\cli.mjs drive cancel --job-id <JOB_ID>
+```
+
+### 3. Ferramentas MCP para Carbon e sessões Worker
+
+Sessões conectadas ao servidor HTTP (`serve`) têm acesso completo; no modo `stdio`, as ferramentas de leitura (`drive_status`, `drive_list`) funcionam por padrão e as operações de escrita (`drive_upload`, `drive_download`, `colab_watch_job`) exigem iniciar com `node .\src\cli.mjs stdio --allow-drive`:
+
+- `drive_status`: estado da conexão, backend ativo (`api`, `local_fs`, `rclone`), armazenamento, transferências em curso e lotes vigiados.
+- `drive_list`: lista pastas e arquivos no Drive, anotando notebooks `.ipynb` / Colab com `isNotebook: true` e `colabUrl`.
+- `drive_upload`: envia arquivos do repositório permitido para o Drive com progresso em tempo real no AGY Desktop (`#drv-slot`).
+- `drive_download`: baixa arquivos por `file_id` ou `drive_path` com verificação MD5 em streaming e escrita atômica.
+- `colab_watch_job`: cria (`action="watch"`), lista (`"list"`) ou cancela (`"cancel"`) lotes vigiados que baixam automaticamente a saída do Colab assim que concluída.
 
 ## AGY Carbon Bridge (Extensão Chrome + Esteira Contínua)
 

@@ -21,11 +21,13 @@ pub const ANTI_THROTTLE_BROWSER_ARGS: &str =
     "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
 
 const GEMINI_DOM_BRIDGE_SOURCE: &str = include_str!("../../shared/gemini_dom_bridge.js");
+const COLAB_DOM_BRIDGE_SOURCE: &str = include_str!("../../shared/colab_dom_bridge.js");
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum TabKind {
     Gemini,
+    Colab,
     AgyHub,
     AgyRemote,
     AgyToolkit,
@@ -39,9 +41,27 @@ pub enum TabStatus {
     Idle,
     Streaming,
     WaitingDecision,
+    WaitingQuestion,
     Complete,
     Error,
     Hibernated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuestionPayload {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub question_text: String,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub matched_rule: Option<String>,
+    #[serde(default)]
+    pub turn_hash: String,
+    #[serde(default)]
+    pub detected_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,10 +85,102 @@ pub struct DecisionCardPayload {
     pub submit_label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachmentPayload {
+    pub data_url: String,
+    pub file_name: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiErrorBanner {
+    #[serde(default)]
+    pub detected: bool,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub matched_phrase: Option<String>,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub retry_button_available: bool,
+    #[serde(default)]
+    pub suggested_backoff_ms: Option<u64>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiTruncationSignal {
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub continue_button_found: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiSelectorHealth {
+    #[serde(default)]
+    pub overall: String,
+    #[serde(default)]
+    pub composer: Option<serde_json::Value>,
+    #[serde(default)]
+    pub send_button: Option<serde_json::Value>,
+    #[serde(default)]
+    pub assistant_message: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiLiveTelemetry {
+    #[serde(default)]
+    pub activity: String,
+    #[serde(default)]
+    pub active_tool_label: Option<String>,
+    #[serde(default)]
+    pub thought_excerpt: Option<String>,
+    #[serde(default)]
+    pub detected_model: Option<String>,
+    #[serde(default)]
+    pub is_gem: bool,
+    #[serde(default)]
+    pub gem_id: Option<String>,
+    #[serde(default)]
+    pub streaming_elapsed_ms: u64,
+    #[serde(default)]
+    pub silent_stream_ms: u64,
+    #[serde(default)]
+    pub stream_hung: bool,
+    #[serde(default)]
+    pub response_chars: u64,
+    #[serde(default)]
+    pub chars_per_sec: f64,
+    #[serde(default)]
+    pub turn_count: u32,
+    #[serde(default)]
+    pub total_chat_chars: u64,
+    #[serde(default)]
+    pub context_heavy: bool,
+    #[serde(default)]
+    pub truncation_signal: Option<GeminiTruncationSignal>,
+    #[serde(default)]
+    pub error_banner: Option<GeminiErrorBanner>,
+    #[serde(default)]
+    pub selector_health: Option<GeminiSelectorHealth>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionActuationRequest {
-    #[serde(default = "default_actuate_mode")]
+    #[serde(default = "default_actuate_mode", alias = "kind")]
     pub mode: String,
     #[serde(default)]
     pub option_indices: Vec<usize>,
@@ -76,12 +188,18 @@ pub struct DecisionActuationRequest {
     pub option_labels: Vec<String>,
     #[serde(default)]
     pub free_text: String,
-    #[serde(default)]
+    #[serde(default, alias = "prompt")]
     pub prompt_text: String,
     #[serde(default = "default_true")]
     pub ensure_mention: bool,
     #[serde(default = "default_true")]
     pub force: bool,
+    #[serde(default)]
+    pub delivery_id: Option<String>,
+    #[serde(default)]
+    pub max_retries: Option<u8>,
+    #[serde(default)]
+    pub image_attachment: Option<ImageAttachmentPayload>,
 }
 
 fn default_actuate_mode() -> String {
@@ -105,11 +223,19 @@ pub struct TabEntry {
     pub url: String,
     pub chat_id: Option<String>,
     pub bound_repo: Option<String>,
+    #[serde(default)]
+    pub repo_binding_source: Option<String>,
+    #[serde(default)]
+    pub auto_continue: bool,
     pub status: TabStatus,
     pub hibernated: bool,
     #[serde(default)]
     pub user_typing_active: bool,
     pub active_decision_card: Option<DecisionCardPayload>,
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestionPayload>,
+    #[serde(default)]
+    pub live_telemetry: Option<GeminiLiveTelemetry>,
     pub mentioned_cycle_ids: Vec<String>,
     #[serde(default)]
     pub mentioned_conversation_ids: Vec<String>,
@@ -239,6 +365,8 @@ pub fn validate_child_url(raw: &str, allow_file: bool) -> Result<Url, String> {
 /// Build a tiny Trusted-Types-safe initialization script injected into child WebViews
 /// (`Gemini`, `AgyHub`, `AgyRemote`, `AgyToolkit`, `UsagePanel`) that relays global desktop
 /// shell hotkeys (`Ctrl/Cmd+K`, `Ctrl/Cmd+\`, `Ctrl/Cmd+Shift+\`) to `child_hotkey_event`.
+/// Supports same-origin subframes (e.g. `toolkit_host_server.mjs` hosting `/monitor.html`)
+/// by falling back cleanly to `window.parent.__TAURI_INTERNALS__`.
 pub fn build_child_hotkey_relay_script() -> &'static str {
     r#"(function () {
   if (window.__AGY_HOTKEY_RELAY_INSTALLED__) return;
@@ -251,13 +379,16 @@ pub fn build_child_hotkey_relay_script() -> &'static str {
       var action = null;
       if (!e.shiftKey && (code === 'KeyK' || key.toLowerCase() === 'k')) {
         action = 'command_palette';
-      } else if (!e.shiftKey && (code === 'Backslash' || key === '\\')) {
+      } else if (!e.shiftKey && (code === 'Backslash' || code === 'IntlBackslash' || key === '\\')) {
         action = 'toggle_split';
-      } else if (e.shiftKey && (code === 'Backslash' || key === '|' || key === '\\')) {
+      } else if (e.shiftKey && (code === 'Backslash' || code === 'IntlBackslash' || key === '|' || key === '\\')) {
         action = 'swap_split';
       }
       if (!action) return;
       var internals = window.__TAURI_INTERNALS__;
+      if ((!internals || typeof internals.invoke !== 'function') && window.parent && window.parent !== window) {
+        try { internals = window.parent.__TAURI_INTERNALS__; } catch (_crossOrigin) {}
+      }
       if (!internals || typeof internals.invoke !== 'function') return;
       e.preventDefault();
       e.stopPropagation();
@@ -266,6 +397,47 @@ pub fn build_child_hotkey_relay_script() -> &'static str {
     } catch (_err) {}
   }, true);
 })();"#
+}
+
+/// Validate a Google Colab or Drive HTTPS URL strictly restricted to official Colab/Drive hosts.
+pub fn validate_colab_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Colab URL '{trimmed}': {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Colab URLs must use HTTPS.".into());
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if matches!(host.as_str(), "colab.research.google.com" | "drive.google.com") {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "Colab tab host '{host}' is forbidden; only colab.research.google.com and drive.google.com are allowed."
+        ))
+    }
+}
+
+/// Build the initialization script injected into every `colab-*` child WebView.
+/// Wraps `desktop/shared/colab_dom_bridge.js` with `__AGY_WEBVIEW_LABEL__` and `__AGY_DESKTOP_EMIT__`.
+pub fn build_colab_init_script(label: &str) -> String {
+    let label_json = serde_json::to_string(label).unwrap_or_else(|_| "\"colab\"".into());
+    format!(
+        r#"(function () {{
+  window.__AGY_WEBVIEW_LABEL__ = {label_json};
+  window.__AGY_DESKTOP_EMIT__ = function (eventName, payload) {{
+    try {{
+      var internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === 'function') {{
+        Promise.resolve(internals.invoke('colab_dom_event', {{
+          label: window.__AGY_WEBVIEW_LABEL__,
+          event: String(eventName || ''),
+          payload: payload == null ? {{}} : payload
+        }})).catch(function () {{}});
+      }}
+    }} catch (_e) {{}}
+  }};
+}})();
+{COLAB_DOM_BRIDGE_SOURCE}"#
+    )
 }
 
 /// Build the initialization script injected into every `gemini-*` child WebView.
@@ -490,12 +662,19 @@ pub fn open_or_focus_child_webview_in_bounds(
     overlay_open: bool,
     hub_csrf_token: Option<&str>,
 ) -> Result<(), String> {
-    let allow_file = matches!(kind, TabKind::AgyToolkit | TabKind::PluginPanel);
-    let parsed_url = validate_child_url(raw_url, allow_file)?;
+    let parsed_url = if kind == TabKind::Colab {
+        validate_colab_url(raw_url)?
+    } else {
+        let allow_file = matches!(kind, TabKind::AgyToolkit | TabKind::PluginPanel);
+        validate_child_url(raw_url, allow_file)?
+    };
     let expected_origin = parsed_url.origin().ascii_serialization();
 
     if let Some(existing) = app.get_webview(label) {
-        if matches!(kind, TabKind::AgyHub | TabKind::AgyToolkit) {
+        if matches!(
+            kind,
+            TabKind::AgyHub | TabKind::AgyToolkit | TabKind::UsagePanel
+        ) {
             let current_origin = existing
                 .url()
                 .ok()
@@ -562,12 +741,16 @@ pub fn open_or_focus_child_webview_in_bounds(
         builder = builder.additional_browser_args(ANTI_THROTTLE_BROWSER_ARGS);
     }
 
-    if matches!(
+    if kind == TabKind::AgyToolkit {
+        // AGY Toolkit renders `/monitor.html` inside a same-origin `<iframe id="tk-frame">`;
+        // inject into all frames so Ctrl+K / Ctrl+\ / Ctrl+Shift+\ work while focused in the monitor.
+        builder = builder.initialization_script_for_all_frames(build_child_hotkey_relay_script());
+    } else if matches!(
         kind,
         TabKind::Gemini
+            | TabKind::Colab
             | TabKind::AgyHub
             | TabKind::AgyRemote
-            | TabKind::AgyToolkit
             | TabKind::UsagePanel
     ) {
         builder = builder.initialization_script(build_child_hotkey_relay_script());
@@ -575,6 +758,8 @@ pub fn open_or_focus_child_webview_in_bounds(
 
     if kind == TabKind::Gemini {
         builder = builder.initialization_script(&build_gemini_init_script(label));
+    } else if kind == TabKind::Colab {
+        builder = builder.initialization_script(&build_colab_init_script(label));
     } else if kind == TabKind::AgyHub {
         if let Some(token) = hub_csrf_token.filter(|t| !t.trim().is_empty()) {
             builder =
@@ -663,7 +848,8 @@ pub fn close_child_webview(app: &AppHandle, label: &str) {
 }
 
 /// Build a JS actuation script that executes `window.__AGY_GEMINI_BRIDGE__.actuateDecision(...)`
-/// immediately when ready, or polls every 250ms up to `max_wait_ms` until bridge + target DOM exist.
+/// (or `attachImageAndPrompt(...)` when `imageAttachment` is present) immediately when ready,
+/// or polls every 250ms up to `max_wait_ms`, always emitting a correlated `delivery_result` event.
 pub fn build_actuate_decision_script(
     request: &DecisionActuationRequest,
     max_wait_ms: u64,
@@ -677,6 +863,16 @@ pub fn build_actuate_decision_script(
     var maxWait = {max_wait_ms};
     var start = Date.now();
     var done = false;
+    var dlvId = payload && payload.deliveryId ? String(payload.deliveryId) : '';
+    function emitResult(res) {{
+      try {{
+        if (typeof window.__AGY_DESKTOP_EMIT__ === 'function') {{
+          var out = Object.assign({{ deliveryId: dlvId }}, res && typeof res === 'object' ? res : {{ ok: Boolean(res) }});
+          if (!out.deliveryId) out.deliveryId = dlvId;
+          window.__AGY_DESKTOP_EMIT__('delivery_result', out);
+        }}
+      }} catch (_e) {{}}
+    }}
     function hasTargetDom() {{
       if (!document || !document.querySelectorAll) return false;
       if (payload && payload.mode === 'card_option') {{
@@ -695,13 +891,40 @@ pub fn build_actuate_decision_script(
       }}
       return false;
     }}
+    function invokeBridge(b) {{
+      var p;
+      if (payload && payload.imageAttachment && typeof b.attachImageAndPrompt === 'function') {{
+        p = b.attachImageAndPrompt({{
+          dataUrl: payload.imageAttachment.dataUrl,
+          fileName: payload.imageAttachment.fileName,
+          mimeType: payload.imageAttachment.mimeType,
+          promptText: payload.promptText || payload.freeText || '',
+          ensureMention: payload.ensureMention !== false,
+          deliveryId: dlvId,
+          _emitResult: false
+        }});
+      }} else {{
+        var reqObj = Object.assign({{}}, payload, {{ _emitResult: false }});
+        p = b.actuateDecision(reqObj);
+      }}
+      Promise.resolve(p).then(function(res) {{
+        emitResult(res);
+      }}).catch(function(err) {{
+        emitResult({{ ok: false, verified: false, errorReason: String(err && err.message ? err.message : err || 'actuate_exception') }});
+      }});
+    }}
     function attempt(forceNow) {{
       if (done) return true;
       var b = window.__AGY_GEMINI_BRIDGE__;
       var ready = Boolean(b && typeof b.actuateDecision === 'function' && hasTargetDom());
       if (ready || (forceNow && b && typeof b.actuateDecision === 'function')) {{
         done = true;
-        Promise.resolve(b.actuateDecision(payload)).catch(function(){{}});
+        invokeBridge(b);
+        return true;
+      }}
+      if (forceNow) {{
+        done = true;
+        emitResult({{ ok: false, verified: false, errorReason: 'bridge_timeout' }});
         return true;
       }}
       return false;
@@ -713,9 +936,112 @@ pub fn build_actuate_decision_script(
         clearInterval(timer);
       }}
     }}, 250);
-  }} catch(_e) {{}}
+  }} catch(_e) {{
+    try {{
+      if (typeof window.__AGY_DESKTOP_EMIT__ === 'function') {{
+        window.__AGY_DESKTOP_EMIT__('delivery_result', {{ deliveryId: '', ok: false, verified: false, errorReason: String(_e) }});
+      }}
+    }} catch (_e2) {{}}
+  }}
 }})();"#
     ))
+}
+
+/// Build a JS helper script that invokes `window.__AGY_GEMINI_BRIDGE__.retryLastTurn()` and emits `delivery_result`.
+pub fn build_retry_last_turn_script(delivery_id: &str) -> String {
+    let dlv_json = serde_json::to_string(delivery_id).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{
+  var dlvId = {dlv_json};
+  function emitResult(res) {{
+    try {{
+      if (typeof window.__AGY_DESKTOP_EMIT__ === 'function') {{
+        window.__AGY_DESKTOP_EMIT__('delivery_result', Object.assign({{ deliveryId: dlvId }}, res && typeof res === 'object' ? res : {{ ok: Boolean(res) }}));
+      }}
+    }} catch (_e) {{}}
+  }}
+  try {{
+    var b = window.__AGY_GEMINI_BRIDGE__;
+    if (!b || typeof b.retryLastTurn !== 'function') {{
+      emitResult({{ ok: false, verified: false, errorReason: 'retry_helper_unavailable' }});
+      return;
+    }}
+    Promise.resolve(b.retryLastTurn()).then(emitResult).catch(function(err) {{
+      emitResult({{ ok: false, verified: false, errorReason: String(err && err.message ? err.message : err || 'retry_exception') }});
+    }});
+  }} catch (err) {{
+    emitResult({{ ok: false, verified: false, errorReason: String(err) }});
+  }}
+}})();"#
+    )
+}
+
+/// Build a JS helper script that invokes `window.__AGY_GEMINI_BRIDGE__.clickContinueGenerating()` and emits `delivery_result`.
+pub fn build_click_continue_generating_script(delivery_id: &str) -> String {
+    let dlv_json = serde_json::to_string(delivery_id).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{
+  var dlvId = {dlv_json};
+  function emitResult(res) {{
+    try {{
+      if (typeof window.__AGY_DESKTOP_EMIT__ === 'function') {{
+        window.__AGY_DESKTOP_EMIT__('delivery_result', Object.assign({{ deliveryId: dlvId }}, res && typeof res === 'object' ? res : {{ ok: Boolean(res) }}));
+      }}
+    }} catch (_e) {{}}
+  }}
+  try {{
+    var b = window.__AGY_GEMINI_BRIDGE__;
+    if (!b || typeof b.clickContinueGenerating !== 'function') {{
+      emitResult({{ ok: false, verified: false, errorReason: 'continue_helper_unavailable' }});
+      return;
+    }}
+    Promise.resolve(b.clickContinueGenerating()).then(emitResult).catch(function(err) {{
+      emitResult({{ ok: false, verified: false, errorReason: String(err && err.message ? err.message : err || 'continue_exception') }});
+    }});
+  }} catch (err) {{
+    emitResult({{ ok: false, verified: false, errorReason: String(err) }});
+  }}
+}})();"#
+    )
+}
+
+/// Build a JS helper script that invokes `window.__AGY_GEMINI_BRIDGE__.exportRecentTurns(maxTurns)` and emits `export_turns_result`.
+pub fn build_export_recent_turns_script(request_id: &str, max_turns: u8) -> String {
+    let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{
+  var reqId = {req_json};
+  function emitTurns(turns) {{
+    try {{
+      if (typeof window.__AGY_DESKTOP_EMIT__ === 'function') {{
+        window.__AGY_DESKTOP_EMIT__('export_turns_result', {{ requestId: reqId, turns: Array.isArray(turns) ? turns : [] }});
+      }}
+    }} catch (_e) {{}}
+  }}
+  try {{
+    var b = window.__AGY_GEMINI_BRIDGE__;
+    if (!b || typeof b.exportRecentTurns !== 'function') {{
+      emitTurns([]);
+      return;
+    }}
+    Promise.resolve(b.exportRecentTurns({max_turns}, {{ requestId: reqId, _emitResult: false }})).then(function(res) {{
+      var list = Array.isArray(res) ? res : (res && Array.isArray(res.turns) ? res.turns : []);
+      emitTurns(list);
+    }}).catch(function() {{ emitTurns([]); }});
+  }} catch (_err) {{
+    emitTurns([]);
+  }}
+}})();"#
+    )
+}
+
+/// Evaluate an arbitrary trusted JS helper script inside a live child WebView.
+pub fn eval_script_in_webview(app: &AppHandle, label: &str, script: &str) -> Result<(), String> {
+    let wv = app
+        .get_webview(label)
+        .ok_or_else(|| format!("WebView '{label}' is not active (hibernated or closed)."))?;
+    wv.eval(script)
+        .map_err(|e| format!("Failed evaluating script in '{label}': {e}"))
 }
 
 /// Dispatch an actuation payload to `window.__AGY_GEMINI_BRIDGE__?.actuateDecision(...)` inside a live Gemini child WebView,
@@ -779,6 +1105,26 @@ mod tests {
         assert!(script.contains("gemini_dom_event"));
         assert!(script.contains("__AGY_GEMINI_BRIDGE__"));
         assert!(script.contains("@Agy Gemini Orchestrator"));
+    }
+
+    #[test]
+    fn builds_colab_init_script_and_validates_colab_urls() {
+        let script = build_colab_init_script("colab-7");
+        assert!(script.contains("\"colab-7\""));
+        assert!(script.contains("colab_dom_event"));
+        assert!(script.contains("__AGY_COLAB_BRIDGE__"));
+        assert!(!script.contains("innerHTML"));
+
+        assert!(validate_colab_url("https://colab.research.google.com/drive/1AbCdEfGhIjKlMn").is_ok());
+        assert!(validate_colab_url("https://drive.google.com/file/d/1AbCdEfGhIjKlMn/view").is_ok());
+        assert!(validate_colab_url("http://colab.research.google.com/").is_err());
+        assert!(validate_colab_url("https://evil.example.com/colab").is_err());
+        assert!(validate_colab_url("javascript:alert(1)").is_err());
+
+        let kind_json = serde_json::to_string(&TabKind::Colab).unwrap();
+        assert_eq!(kind_json, "\"colab\"");
+        let parsed: TabKind = serde_json::from_str("\"colab\"").unwrap();
+        assert_eq!(parsed, TabKind::Colab);
     }
 
     #[test]
@@ -847,10 +1193,17 @@ mod tests {
             prompt_text: "hello".into(),
             ensure_mention: true,
             force: true,
+            delivery_id: Some("dlv_99".into()),
+            max_retries: Some(3),
+            image_attachment: None,
         };
         let immediate = build_actuate_decision_script(&req, 0).expect("immediate script");
         assert!(immediate.contains("var maxWait = 0;"));
-        assert!(immediate.contains("b.actuateDecision(payload)"));
+        assert!(immediate.contains("b.actuateDecision(reqObj)"));
+        assert!(immediate.contains("_emitResult: false"));
+        assert!(immediate.contains("delivery_result"));
+        assert!(immediate.contains("bridge_timeout"));
+        assert!(immediate.contains("attachImageAndPrompt"));
 
         let waited = build_actuate_decision_script(&req, 6000).expect("waited script");
         assert!(waited.contains("var maxWait = 6000;"));
@@ -868,6 +1221,8 @@ mod tests {
         assert!(script.contains("'toggle_split'"));
         assert!(script.contains("'swap_split'"));
         assert!(script.contains("Backslash"));
+        assert!(script.contains("IntlBackslash"));
+        assert!(script.contains("window.parent.__TAURI_INTERNALS__"));
         assert!(script.contains("e.preventDefault()"));
         assert!(script.contains("e.stopPropagation()"));
         assert!(script.contains("child_hotkey_event"));

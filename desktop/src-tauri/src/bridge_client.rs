@@ -1,5 +1,7 @@
 use crate::telemetry::{now_iso_utc, parse_iso_utc_to_unix_secs};
-use crate::webview_manager::{DecisionCardPayload, TabEntry, TabKind, TabStatus};
+use crate::webview_manager::{
+    DecisionCardPayload, PendingQuestionPayload, TabEntry, TabKind, TabStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -83,6 +85,128 @@ pub struct McpTelemetry {
     pub connector_warm: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveTransferItem {
+    #[serde(default)]
+    pub transfer_id: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub repo_name: String,
+    #[serde(default)]
+    pub drive_path: String,
+    #[serde(default)]
+    pub transferred_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub pct: f64,
+    #[serde(default)]
+    pub bytes_per_sec: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColabWatchJobItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub repo_name: String,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default)]
+    pub drive_path: String,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub local_dest_path: String,
+    #[serde(default)]
+    pub notebook_url: Option<String>,
+    #[serde(default)]
+    pub cycle_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub md5_checksum: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveStatusSnapshot {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default = "default_drive_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub account_email: Option<String>,
+    #[serde(default = "default_drive_folder")]
+    pub default_folder: String,
+    #[serde(default)]
+    pub storage_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub storage_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub oauth_configured: bool,
+    #[serde(default)]
+    pub local_drive_root: Option<String>,
+    #[serde(default)]
+    pub active_transfers: Vec<DriveTransferItem>,
+    #[serde(default)]
+    pub watched_jobs: Vec<ColabWatchJobItem>,
+}
+
+fn default_drive_backend() -> String {
+    "api".into()
+}
+
+fn default_drive_folder() -> String {
+    "AGY-Colab".into()
+}
+
+impl Default for DriveStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            backend: default_drive_backend(),
+            account_email: None,
+            default_folder: default_drive_folder(),
+            storage_used_bytes: None,
+            storage_limit_bytes: None,
+            oauth_configured: false,
+            local_drive_root: None,
+            active_transfers: Vec::new(),
+            watched_jobs: Vec::new(),
+        }
+    }
+}
+
+pub fn parse_drive_status_snapshot(val: Option<&Value>) -> DriveStatusSnapshot {
+    let Some(v) = val else {
+        return DriveStatusSnapshot::default();
+    };
+    if v.is_null() {
+        return DriveStatusSnapshot::default();
+    }
+    serde_json::from_value::<DriveStatusSnapshot>(v.clone()).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeConnectionState {
@@ -100,6 +224,10 @@ pub struct BridgeConnectionState {
     pub public_url: Option<String>,
     #[serde(default)]
     pub tunnel_healthy: Option<bool>,
+    #[serde(default)]
+    pub drive_status: DriveStatusSnapshot,
+    #[serde(default)]
+    pub nb3_status: Option<Value>,
 }
 
 impl Default for BridgeConnectionState {
@@ -117,6 +245,8 @@ impl Default for BridgeConnectionState {
             last_error: None,
             public_url: None,
             tunnel_healthy: None,
+            drive_status: DriveStatusSnapshot::default(),
+            nb3_status: None,
         }
     }
 }
@@ -153,6 +283,20 @@ pub struct CycleSummary {
     pub combined_total_tokens: Option<u64>,
     #[serde(default)]
     pub visual_artifacts: Vec<CycleVisualArtifact>,
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub stage_label: Option<String>,
+    #[serde(default)]
+    pub linked_tab_label: Option<String>,
+    #[serde(default)]
+    pub linked_tab_title: Option<String>,
+    #[serde(default)]
+    pub linked_tab_status: Option<TabStatus>,
+    #[serde(default)]
+    pub linked_tab_hibernated: bool,
+    #[serde(default)]
+    pub linked_tab_question: Option<PendingQuestionPayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -177,6 +321,8 @@ pub struct NoticeItem {
     pub cycle_id: Option<String>,
     pub repo_name: Option<String>,
     pub decision_card: Option<DecisionCardPayload>,
+    #[serde(default)]
+    pub retry_delivery: Option<Value>,
     pub resolved: bool,
 }
 
@@ -195,6 +341,7 @@ impl NoticeItem {
             cycle_id: None,
             repo_name: None,
             decision_card: None,
+            retry_delivery: None,
             resolved: false,
         }
     }
@@ -408,6 +555,11 @@ pub fn parse_bridge_status_payload(
         .to_string();
 
     let tunnel = parse_public_tunnel_fields(val.get("publicTunnel"));
+    let drive_status = parse_drive_status_snapshot(val.get("driveStatus"));
+    let nb3_status = val
+        .get("nb3Status")
+        .filter(|v| !v.is_null())
+        .cloned();
 
     let conn = BridgeConnectionState {
         connected: true,
@@ -422,6 +574,8 @@ pub fn parse_bridge_status_payload(
         last_error: None,
         public_url: tunnel.public_url,
         tunnel_healthy: tunnel.tunnel_healthy,
+        drive_status,
+        nb3_status,
     };
 
     let mut cycles = Vec::new();
@@ -471,6 +625,16 @@ pub fn parse_bridge_status_payload(
                             .collect()
                     })
                     .unwrap_or_default();
+                let progress_pct = item
+                    .get("progressPct")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(100) as u8);
+                let stage_label = item
+                    .get("stageLabel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 cycles.push(CycleSummary {
                     id: id.to_string(),
                     title: item
@@ -520,6 +684,13 @@ pub fn parse_bridge_status_payload(
                     duration_ms,
                     combined_total_tokens,
                     visual_artifacts,
+                    progress_pct,
+                    stage_label,
+                    linked_tab_label: None,
+                    linked_tab_title: None,
+                    linked_tab_status: None,
+                    linked_tab_hibernated: false,
+                    linked_tab_question: None,
                 });
             }
         }
@@ -616,7 +787,10 @@ impl WatchdogEngine {
     }
 
     fn is_terminal_baseline_status(status_lower: &str) -> bool {
-        matches!(status_lower, "failed" | "approved" | "rejected" | "stopped")
+        matches!(
+            status_lower,
+            "failed" | "approved" | "rejected" | "stopped" | "superseded"
+        )
     }
 
     fn is_stale_awaiting_review(cycle: &CycleSummary, now_secs: u64) -> bool {
@@ -662,22 +836,43 @@ impl WatchdogEngine {
         }
     }
 
-    /// Link a cycle to the best live Gemini tab by `mentionedCycleIds`, `mentionedConversationIds`, or `boundRepo`.
-    pub fn match_tab_for_cycle<'a>(
+    /// Match a cycle against a slice of candidate Gemini tabs by priority:
+    /// `mentionedCycleIds` > `mentionedConversationIds` > `boundRepo`.
+    /// When `include_hibernated` is true, within each priority tier live tabs are preferred over hibernated tabs.
+    fn match_tab_for_cycle_inner<'a>(
         tabs: &'a [TabEntry],
         cycle: &CycleSummary,
+        include_hibernated: bool,
     ) -> Option<&'a TabEntry> {
-        let live_gemini: Vec<&TabEntry> = tabs
+        let candidates: Vec<&TabEntry> = tabs
             .iter()
-            .filter(|t| t.kind == TabKind::Gemini && !t.hibernated)
+            .filter(|t| t.kind == TabKind::Gemini && (include_hibernated || !t.hibernated))
             .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let pick_preferring_live = |pred: &dyn Fn(&TabEntry) -> bool| -> Option<&'a TabEntry> {
+            candidates
+                .iter()
+                .copied()
+                .find(|t| !t.hibernated && pred(t))
+                .or_else(|| {
+                    if include_hibernated {
+                        candidates.iter().copied().find(|t| t.hibernated && pred(t))
+                    } else {
+                        None
+                    }
+                })
+        };
 
         // Priority 1: Explicit cycle ID mention (`cyc_*`)
-        if let Some(tab) = live_gemini
-            .iter()
-            .find(|t| t.mentioned_cycle_ids.iter().any(|id| id.eq_ignore_ascii_case(&cycle.id)))
-        {
-            return Some(*tab);
+        if let Some(tab) = pick_preferring_live(&|t| {
+            t.mentioned_cycle_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&cycle.id))
+        }) {
+            return Some(tab);
         }
 
         // Priority 2: Mentioned Antigravity conversation UUID
@@ -686,34 +881,95 @@ impl WatchdogEngine {
             cycle_convs.push(cid);
         }
         if !cycle_convs.is_empty() {
-            if let Some(tab) = live_gemini.iter().find(|t| {
+            if let Some(tab) = pick_preferring_live(&|t| {
                 t.mentioned_conversation_ids
                     .iter()
                     .any(|id| cycle_convs.iter().any(|c| c.eq_ignore_ascii_case(id)))
             }) {
-                return Some(*tab);
+                return Some(tab);
             }
         }
 
-        // Priority 3: Bound repository match
-        if !cycle.repo_name.is_empty() {
-            let target_repo = cycle.repo_name.to_ascii_lowercase();
-            if let Some(tab) = live_gemini.iter().find(|t| {
+        // Priority 3: Bound repository match (handles repo name or full path basename)
+        let target_repo = cycle.repo_name.trim().to_ascii_lowercase();
+        let target_path = cycle.repo_path.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+        let target_path_base = target_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !target_repo.is_empty() || !target_path_base.is_empty() {
+            if let Some(tab) = pick_preferring_live(&|t| {
                 t.bound_repo
                     .as_deref()
                     .map(|r| {
-                        let rl = r.to_ascii_lowercase();
-                        rl == target_repo
-                            || rl.ends_with(&format!("\\{target_repo}"))
-                            || rl.ends_with(&format!("/{target_repo}"))
+                        let rl = r.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+                        if rl.is_empty() {
+                            return false;
+                        }
+                        let rbase = rl.rsplit(['/', '\\']).next().unwrap_or(rl.as_str());
+                        (!target_repo.is_empty() && (rl == target_repo || rbase == target_repo))
+                            || (!target_path_base.is_empty()
+                                && (rl == target_path || rbase == target_path_base))
                     })
                     .unwrap_or(false)
             }) {
-                return Some(*tab);
+                return Some(tab);
             }
         }
 
         None
+    }
+
+    /// Link a cycle to the best live Gemini tab by `mentionedCycleIds`, `mentionedConversationIds`, or `boundRepo`.
+    pub fn match_tab_for_cycle<'a>(
+        tabs: &'a [TabEntry],
+        cycle: &CycleSummary,
+    ) -> Option<&'a TabEntry> {
+        Self::match_tab_for_cycle_inner(tabs, cycle, false)
+    }
+
+    /// Link a cycle to the best Gemini tab (including hibernated tabs), preferring live > hibernated
+    /// within each priority tier (`mentionedCycleIds` > `mentionedConversationIds` > `boundRepo`).
+    pub fn match_tab_for_cycle_any<'a>(
+        tabs: &'a [TabEntry],
+        cycle: &CycleSummary,
+    ) -> Option<&'a TabEntry> {
+        Self::match_tab_for_cycle_inner(tabs, cycle, true)
+    }
+
+    /// Clear a previously woken or baseline-suppressed key so manual continuation or re-evaluation can proceed.
+    pub fn clear_woken_key(&mut self, cycle_id: &str, iteration: u32, status: &str) {
+        let key = (
+            cycle_id.to_string(),
+            iteration,
+            status.trim().to_ascii_lowercase(),
+        );
+        self.woken_keys.remove(&key);
+        self.pending_wake_since.remove(&key);
+    }
+
+    /// Arm the bounded cold-MCP post-wake verification check when manually waking/continuing a cycle.
+    pub fn arm_cold_mcp_check_if_needed(
+        &mut self,
+        tab_label: &str,
+        cycle_id: &str,
+        mcp: &McpTelemetry,
+        now_secs: u64,
+    ) -> bool {
+        if Self::is_mcp_cold(mcp, now_secs) {
+            self.pending_mcp_checks.insert(
+                tab_label.to_string(),
+                PendingMcpCheck {
+                    cycle_id: cycle_id.to_string(),
+                    baseline_mcp_calls: mcp.total_mcp_calls,
+                    nudged: false,
+                },
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// Evaluate cycles against live Gemini tabs and emit any ready wake actions.
@@ -765,9 +1021,12 @@ impl WatchdogEngine {
                 continue;
             }
 
-            // Respect active streaming, user decision cards, and active user typing!
+            // Respect active streaming, user decision cards, pending questions, and active user typing!
             if tab.status == TabStatus::Streaming
                 || tab.status == TabStatus::WaitingDecision
+                || tab.status == TabStatus::WaitingQuestion
+                || tab.active_decision_card.is_some()
+                || tab.pending_question.is_some()
                 || tab.user_typing_active
             {
                 continue;
@@ -783,13 +1042,13 @@ impl WatchdogEngine {
 
             let prompt = if status_lower == "failed" {
                 format!(
-                    "Antigravity cycle {} ({}) failed on iteration #{}. Call get_cycle_status and inspect the error/logs to decide the next step.",
-                    cycle.id, cycle.repo_name, cycle.iteration
+                    "Antigravity cycle {} ({}) failed on iteration #{}. Call poll_cycle(cycle_id=\"{}\", wait_seconds=0) to inspect the error/logs and decide the next step.",
+                    cycle.id, cycle.repo_name, cycle.iteration, cycle.id
                 )
             } else {
                 format!(
-                    "Antigravity cycle {} ({}) finished iteration #{} and is awaiting review. Call get_cycle_status and audit the diff/verification now.",
-                    cycle.id, cycle.repo_name, cycle.iteration
+                    "Antigravity cycle {} ({}) finished iteration #{} and is awaiting review. Call poll_cycle(cycle_id=\"{}\", wait_seconds=0), audit the diff/verification, and call submit_review now.",
+                    cycle.id, cycle.repo_name, cycle.iteration, cycle.id
                 )
             };
 
@@ -833,7 +1092,7 @@ impl WatchdogEngine {
     }
 
     /// Called when a Gemini tab emits `turn_settled`. If it woke on a cold MCP connector and settled
-    /// without invoking MCP (and without asking the user a decision), emit ONE bounded auto-nudge.
+    /// without invoking MCP (and without asking the user a decision/question), emit ONE bounded auto-nudge.
     pub fn on_tab_turn_settled(
         &mut self,
         tab_label: &str,
@@ -845,7 +1104,10 @@ impl WatchdogEngine {
             self.pending_mcp_checks.remove(tab_label);
             return None;
         }
-        if classification_kind == "WAITING_USER_DECISION" || classification_kind == "ALL_COMPLETE" {
+        if matches!(
+            classification_kind,
+            "WAITING_USER_DECISION" | "WAITING_USER_QUESTION" | "ALL_COMPLETE"
+        ) {
             self.pending_mcp_checks.remove(tab_label);
             return None;
         }
@@ -859,13 +1121,260 @@ impl WatchdogEngine {
             tab_label: tab_label.to_string(),
             cycle_id: cycle_id.clone(),
             prompt: format!(
-                "MCP connector was cold and no tool call was recorded yet for cycle {cycle_id}. Please invoke get_cycle_status(cycle_id=\"{cycle_id}\") via the @Agy Gemini Orchestrator connector now."
+                "MCP connector was cold and no tool call was recorded yet for cycle {cycle_id}. Please invoke poll_cycle(cycle_id=\"{cycle_id}\", wait_seconds=0) via the @Agy Gemini Orchestrator connector now."
             ),
             force_mention_chip: true,
             is_nudge: true,
             reason: "cold_mcp_auto_nudge".into(),
         })
     }
+}
+
+/// Populate `linked_tab_*` metadata on every `CycleSummary` using `WatchdogEngine::match_tab_for_cycle_any`.
+pub fn enrich_cycles_with_tabs(cycles: &mut [CycleSummary], tabs: &[TabEntry]) {
+    for cycle in cycles.iter_mut() {
+        if let Some(tab) = WatchdogEngine::match_tab_for_cycle_any(tabs, cycle) {
+            cycle.linked_tab_label = Some(tab.label.clone());
+            cycle.linked_tab_title = Some(tab.title.clone());
+            cycle.linked_tab_status = Some(tab.status);
+            cycle.linked_tab_hibernated = tab.hibernated;
+            cycle.linked_tab_question = tab.pending_question.clone();
+        } else {
+            cycle.linked_tab_label = None;
+            cycle.linked_tab_title = None;
+            cycle.linked_tab_status = None;
+            cycle.linked_tab_hibernated = false;
+            cycle.linked_tab_question = None;
+        }
+    }
+}
+
+/// Build the `@Agy Gemini Orchestrator` continuation prompt sent when the user clicks "Continuar" on a cycle.
+pub fn build_continue_cycle_prompt(cycle: &CycleSummary) -> String {
+    let status_lower = cycle.status.trim().to_ascii_lowercase();
+    let repo = if cycle.repo_name.trim().is_empty() {
+        "repository"
+    } else {
+        cycle.repo_name.trim()
+    };
+    match status_lower.as_str() {
+        "awaiting_review" => format!(
+            "Antigravity cycle {} ({}) finished iteration #{}/{} and is awaiting review. Call poll_cycle(cycle_id=\"{}\", wait_seconds=0), audit the diff/verification, call submit_review, and continue the plan.",
+            cycle.id, repo, cycle.iteration, cycle.max_iterations, cycle.id
+        ),
+        "failed" | "stopped" => format!(
+            "Antigravity cycle {} ({}) ended with status {} on iteration #{}/{}. Call poll_cycle(cycle_id=\"{}\", wait_seconds=0) to inspect the error/diff, decide the fix or retry, and continue the plan.",
+            cycle.id, repo, status_lower, cycle.iteration, cycle.max_iterations, cycle.id
+        ),
+        "planned" => format!(
+            "Antigravity cycle {} ({}) is planned and waiting to execute. Call poll_cycle(cycle_id=\"{}\", wait_seconds=0) and continue the plan.",
+            cycle.id, repo, cycle.id
+        ),
+        _ => format!(
+            "Continue Antigravity cycle {} ({}) (status: {}, iteration #{}/{}). Call poll_cycle(cycle_id=\"{}\", wait_seconds=0), review/submit_review if ready, and continue the plan.",
+            cycle.id, repo, status_lower, cycle.iteration, cycle.max_iterations, cycle.id
+        ),
+    }
+}
+
+fn contains_token_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.trim().to_ascii_lowercase();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let hb = h.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = h[start..].find(&n) {
+        let idx = start + rel;
+        let end = idx + n.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Infer automatic repository binding for a Gemini tab.
+/// Priority: (1) `mentioned_cycle_ids` -> (2) `mentioned_conversation_ids` ->
+/// (3) `detected_title`/`title` token match against `repos` -> (4) `mentioned_repo_hints`.
+/// Never overwrites a `"manual"` binding when `tab.bound_repo` is already set.
+pub fn infer_tab_repo_binding(
+    tab: &TabEntry,
+    cycles: &[CycleSummary],
+    repos: &[RepoSummary],
+    mentioned_repo_hints: &[String],
+) -> Option<String> {
+    if tab.kind != TabKind::Gemini {
+        return None;
+    }
+    if tab.repo_binding_source.as_deref() == Some("manual") && tab.bound_repo.is_some() {
+        return None;
+    }
+
+    // Priority 1: Explicit cycle ID mention -> cycle's repo_name
+    for cid in tab.mentioned_cycle_ids.iter().rev() {
+        if let Some(cyc) = cycles
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(cid) && !c.repo_name.trim().is_empty())
+        {
+            return Some(cyc.repo_name.trim().to_string());
+        }
+    }
+
+    // Priority 2: Mentioned Antigravity conversation UUID -> cycle's repo_name
+    for conv in tab.mentioned_conversation_ids.iter().rev() {
+        if let Some(cyc) = cycles.iter().find(|c| {
+            !c.repo_name.trim().is_empty()
+                && (c
+                    .conversation_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(conv))
+                    .unwrap_or(false)
+                    || c.conversation_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(conv)))
+        }) {
+            return Some(cyc.repo_name.trim().to_string());
+        }
+    }
+
+    // Sort known repos longest-name-first to avoid substring collisions
+    let mut sorted_repos: Vec<&RepoSummary> = repos
+        .iter()
+        .filter(|r| !r.name.trim().is_empty())
+        .collect();
+    sorted_repos.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+
+    // Priority 3: Title / detected_title token boundary match
+    let titles = [
+        tab.detected_title.as_deref().unwrap_or(""),
+        tab.title.as_str(),
+    ];
+    for repo in &sorted_repos {
+        if titles
+            .iter()
+            .any(|t| contains_token_case_insensitive(t, &repo.name))
+        {
+            return Some(repo.name.trim().to_string());
+        }
+    }
+
+    // Priority 4: Mentioned repo path/name hints from recent turns
+    for hint in mentioned_repo_hints.iter().rev() {
+        let h_trimmed = hint.trim().trim_end_matches(['/', '\\']);
+        if h_trimmed.is_empty() {
+            continue;
+        }
+        let h_base = h_trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(h_trimmed)
+            .to_ascii_lowercase();
+        for repo in &sorted_repos {
+            let rn = repo.name.trim().to_ascii_lowercase();
+            if h_base == rn || contains_token_case_insensitive(h_trimmed, &repo.name) {
+                return Some(repo.name.trim().to_string());
+            }
+        }
+    }
+
+    None
+}
+
+/// Hard safety gate for per-tab automatic continuation (`auto_continue`).
+/// Returns `true` only when the tab is opted in, below the circuit breaker streak,
+/// idle without pending questions/decisions/typing, and not linked to an actively executing cycle.
+pub fn should_auto_continue_tab(
+    tab: &TabEntry,
+    cycles: &[CycleSummary],
+    classification_kind: &str,
+    auto_continue_streak: u8,
+    max_streak: u8,
+) -> bool {
+    if !tab.auto_continue || tab.kind != TabKind::Gemini || tab.hibernated {
+        return false;
+    }
+    if auto_continue_streak >= max_streak {
+        return false;
+    }
+    if tab.user_typing_active
+        || tab.pending_question.is_some()
+        || tab.active_decision_card.is_some()
+    {
+        return false;
+    }
+    if matches!(
+        tab.status,
+        TabStatus::Streaming
+            | TabStatus::WaitingDecision
+            | TabStatus::WaitingQuestion
+            | TabStatus::Error
+            | TabStatus::Complete
+    ) {
+        return false;
+    }
+    if matches!(
+        classification_kind,
+        "WAITING_USER_DECISION" | "WAITING_USER_QUESTION" | "ALL_COMPLETE"
+    ) {
+        return false;
+    }
+    // Never auto-continue while a linked cycle is actively executing in Antigravity
+    for cycle in cycles {
+        let is_executing =
+            cycle.antigravity_running || cycle.status.eq_ignore_ascii_case("executing");
+        if !is_executing {
+            continue;
+        }
+        if WatchdogEngine::match_tab_for_cycle_any(std::slice::from_ref(tab), cycle).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detect assistant prose signaling that the MCP connector failed or could not be reached.
+pub fn detect_mcp_tool_failure_in_prose(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_failure_phrase = [
+        "nao tenho acesso",
+        "não tenho acesso",
+        "nao consegui acessar",
+        "não consegui acessar",
+        "cannot access",
+        "don't have access",
+        "do not have access",
+        "unable to connect",
+        "failed to invoke",
+        "ferramenta indisponivel",
+        "ferramenta indisponível",
+        "connector unavailable",
+        "extension is unavailable",
+        "extensao indisponivel",
+        "extensão indisponível",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if !has_failure_phrase {
+        return false;
+    }
+    [
+        "agy",
+        "orchestrator",
+        "mcp",
+        "poll_cycle",
+        "start_cycle",
+        "submit_review",
+        "ferramenta",
+        "connector",
+        "tool",
+    ]
+    .iter()
+    .any(|t| lower.contains(t))
 }
 
 #[cfg(test)]
@@ -894,10 +1403,14 @@ mod tests {
             url: "https://gemini.google.com/app/abc12345".into(),
             chat_id: Some("abc12345".into()),
             bound_repo: Some("Agy-gemini-orchestrator".into()),
+            repo_binding_source: None,
+            auto_continue: false,
             status,
             hibernated: false,
             user_typing_active: typing,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec!["cyc_abc123_0001".into()],
             mentioned_conversation_ids: vec![],
             updated_at: now_iso_utc(),
@@ -925,6 +1438,13 @@ mod tests {
             duration_ms: None,
             combined_total_tokens: None,
             visual_artifacts: vec![],
+            progress_pct: None,
+            stage_label: None,
+            linked_tab_label: None,
+            linked_tab_title: None,
+            linked_tab_status: None,
+            linked_tab_hibernated: false,
+            linked_tab_question: None,
         }
     }
 
@@ -1180,6 +1700,8 @@ mod tests {
                     "diffStatShort": "11 files, +2516 / -336",
                     "durationMs": 48250,
                     "combinedTotalTokens": 124500,
+                    "progressPct": 90,
+                    "stageLabel": "Aguardando revisão",
                     "visualArtifacts": [
                         { "index": 0, "fileName": "qa_before.png", "label": "Before" },
                         { "index": 1, "fileName": "qa_after.webp", "label": "After" }
@@ -1207,6 +1729,8 @@ mod tests {
         assert_eq!(rich.diff_stat_short.as_deref(), Some("11 files, +2516 / -336"));
         assert_eq!(rich.duration_ms, Some(48250));
         assert_eq!(rich.combined_total_tokens, Some(124500));
+        assert_eq!(rich.progress_pct, Some(90));
+        assert_eq!(rich.stage_label.as_deref(), Some("Aguardando revisão"));
         assert_eq!(
             rich.visual_artifacts,
             vec![
@@ -1229,5 +1753,319 @@ mod tests {
         assert_eq!(legacy.duration_ms, None);
         assert_eq!(legacy.combined_total_tokens, None);
         assert!(legacy.visual_artifacts.is_empty());
+    }
+
+    #[test]
+    fn parses_drive_status_snapshot_from_bridge_status() {
+        let cfg = HostConfig::default();
+        let payload = serde_json::json!({
+            "ok": true,
+            "server": { "activeRuns": 0, "lsConnected": true, "execBackend": "conversation" },
+            "driveStatus": {
+                "connected": true,
+                "backend": "api",
+                "accountEmail": "user@example.com",
+                "defaultFolder": "AGY-Colab",
+                "storageUsedBytes": 1024000,
+                "storageLimitBytes": 16106127360u64,
+                "oauthConfigured": true,
+                "localDriveRoot": null,
+                "activeTransfers": [
+                    {
+                        "transferId": "tr_1",
+                        "direction": "upload",
+                        "fileName": "pack.zip",
+                        "repoName": "QuoVadis",
+                        "drivePath": "AGY-Colab/QuoVadis/pack.zip",
+                        "transferredBytes": 512,
+                        "totalBytes": 1024,
+                        "pct": 50.0,
+                        "bytesPerSec": 256,
+                        "status": "running"
+                    }
+                ],
+                "watchedJobs": [
+                    {
+                        "id": "colab_1",
+                        "repoName": "QuoVadis",
+                        "repoPath": "c:\\src\\QuoVadis",
+                        "drivePath": "AGY-Colab/QuoVadis/out.zip",
+                        "localDestPath": "work/out.zip",
+                        "status": "watching"
+                    }
+                ]
+            }
+        });
+        let (conn, _, _, _) = parse_bridge_status_payload(&payload, &cfg);
+        assert!(conn.drive_status.connected);
+        assert_eq!(conn.drive_status.backend, "api");
+        assert_eq!(conn.drive_status.account_email.as_deref(), Some("user@example.com"));
+        assert_eq!(conn.drive_status.storage_used_bytes, Some(1024000));
+        assert_eq!(conn.drive_status.storage_limit_bytes, Some(16106127360u64));
+        assert!(conn.drive_status.oauth_configured);
+        assert_eq!(conn.drive_status.active_transfers.len(), 1);
+        assert_eq!(conn.drive_status.active_transfers[0].transfer_id, "tr_1");
+        assert_eq!(conn.drive_status.watched_jobs.len(), 1);
+        assert_eq!(conn.drive_status.watched_jobs[0].id, "colab_1");
+    }
+
+    #[test]
+    fn watchdog_prompts_use_poll_cycle_and_submit_review_and_respect_waiting_question() {
+        let mut engine = WatchdogEngine::default();
+        let cycle = sample_cycle("awaiting_review");
+        let cold_mcp = McpTelemetry {
+            last_mcp_activity_at: Some("2026-12-25T20:00:00Z".into()),
+            total_mcp_calls: 2,
+            connector_warm: false,
+            ..Default::default()
+        };
+
+        // Suppressed while tab is waiting on a natural-language question
+        let mut q_tab = sample_tab("gemini-1", TabStatus::WaitingQuestion, false);
+        q_tab.pending_question = Some(PendingQuestionPayload {
+            kind: "clarification".into(),
+            question_text: "Qual porta devo usar?".into(),
+            confidence: "high".into(),
+            matched_rule: Some("clarification_prompt".into()),
+            turn_hash: "abc12345".into(),
+            detected_at: None,
+        });
+        assert!(engine
+            .evaluate_cycles(&[q_tab], &[cycle.clone()], &cold_mcp, 1000)
+            .is_empty());
+
+        // Ready tab emits prompt using real MCP tool names (never get_cycle_status)
+        let ready = sample_tab("gemini-1", TabStatus::Idle, false);
+        assert!(engine
+            .evaluate_cycles(&[ready.clone()], &[cycle.clone()], &cold_mcp, 1000)
+            .is_empty());
+        let wakes = engine.evaluate_cycles(&[ready], &[cycle], &cold_mcp, 1003);
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].prompt.contains("poll_cycle(cycle_id=\"cyc_abc123_0001\", wait_seconds=0)"));
+        assert!(wakes[0].prompt.contains("submit_review"));
+        assert!(!wakes[0].prompt.contains("get_cycle_status"));
+
+        let nudge = engine
+            .on_tab_turn_settled("gemini-1", "NORMAL", &cold_mcp)
+            .expect("cold MCP nudge");
+        assert!(nudge.prompt.contains("poll_cycle(cycle_id=\"cyc_abc123_0001\", wait_seconds=0)"));
+        assert!(!nudge.prompt.contains("get_cycle_status"));
+    }
+
+    #[test]
+    fn match_tab_for_cycle_any_prefers_live_within_tier_and_enriches_hibernated_and_questions() {
+        let mut hib_explicit = sample_tab("gemini-hib", TabStatus::Hibernated, false);
+        hib_explicit.hibernated = true;
+        hib_explicit.mentioned_cycle_ids = vec!["cyc_abc123_0001".into()];
+        hib_explicit.bound_repo = Some("OtherRepo".into());
+
+        let mut live_repo_only = sample_tab("gemini-live-repo", TabStatus::Idle, false);
+        live_repo_only.mentioned_cycle_ids = vec![];
+        live_repo_only.bound_repo = Some("Agy-gemini-orchestrator".into());
+
+        let cycle = sample_cycle("awaiting_review");
+        // Live-only matcher skips hibernated explicit match and falls back to live repo tab
+        assert_eq!(
+            WatchdogEngine::match_tab_for_cycle(&[hib_explicit.clone(), live_repo_only.clone()], &cycle)
+                .map(|t| t.label.as_str()),
+            Some("gemini-live-repo")
+        );
+        // Any-tab matcher honors higher-priority explicit cycle mention even when hibernated
+        assert_eq!(
+            WatchdogEngine::match_tab_for_cycle_any(&[hib_explicit.clone(), live_repo_only.clone()], &cycle)
+                .map(|t| t.label.as_str()),
+            Some("gemini-hib")
+        );
+
+        // Within the same tier, live beats hibernated
+        let mut live_explicit = hib_explicit.clone();
+        live_explicit.label = "gemini-live-explicit".into();
+        live_explicit.hibernated = false;
+        live_explicit.status = TabStatus::WaitingQuestion;
+        live_explicit.pending_question = Some(PendingQuestionPayload {
+            kind: "confirmation".into(),
+            question_text: "Posso aplicar a migração?".into(),
+            confidence: "high".into(),
+            matched_rule: Some("confirmation_prompt".into()),
+            turn_hash: "h999".into(),
+            detected_at: None,
+        });
+        let mut cycles = vec![cycle];
+        enrich_cycles_with_tabs(&mut cycles, &[hib_explicit, live_explicit.clone()]);
+        assert_eq!(cycles[0].linked_tab_label.as_deref(), Some("gemini-live-explicit"));
+        assert!(!cycles[0].linked_tab_hibernated);
+        assert_eq!(cycles[0].linked_tab_status, Some(TabStatus::WaitingQuestion));
+        assert_eq!(
+            cycles[0].linked_tab_question.as_ref().map(|q| q.question_text.as_str()),
+            Some("Posso aplicar a migração?")
+        );
+    }
+
+    #[test]
+    fn parses_nb3_status_from_bridge_status_payload() {
+        let cfg = HostConfig::default();
+        let payload = serde_json::json!({
+            "ok": true,
+            "server": { "activeRuns": 0, "lsConnected": true, "execBackend": "conversation" },
+            "nb3Status": {
+                "running": true,
+                "paused": false,
+                "concurrency": 4,
+                "legacyActive": true,
+                "legacyLockHeld": true,
+                "counts": { "queued": 5, "running": 2, "completed": 10, "total": 17 }
+            }
+        });
+        let (conn, _, _, _) = parse_bridge_status_payload(&payload, &cfg);
+        let nb3 = conn.nb3_status.expect("nb3_status parsed");
+        assert_eq!(nb3.get("running").and_then(Value::as_bool), Some(true));
+        assert_eq!(nb3.get("legacyLockHeld").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            nb3.get("counts").and_then(|c| c.get("queued")).and_then(Value::as_u64),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn infers_tab_repo_binding_by_priority_and_respects_manual_binding() {
+        let repos = vec![
+            RepoSummary {
+                name: "Prisma".into(),
+                path: r"c:\src\Prisma".into(),
+                branch: Some("main".into()),
+                dirty: Some(false),
+            },
+            RepoSummary {
+                name: "Prisma-HDR".into(),
+                path: r"c:\src\Prisma-HDR".into(),
+                branch: Some("main".into()),
+                dirty: Some(false),
+            },
+            RepoSummary {
+                name: "ShadowHearts".into(),
+                path: r"c:\src\ShadowHearts".into(),
+                branch: Some("main".into()),
+                dirty: Some(false),
+            },
+        ];
+        let mut cyc = sample_cycle("awaiting_review");
+        cyc.id = "cyc_sh_99".into();
+        cyc.repo_name = "ShadowHearts".into();
+        cyc.conversation_id = Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into());
+
+        // Priority 1: cycle ID beats title match
+        let mut tab = sample_tab("gemini-1", TabStatus::Idle, false);
+        tab.bound_repo = None;
+        tab.title = "Prisma shader work".into();
+        tab.mentioned_cycle_ids = vec!["cyc_sh_99".into()];
+        assert_eq!(
+            infer_tab_repo_binding(&tab, &[cyc.clone()], &repos, &[]).as_deref(),
+            Some("ShadowHearts")
+        );
+
+        // Priority 2: conversation UUID
+        tab.mentioned_cycle_ids.clear();
+        tab.mentioned_conversation_ids = vec!["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into()];
+        assert_eq!(
+            infer_tab_repo_binding(&tab, &[cyc.clone()], &repos, &[]).as_deref(),
+            Some("ShadowHearts")
+        );
+
+        // Priority 3: title token match prefers longest repo name (`Prisma-HDR` over `Prisma`)
+        tab.mentioned_conversation_ids.clear();
+        tab.detected_title = Some("Fixing Prisma-HDR tonemap".into());
+        assert_eq!(
+            infer_tab_repo_binding(&tab, &[cyc.clone()], &repos, &[]).as_deref(),
+            Some("Prisma-HDR")
+        );
+
+        // Priority 4: mentionedRepoHints fallback
+        tab.detected_title = Some("Generic chat".into());
+        tab.title = "Gemini #1".into();
+        assert_eq!(
+            infer_tab_repo_binding(&tab, &[], &repos, &[r"C:\src\ShadowHearts\src".into()]).as_deref(),
+            Some("ShadowHearts")
+        );
+
+        // Manual binding is NEVER overwritten
+        tab.bound_repo = Some("Prisma".into());
+        tab.repo_binding_source = Some("manual".into());
+        tab.mentioned_cycle_ids = vec!["cyc_sh_99".into()];
+        assert!(infer_tab_repo_binding(&tab, &[cyc], &repos, &[]).is_none());
+    }
+
+    #[test]
+    fn auto_continue_enforces_safety_guards_and_circuit_breaker() {
+        let mut tab = sample_tab("gemini-1", TabStatus::Idle, false);
+        tab.auto_continue = true;
+
+        // Allowed when idle, opted in, streak < 3, no executing cycle
+        assert!(should_auto_continue_tab(&tab, &[], "PHASE_HANDOFF", 0, 3));
+        assert!(should_auto_continue_tab(&tab, &[], "NORMAL", 2, 3));
+
+        // Blocked by circuit breaker at streak == 3
+        assert!(!should_auto_continue_tab(&tab, &[], "PHASE_HANDOFF", 3, 3));
+
+        // Blocked when opted out
+        tab.auto_continue = false;
+        assert!(!should_auto_continue_tab(&tab, &[], "PHASE_HANDOFF", 0, 3));
+        tab.auto_continue = true;
+
+        // Blocked on ALL_COMPLETE / WAITING_USER_DECISION
+        assert!(!should_auto_continue_tab(&tab, &[], "ALL_COMPLETE", 0, 3));
+        assert!(!should_auto_continue_tab(&tab, &[], "WAITING_USER_DECISION", 0, 3));
+
+        // Blocked when pending_question is present
+        tab.pending_question = Some(PendingQuestionPayload {
+            kind: "clarification".into(),
+            question_text: "Qual opção?".into(),
+            confidence: "high".into(),
+            matched_rule: None,
+            turn_hash: "h1".into(),
+            detected_at: None,
+        });
+        assert!(!should_auto_continue_tab(&tab, &[], "NORMAL", 0, 3));
+        tab.pending_question = None;
+
+        // Blocked when user is typing
+        tab.user_typing_active = true;
+        assert!(!should_auto_continue_tab(&tab, &[], "NORMAL", 0, 3));
+        tab.user_typing_active = false;
+
+        // Blocked when linked cycle is executing in Antigravity
+        let mut exec_cycle = sample_cycle("executing");
+        exec_cycle.antigravity_running = true;
+        assert!(!should_auto_continue_tab(&tab, &[exec_cycle], "NORMAL", 0, 3));
+    }
+
+    #[test]
+    fn detects_mcp_tool_failure_prose_and_serializes_live_telemetry() {
+        assert!(detect_mcp_tool_failure_in_prose(
+            "Não consegui acessar a ferramenta @Agy Gemini Orchestrator MCP no momento."
+        ));
+        assert!(detect_mcp_tool_failure_in_prose(
+            "I cannot access the poll_cycle tool right now because the connector is unavailable."
+        ));
+        assert!(!detect_mcp_tool_failure_in_prose(
+            "All unit tests passed with zero warnings."
+        ));
+
+        let raw = serde_json::json!({
+            "activity": "calling_tool",
+            "activeToolLabel": "Agy Gemini Orchestrator",
+            "detectedModel": "2.5 Pro",
+            "streamingElapsedMs": 8200,
+            "silentStreamMs": 400,
+            "charsPerSec": 112.5,
+            "turnCount": 14,
+            "contextHeavy": false,
+            "truncationSignal": { "truncated": false, "continueButtonFound": false }
+        });
+        let parsed: crate::webview_manager::GeminiLiveTelemetry =
+            serde_json::from_value(raw).expect("parse GeminiLiveTelemetry");
+        assert_eq!(parsed.activity, "calling_tool");
+        assert_eq!(parsed.detected_model.as_deref(), Some("2.5 Pro"));
+        assert_eq!(parsed.turn_count, 14);
+        assert!(!parsed.context_heavy);
     }
 }

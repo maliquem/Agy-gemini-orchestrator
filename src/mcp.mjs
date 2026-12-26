@@ -11,6 +11,8 @@ import {
   resolveVerificationProfile,
 } from './config.mjs';
 import { isBuildQueueBlockedByOtherRepo, readBuildQueueSnapshot } from './executor.mjs';
+import { createDriveService } from './gdrive.mjs';
+import { createNb3QueueService } from './nb3_queue.mjs';
 import { TERMINAL_STATUSES } from './store.mjs';
 import {
   addRepoBrainNote,
@@ -282,6 +284,150 @@ export const TOOLS = [
       required: ['repo'],
     },
   },
+  {
+    name: 'drive_status',
+    description:
+      'Returns Google Drive connection status, active backend (api/local_fs/rclone), account email, storage quota, default folder, active transfers, and watched Colab jobs.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'drive_list',
+    description:
+      'Lists files and folders in Google Drive (annotating .ipynb and Colab files with isNotebook=true and colabUrl).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        drive_path: { type: 'string', description: 'Optional Drive folder path (e.g. "AGY-Colab/MyGame"). Omit for root or global search with query.' },
+        query: { type: 'string', description: 'Optional filename substring filter.' },
+        page_size: { type: 'integer', description: 'Max items to return (1-200, default 50).' },
+      },
+    },
+  },
+  {
+    name: 'drive_upload',
+    description:
+      'Uploads a file from an allowed repository to Google Drive (chunked 8 MiB resumable upload with in-place PATCH update when overwrite is true). Secret files and symlink escapes are blocked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'Allowed repository name or path.' },
+        local_path: { type: 'string', description: 'Relative path of the file inside the repository.' },
+        drive_path: { type: 'string', description: 'Optional destination path in Drive (defaults to <defaultFolder>/<repoName>/<fileName>).' },
+        overwrite: { type: 'boolean', description: 'Update existing file in place to keep Drive File ID stable for Colab (default true).' },
+      },
+      required: ['repo', 'local_path'],
+    },
+  },
+  {
+    name: 'drive_download',
+    description:
+      'Downloads a file from Google Drive into an allowed repository with streaming MD5 verification and atomic rename. Optional wait_timeout_sec (0-20s) polls briefly before suggesting colab_watch_job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'Allowed repository name or path.' },
+        local_path: { type: 'string', description: 'Relative destination path inside the repository.' },
+        file_id: { type: 'string', description: 'Google Drive file ID (provide file_id or drive_path).' },
+        drive_path: { type: 'string', description: 'Google Drive file path (provide drive_path or file_id).' },
+        wait_timeout_sec: { type: 'integer', description: 'Optional inline poll wait in seconds (clamped 0..20) if file is not ready yet.' },
+      },
+      required: ['repo', 'local_path'],
+    },
+  },
+  {
+    name: 'colab_watch_job',
+    description:
+      'Registers, lists, or cancels background Colab output watch jobs that automatically download finished Colab archives from Google Drive into an allowed repository.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['watch', 'list', 'cancel'], description: 'Action to perform (default "list").' },
+        repo: { type: 'string', description: 'Allowed repository name or path (required for action="watch").' },
+        drive_path: { type: 'string', description: 'Drive path of expected Colab output file (for action="watch").' },
+        file_id: { type: 'string', description: 'Optional Drive file ID to watch instead of drive_path.' },
+        local_path: { type: 'string', description: 'Relative destination path inside the repository (required for action="watch").' },
+        notebook_url: { type: 'string', description: 'Optional Colab notebook URL for tracking.' },
+        cycle_id: { type: 'string', description: 'Optional associated Carbon Loop cycle ID.' },
+        job_id: { type: 'string', description: 'Job ID to cancel (required for action="cancel").' },
+        only_newer: { type: 'boolean', description: 'If true, only ingest file updates with modifiedTime >= watch start time.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'nb3_queue_status',
+    description:
+      'Returns native NB3 (Nano Banana 3) image generation queue status, active items, quota/pause window, legacy RODAR.bat lock status, and recent batches.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batch_id: { type: 'string', description: 'Optional batch ID filter for listed items.' },
+        status: { type: 'string', description: 'Optional item status filter (queued|running|validating|completed|failed|cancelled|paused).' },
+        repo: { type: 'string', description: 'Optional repository filter.' },
+        limit: { type: 'integer', description: 'Max items to include when filtering (default 50).' },
+      },
+    },
+  },
+  {
+    name: 'nb3_queue_add',
+    description:
+      'Dynamically enqueues one image or a batch of images to the native NB3 (Nano Banana 3) queue without opening RODAR.bat, delivering verified outputs and waking the originating session on completion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'Allowed repository name or path.' },
+        input_path: { type: 'string', description: 'Relative path of reference input image inside the repo (for single-item enqueue).' },
+        dest_path: { type: 'string', description: 'Relative destination path inside the repo (optional; defaults to work/nb3_output/<file>).' },
+        dest_dir: { type: 'string', description: 'Optional relative destination directory for batch delivery & manifest.' },
+        prompt: { type: 'string', description: 'NB3 generation/edit prompt (required for single-item enqueue).' },
+        aspect_ratio: { type: 'string', description: 'Output aspect ratio (auto|1:1|16:9|4:3|3:2|2:3|9:16|21:9).' },
+        resolution: { type: 'string', description: 'Target resolution (1K|2K|4K|highest).' },
+        model: { type: 'string', description: 'Executor model (default gemini-helium-low).' },
+        mode: { type: 'string', description: 'Prompt/processing mode (generic|retrato|titulo|pedaco|cena|lateral|icones).' },
+        priority: { type: 'integer', description: 'Priority 0..10 (higher runs first, default 5).' },
+        batch_id: { type: 'string', description: 'Optional existing or custom batch ID to append items to.' },
+        label: { type: 'string', description: 'Human-readable label for the batch or item.' },
+        notify_on: { type: 'string', enum: ['batch', 'item', 'both'], description: 'When to emit delivery wakeups (default "batch").' },
+        source_tab_label: { type: 'string', description: 'Optional AGY Desktop Gemini tab label to wake upon delivery.' },
+        source_chat_id: { type: 'string', description: 'Optional Gemini Web chat ID for session wakeup matching.' },
+        source_conversation_id: { type: 'string', description: 'Optional Antigravity conversation ID to wake/resume.' },
+        wake_mode: { type: 'string', enum: ['inbox', 'resume_session', 'none'], description: 'Session wakeup strategy (default "resume_session" if source_conversation_id is set, else "inbox").' },
+        items: {
+          type: 'array',
+          description: 'Optional array of item specs for batch enqueueing (each with input_path, prompt, optional dest_path, aspect_ratio, resolution, priority, label).',
+          items: { type: 'object' },
+        },
+      },
+    },
+  },
+  {
+    name: 'nb3_queue_manage',
+    description:
+      'Dynamically manages the native NB3 queue: list, remove, cancel, reorder, pause, resume, retry, set_concurrency, import_legacy (read-only sync from _gemini/fila.json), or supersede_legacy (requires confirm=true to stop RODAR.bat/rodar.py).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'remove', 'cancel', 'reorder', 'pause', 'resume', 'retry', 'set_concurrency', 'import_legacy', 'supersede_legacy'],
+          description: 'Management action to perform.',
+        },
+        item_id: { type: 'string', description: 'Target NB3 queue item ID.' },
+        batch_id: { type: 'string', description: 'Target NB3 batch ID.' },
+        new_index: { type: 'integer', description: 'Target 0-based queue index for action="reorder".' },
+        ordered_ids: { type: 'array', items: { type: 'string' }, description: 'Explicit item ID order for action="reorder".' },
+        direction: { type: 'string', enum: ['up', 'down', 'top', 'bottom'], description: 'Relative move direction for action="reorder".' },
+        concurrency: { type: 'integer', description: 'Worker concurrency 1..8 for action="set_concurrency".' },
+        reason: { type: 'string', description: 'Optional reason for action="pause".' },
+        confirm: { type: 'boolean', description: 'Must be true for action="supersede_legacy".' },
+        legacy_dir: { type: 'string', description: 'Optional legacy _gemini directory override.' },
+        status: { type: 'string', description: 'Optional status filter for action="list".' },
+        repo: { type: 'string', description: 'Optional repo filter for action="list".' },
+        limit: { type: 'integer', description: 'Max items for action="list".' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 function okJson(obj) {
@@ -450,8 +596,39 @@ export function summarizeCycleForPoll(
   };
 }
 
-export function createMcpDispatcher({ config, store, executor, readOnly = false }) {
+export function createMcpDispatcher({
+  config,
+  store,
+  executor,
+  readOnly = false,
+  allowDrive = false,
+  driveService = null,
+  nb3Service = null,
+}) {
   const blockedPollStreaks = new Map(); // cycleId -> consecutive poll count
+  let ownedDriveService = null;
+  let ownedNb3Service = null;
+  const getDriveService = () => {
+    if (driveService) return driveService;
+    if (!ownedDriveService) {
+      ownedDriveService = createDriveService({
+        dataDir: store?.dataDir,
+        config,
+      });
+    }
+    return ownedDriveService;
+  };
+  const getNb3Service = () => {
+    if (nb3Service) return nb3Service;
+    if (!ownedNb3Service) {
+      ownedNb3Service = createNb3QueueService({
+        dataDir: store?.dataDir,
+        config,
+        getAllowedRepos: () => resolveLiveAllowedRepos(config),
+      });
+    }
+    return ownedNb3Service;
+  };
 
   const updateBlockedStreak = (cycle, running, buildQueue) => {
     const blocked = isBuildQueueBlockedByOtherRepo(buildQueue, cycle, running);
@@ -888,6 +1065,222 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
             return okJson(clearRepoBrainNotes(repo, { dataDir }));
           }
           return errText(`Unknown repo_brain action: ${args.action}`);
+        }
+
+        case 'drive_status': {
+          const drive = getDriveService();
+          return okJson(await drive.getStatus());
+        }
+
+        case 'drive_list': {
+          const drive = getDriveService();
+          return okJson(
+            await drive.listDriveFiles({
+              drivePath: args.drive_path || '',
+              query: args.query || '',
+              pageSize: args.page_size,
+            }),
+          );
+        }
+
+        case 'drive_upload': {
+          if (readOnly && !allowDrive) {
+            return errText(
+              'drive_upload is disabled in read-only stdio mode. Run the HTTP server or pass --allow-drive to stdio.',
+            );
+          }
+          const drive = getDriveService();
+          return okJson(
+            await drive.uploadToDrive({
+              repo: args.repo,
+              localPath: args.local_path,
+              drivePath: args.drive_path || '',
+              overwrite: args.overwrite !== false,
+            }),
+          );
+        }
+
+        case 'drive_download': {
+          if (readOnly && !allowDrive) {
+            return errText(
+              'drive_download is disabled in read-only stdio mode. Run the HTTP server or pass --allow-drive to stdio.',
+            );
+          }
+          const drive = getDriveService();
+          const rawWait = Number(args.wait_timeout_sec ?? 0);
+          const waitSec = Number.isFinite(rawWait) ? Math.max(0, Math.min(20, rawWait)) : 0;
+          const fileId = String(args.file_id || '').trim();
+          const drivePath = String(args.drive_path || '').trim();
+          if (!fileId && !drivePath) {
+            return errText('Either "file_id" or "drive_path" is required.');
+          }
+          if (waitSec > 0) {
+            const deadline = Date.now() + waitSec * 1000;
+            const sig = rpcCtx?.signal || null;
+            while (Date.now() < deadline) {
+              if (sig?.aborted) break;
+              const meta = await drive.getDriveItemMeta({ fileId, drivePath });
+              if (meta && !meta.isFolder && Number(meta.size) > 0) break;
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) break;
+              await new Promise((resolve) => {
+                let done = false;
+                const finish = () => {
+                  if (done) return;
+                  done = true;
+                  clearTimeout(timer);
+                  sig?.removeEventListener?.('abort', finish);
+                  resolve();
+                };
+                const timer = setTimeout(finish, Math.min(1500, remainingMs));
+                timer.unref?.();
+                if (sig?.aborted) finish();
+                else sig?.addEventListener?.('abort', finish, { once: true });
+              });
+            }
+            if (sig?.aborted) {
+              return okJson({
+                ok: false,
+                ready: false,
+                aborted: true,
+                message: 'drive_download wait cancelled by caller.',
+              });
+            }
+            const finalMeta = await drive.getDriveItemMeta({ fileId, drivePath });
+            if (!finalMeta || finalMeta.isFolder) {
+              return okJson({
+                ok: false,
+                ready: false,
+                waited_sec: waitSec,
+                message: `Drive file "${drivePath || fileId}" is not available yet after waiting ${waitSec}s. Register a background watcher with colab_watch_job(action="watch", repo=..., drive_path=..., local_path=...) to auto-download it when Colab finishes.`,
+              });
+            }
+          }
+          return okJson(
+            await drive.downloadFromDrive({
+              repo: args.repo,
+              localPath: args.local_path,
+              fileId,
+              drivePath,
+            }),
+          );
+        }
+
+        case 'colab_watch_job': {
+          const drive = getDriveService();
+          const action = String(args.action || 'list').trim().toLowerCase();
+          if (action === 'list') {
+            const jobs = drive.listColabJobs();
+            return okJson({ ok: true, count: jobs.length, jobs });
+          }
+          if (readOnly && !allowDrive) {
+            return errText(
+              `colab_watch_job(action="${action}") is disabled in read-only stdio mode. Run the HTTP server or pass --allow-drive to stdio.`,
+            );
+          }
+          if (action === 'watch') {
+            const job = drive.watchColabJob({
+              repo: args.repo,
+              drivePath: args.drive_path || '',
+              fileId: args.file_id || '',
+              localPath: args.local_path,
+              notebookUrl: args.notebook_url || '',
+              cycleId: args.cycle_id || '',
+              onlyNewer: Boolean(args.only_newer),
+            });
+            return okJson({ ok: true, job });
+          }
+          if (action === 'cancel') {
+            if (!args.job_id) return errText('job_id is required for action="cancel".');
+            const job = drive.cancelColabJob(args.job_id);
+            return okJson({ ok: true, job });
+          }
+          return errText(`Unknown colab_watch_job action: ${args.action}`);
+        }
+
+        case 'nb3_queue_status': {
+          const nb3 = getNb3Service();
+          const status = nb3.getStatus();
+          const hasFilter = Boolean(args.batch_id || args.status || args.repo);
+          const items = hasFilter
+            ? nb3.listItems({
+                batchId: args.batch_id || '',
+                status: args.status || '',
+                repo: args.repo || '',
+                limit: args.limit || 50,
+              })
+            : undefined;
+          return okJson({ ok: true, ...status, ...(items ? { items } : {}) });
+        }
+
+        case 'nb3_queue_add': {
+          if (readOnly && !nb3Service) {
+            return errText(
+              'nb3_queue_add requires the running HTTP server (`node src/cli.mjs serve`) so the background NB3 worker executes.',
+            );
+          }
+          const nb3 = getNb3Service();
+          const notifyOn = String(args.notify_on || 'batch').trim().toLowerCase();
+          const res = nb3.enqueue({
+            repo: args.repo,
+            inputPath: args.input_path,
+            destPath: args.dest_path,
+            destDir: args.dest_dir,
+            prompt: args.prompt,
+            aspectRatio: args.aspect_ratio,
+            resolution: args.resolution,
+            model: args.model,
+            mode: args.mode,
+            priority: args.priority,
+            batchId: args.batch_id,
+            label: args.label,
+            delivery: {
+              ...(args.dest_dir ? { destDir: args.dest_dir } : {}),
+              onItemComplete: notifyOn === 'item' || notifyOn === 'both',
+              onBatchComplete: notifyOn === 'batch' || notifyOn === 'both',
+            },
+            sourceSession: {
+              tabLabel: args.source_tab_label,
+              chatId: args.source_chat_id,
+              conversationId: args.source_conversation_id,
+              wakeMode: args.wake_mode,
+            },
+            ...(Array.isArray(args.items) ? { items: args.items } : {}),
+          });
+          return okJson(res);
+        }
+
+        case 'nb3_queue_manage': {
+          const nb3 = getNb3Service();
+          const action = String(args.action || '').trim().toLowerCase();
+          if (action === 'list') {
+            const items = nb3.listItems({
+              batchId: args.batch_id || '',
+              status: args.status || '',
+              repo: args.repo || '',
+              limit: args.limit || 100,
+            });
+            return okJson({ ok: true, count: items.length, items });
+          }
+          if (readOnly && !nb3Service) {
+            return errText(
+              `nb3_queue_manage(action="${action}") requires the running HTTP server (\`node src/cli.mjs serve\`).`,
+            );
+          }
+          return okJson(
+            await nb3.control({
+              action,
+              itemId: args.item_id,
+              batchId: args.batch_id,
+              newIndex: args.new_index,
+              orderedIds: args.ordered_ids,
+              direction: args.direction,
+              concurrency: args.concurrency,
+              reason: args.reason,
+              confirm: args.confirm,
+              legacyDir: args.legacy_dir,
+            }),
+          );
         }
 
         default:

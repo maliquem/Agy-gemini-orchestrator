@@ -19,7 +19,10 @@
         <button type="button" id="gem-dd-btn" class="gbtn row" data-a="gd" aria-haspopup="dialog" aria-controls="gem-pop" aria-expanded="false" title="Conversas Gemini">
           <span id="gem-dot" class="dot" aria-hidden="true"></span>
           <span id="gem-lbl" class="tab-t">Gemini</span>
+          <span id="gem-sub" class="gsub num" hidden></span>
           <span id="gem-cnt" class="bcnt num">0</span>
+          <span id="gem-hib" class="bcnt hib num" hidden title="Conversas hibernadas"></span>
+          <span id="gem-q" class="bcnt qask num" hidden title="Perguntas pendentes"></span>
           <i data-ic="chv"></i>
         </button>
         <button type="button" class="gadd" data-a="og" aria-label="Novo chat Gemini" title="Novo chat Gemini"><i data-ic="pls"></i></button>
@@ -31,6 +34,7 @@
         <button type="button" class="btn bg" data-a="oh" title="Antigravity Hub"><i data-ic="hub"></i><span id="agy-l">Antigravity</span></button>
         <button type="button" class="btn bg" data-a="or" title="Antigravity Remoto"><i data-ic="rem"></i><span>Remoto</span></button>
         <button type="button" class="btn bg" data-a="ot" title="AGY Toolkit"><i data-ic="tk"></i><span>Toolkit</span></button>
+        <button type="button" class="btn bg" data-a="oc" title="Google Colab"><i data-ic="col"></i><span>Colab</span></button>
         <button type="button" id="b-split" class="btn bg" data-a="sp" aria-pressed="false" title="Dividir tela (Ctrl+\)"><i data-ic="sp"></i><span>Dividir</span></button>
         <button type="button" id="b-swap" class="b-ico" data-a="swp" aria-label="Inverter painéis" title="Inverter painéis (Ctrl+Shift+\)" hidden><i data-ic="swp"></i></button>
         <div id="sp-pres" class="row sp-pres" role="group" aria-label="Proporção da tela dividida" hidden>
@@ -46,7 +50,9 @@
       </button>
       <button type="button" id="usage-capsule" class="cap row" data-a="ou" aria-label="Usage Monitor"></button>
       <span class="vsep" aria-hidden="true"></span>
-      <button type="button" class="btn bg" data-a="mp" aria-haspopup="dialog" aria-controls="plugins-modal"><i data-ic="plg"></i><span>Plugins</span></button>
+      <button type="button" id="b-drv" class="btn bg" data-a="md" aria-haspopup="dialog" aria-controls="drive-modal" title="Google Drive e Colab"><span id="drv-dot" class="dot d-slp" aria-hidden="true"></span><span>Drive</span><span id="drv-cnt" class="bcnt num" hidden>0</span></button>
+      <button type="button" id="b-nb3" class="btn bg" data-a="mn3" aria-haspopup="dialog" aria-controls="nb3-modal" title="Fila NB3 (Nano Banana 3)"><span id="nb3-dot" class="dot d-slp" aria-hidden="true"></span><span id="nb3-lbl">NB3</span><span id="nb3-cnt" class="bcnt num" hidden>0</span></button>
+      <button type="button" class="btn bg" data-a="mp" aria-haspopup="dialog" aria-controls="plugins-modal" title="Plugins e extensões"><i data-ic="plg"></i><span>Plugins</span></button>
       <button type="button" class="btn bg" data-a="mh" aria-haspopup="dialog" aria-controls="host-modal"><span id="h-dot" class="dot d-ok" aria-hidden="true"></span><span id="h-lbl">Local 24/7</span></button>
     </div>
   </header>
@@ -74,8 +80,10 @@
       <div id="live-stream" class="stream" aria-live="polite">
         <section id="dec-slot" class="dec-slot col" aria-label="Decisões"></section>
         <section id="cyc-slot" class="cyc-slot col" aria-label="Ciclos"></section>
+        <section id="drv-slot" class="drv-slot col" aria-label="Google Drive e Colab"></section>
         <section id="not-slot" aria-label="Avisos"></section>
       </div>
+      <div id="qa-strip" class="qa-strip row" role="toolbar" aria-label="Ações rápidas Gemini" hidden></div>
       <form id="c-form" class="comp col" novalidate>
         <div class="row">
           <label class="sr" for="c-tgt">Sessão</label>
@@ -149,9 +157,14 @@
       <div id="dm-sum" class="dm-sum mono" hidden></div>
       <div id="dm-diff" class="dpre mono" role="region" aria-label="Diff unificado"></div>
     </div>
-    <div class="m-ft btw">
+    <div class="m-ft btw wrap">
       <span class="sub">Visualização segura · segredos redigidos</span>
-      <button type="button" class="btn bs sm" data-x="1">Fechar</button>
+      <div class="row wrap">
+        <p id="dm-msg" class="fb" role="status" hidden></p>
+        <button type="button" id="b-dm-diff" class="btn bs sm" data-a="dmdiff" title="Enviar diff do ciclo para o Gemini">Enviar Diff p/ Gemini</button>
+        <button type="button" id="b-dm-vis" class="btn bs sm" data-a="dmvis" title="Enviar captura visual para o Gemini" hidden>Enviar Captura p/ Gemini</button>
+        <button type="button" class="btn bs sm" data-x="1">Fechar</button>
+      </div>
     </div>
   </div>
 </div>
@@ -224,6 +237,188 @@
         <button type="submit" id="b-hs" class="btn bp">Salvar</button>
       </div>
     </form>
+  </div>
+</div>
+
+<div id="drive-modal" class="mb" role="dialog" aria-modal="true" aria-labelledby="drm-t" hidden>
+  <div class="md md-xl col">
+    <div class="m-hd btw">
+      <div class="col dm-hcol">
+        <div class="row wrap">
+          <h2 id="drm-t" class="m-t">Google Drive e Colab</h2>
+          <span id="dm-drv-pill" class="pill"><span id="dm-drv-dot" class="dot d-slp" aria-hidden="true"></span><span id="dm-drv-b">Desconectado</span></span>
+        </div>
+        <span id="dm-drv-meta" class="sub num">Nenhuma conta conectada</span>
+      </div>
+      <div class="row">
+        <button type="button" class="btn bs sm" data-a="oc" title="Abrir Google Colab"><i data-ic="col"></i><span>Abrir Colab</span></button>
+        <button type="button" class="btn bg sm" data-a="ocr" title="Abrir Colab na direita"><i data-ic="sr"></i><span>Colab na direita</span></button>
+        <button type="button" class="b-ico" data-x="1" aria-label="Fechar"><i data-ic="x"></i></button>
+      </div>
+    </div>
+
+    <div class="drv-bar col">
+      <div class="btw wrap">
+        <div class="row wrap">
+          <button type="button" id="b-doa" class="btn bp sm" data-a="doa"><i data-ic="drv"></i><span>Conectar Google (OAuth)</span></button>
+          <button type="button" id="b-dtcfg" class="btn bs sm" data-a="dtcfg" aria-expanded="false" aria-controls="drv-cfg">Configurar</button>
+          <button type="button" id="b-drs" class="btn bg sm" data-a="drs">Atualizar</button>
+        </div>
+        <button type="button" id="b-ddis" class="btn bd sm" data-a="ddis" hidden>Desconectar</button>
+      </div>
+      <form id="drv-cfg" class="drv-cfg col" hidden novalidate>
+        <div class="m-grid2">
+          <div class="col"><label class="lbl" for="d-fld">Pasta padrão no Drive</label><input id="d-fld" class="inp inp-sm mono" type="text" placeholder="AGY-Colab" autocomplete="off"/></div>
+          <div class="col"><label class="lbl" for="d-cid">Credencial OAuth Desktop (JSON ou Client ID)</label><input id="d-cid" class="inp inp-sm mono" type="text" placeholder="Cole JSON ou Client ID" autocomplete="off"/></div>
+          <div class="col"><label class="lbl" for="d-sec">Client Secret (opcional)</label><input id="d-sec" class="inp inp-sm mono" type="password" placeholder="Opcional para PKCE" autocomplete="off"/></div>
+          <div class="col"><label class="lbl" for="d-loc">Pasta local do Drive (fallback)</label><input id="d-loc" class="inp inp-sm mono" type="text" placeholder="Ex.: G:\Meu Drive" autocomplete="off"/></div>
+        </div>
+        <div class="btw wrap">
+          <span class="sub">OAuth 2.0 PKCE local sem DriveFS ou rclone.</span>
+          <button type="submit" id="b-dcfg" class="btn bs sm">Salvar configuração</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="drv-nav">
+      <div class="seg seg-3" role="tablist" aria-label="Seções do Google Drive">
+        <button type="button" id="dt-files" class="sbtn on" role="tab" aria-selected="true" aria-controls="d-pan-files" data-a="dtab" data-t="files">Arquivos no Drive</button>
+        <button type="button" id="dt-transfer" class="sbtn" role="tab" aria-selected="false" aria-controls="d-pan-transfer" data-a="dtab" data-t="transfer">Enviar e Baixar</button>
+        <button type="button" id="dt-jobs" class="sbtn" role="tab" aria-selected="false" aria-controls="d-pan-jobs" data-a="dtab" data-t="jobs">Lotes Colab</button>
+      </div>
+    </div>
+
+    <div class="drv-body col">
+      <section id="d-pan-files" class="drv-pan col" role="tabpanel" aria-labelledby="dt-files">
+        <form id="d-list-form" class="drv-fbar row" novalidate>
+          <button type="button" class="b-ico" data-a="dup" aria-label="Pasta acima" title="Pasta acima"><i data-ic="up"></i></button>
+          <label class="sr" for="d-path">Pasta no Drive</label>
+          <input id="d-path" class="inp inp-sm mono" type="text" placeholder="AGY-Colab" autocomplete="off"/>
+          <label class="sr" for="d-q">Buscar no Drive</label>
+          <input id="d-q" class="inp inp-sm" type="text" placeholder="Buscar arquivo..." autocomplete="off"/>
+          <label class="sr" for="d-repo">Repositório destino</label>
+          <select id="d-repo" class="c-sel drv-repo"></select>
+          <button type="submit" id="b-dls" class="btn bs sm">Listar</button>
+        </form>
+        <div id="d-files" class="dlist col" aria-label="Arquivos no Drive"></div>
+      </section>
+
+      <section id="d-pan-transfer" class="drv-pan col" role="tabpanel" aria-labelledby="dt-transfer" hidden>
+        <div class="drv-forms">
+          <form id="d-up-form" class="drv-fcol col" novalidate>
+            <h3 class="pt row"><i data-ic="ul"></i><span>Enviar para o Drive</span></h3>
+            <div class="col"><label class="lbl" for="d-up-repo">Repositório</label><select id="d-up-repo" class="c-sel"></select></div>
+            <div class="col"><label class="lbl" for="d-up-loc">Arquivo local no repo</label><input id="d-up-loc" class="inp inp-sm mono" type="text" placeholder="work/pack.zip" autocomplete="off"/></div>
+            <div class="col"><label class="lbl" for="d-up-dp">Destino no Drive (opcional)</label><input id="d-up-dp" class="inp inp-sm mono" type="text" placeholder="AGY-Colab/pack.zip" autocomplete="off"/></div>
+            <div class="row"><button type="submit" id="b-dup" class="btn bp sm">Enviar</button></div>
+          </form>
+          <form id="d-dl-form" class="drv-fcol col" novalidate>
+            <h3 class="pt row"><i data-ic="dl"></i><span>Baixar do Drive</span></h3>
+            <div class="col"><label class="lbl" for="d-dl-repo">Repositório</label><select id="d-dl-repo" class="c-sel"></select></div>
+            <div class="col"><label class="lbl" for="d-dl-src">Caminho ou ID no Drive</label><input id="d-dl-src" class="inp inp-sm mono" type="text" placeholder="Caminho ou ID no Drive" autocomplete="off"/></div>
+            <div class="col"><label class="lbl" for="d-dl-loc">Destino local no repo</label><input id="d-dl-loc" class="inp inp-sm mono" type="text" placeholder="work/drive/saida.zip" autocomplete="off"/></div>
+            <div class="row"><button type="submit" id="b-ddl" class="btn bp sm">Baixar</button></div>
+          </form>
+        </div>
+        <div id="d-xfers" class="dlist col" aria-label="Transferências ativas"></div>
+      </section>
+
+      <section id="d-pan-jobs" class="drv-pan col" role="tabpanel" aria-labelledby="dt-jobs" hidden>
+        <form id="d-watch-form" class="drv-wform col" novalidate>
+          <div class="m-grid2">
+            <div class="col"><label class="lbl" for="d-w-repo">Repositório</label><select id="d-w-repo" class="c-sel"></select></div>
+            <div class="col"><label class="lbl" for="d-w-dp">Caminho ou ID no Drive</label><input id="d-w-dp" class="inp inp-sm mono" type="text" placeholder="Caminho ou ID no Drive" autocomplete="off"/></div>
+            <div class="col"><label class="lbl" for="d-w-loc">Destino local no repo</label><input id="d-w-loc" class="inp inp-sm mono" type="text" placeholder="work/colab/out.zip" autocomplete="off"/></div>
+            <div class="col"><label class="lbl" for="d-w-nb">URL do notebook Colab (opcional)</label><input id="d-w-nb" class="inp inp-sm mono" type="url" placeholder="URL do Colab (opcional)" autocomplete="off"/></div>
+          </div>
+          <div class="btw wrap">
+            <span class="sub">Baixa automaticamente quando o Colab gravar uma versão nova.</span>
+            <button type="submit" id="b-dw" class="btn bp sm">Vigiar saída</button>
+          </div>
+        </form>
+        <div id="d-jobs" class="dlist col" aria-label="Lotes Colab vigiados"></div>
+      </section>
+    </div>
+
+    <div class="m-ft btw">
+      <span class="sub">Sessões worker também enviam e baixam via MCP e CLI.</span>
+      <div class="row">
+        <p id="d-msg" class="fb" role="status" hidden></p>
+        <button type="button" class="btn bs sm" data-x="1">Fechar</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="nb3-modal" class="mb" role="dialog" aria-modal="true" aria-labelledby="n3m-t" hidden>
+  <div class="md md-xl col">
+    <div class="m-hd btw">
+      <div class="col dm-hcol">
+        <div class="row wrap">
+          <h2 id="n3m-t" class="m-t">Fila NB3 — Nano Banana 3</h2>
+          <span id="nb3-m-pill" class="pill"><span id="nb3-m-dot" class="dot d-slp" aria-hidden="true"></span><span id="nb3-m-st">Ociosa</span></span>
+          <span id="nb3-leg-pill" class="pill cold" hidden><span class="dot d-warn" aria-hidden="true"></span><span>RODAR.bat ativo</span></span>
+        </div>
+        <span id="nb3-m-meta" class="sub num">Worker nativo sem janela .bat</span>
+      </div>
+      <button type="button" class="b-ico" data-x="1" aria-label="Fechar"><i data-ic="x"></i></button>
+    </div>
+
+    <div class="drv-bar col">
+      <div class="btw wrap">
+        <div class="row wrap">
+          <button type="button" id="b-n3-pr" class="btn bs sm" data-a="n3p">Pausar fila</button>
+          <button type="button" id="b-n3-imp" class="btn bs sm" data-a="n3imp">Importar fila.json</button>
+          <button type="button" id="b-n3-tog" class="btn bp sm" data-a="n3tog" aria-expanded="false" aria-controls="nb3-add-form">Adicionar item à fila</button>
+          <button type="button" id="b-n3-ref" class="btn bg sm" data-a="n3r">Atualizar</button>
+        </div>
+        <button type="button" id="b-n3-sup" class="btn bd sm" data-a="n3sup" hidden>Assumir controle do .bat</button>
+      </div>
+      <form id="nb3-add-form" class="drv-cfg col" hidden novalidate>
+        <div class="m-grid2">
+          <div class="col"><label class="lbl" for="n3-repo">Repositório</label><select id="n3-repo" class="c-sel"></select></div>
+          <div class="col"><label class="lbl" for="n3-in">Caminho de entrada</label><input id="n3-in" class="inp inp-sm mono" type="text" placeholder="work/sprites/hero.png" autocomplete="off"/></div>
+          <div class="col"><label class="lbl" for="n3-out">Destino / Saída</label><input id="n3-out" class="inp inp-sm mono" type="text" placeholder="work/ampliadas" autocomplete="off"/></div>
+          <div class="col"><label class="lbl" for="n3-prompt">Prompt</label><input id="n3-prompt" class="inp inp-sm" type="text" placeholder="Upscale 4x preservando traço" autocomplete="off"/></div>
+          <div class="col">
+            <label class="lbl" for="n3-ar">Proporção</label>
+            <select id="n3-ar" class="c-sel">
+              <option value="auto">auto</option>
+              <option value="1:1">1:1</option>
+              <option value="16:9">16:9</option>
+              <option value="4:3">4:3</option>
+            </select>
+          </div>
+          <div class="col"><label class="lbl" for="n3-pri">Prioridade (0-10)</label><input id="n3-pri" class="inp inp-sm num" type="number" min="0" max="10" value="5"/></div>
+          <div class="col"><label class="lbl" for="n3-wake">Sessão Gemini para acordar</label><select id="n3-wake" class="c-sel"></select></div>
+          <div class="col"><label class="lbl" for="n3-conv">ID da conversa (opcional)</label><input id="n3-conv" class="inp inp-sm mono" type="text" placeholder="conv-id (opcional)" autocomplete="off"/></div>
+        </div>
+        <div class="btw wrap">
+          <span class="sub">Entrega verificada por SHA-256 e notifica a sessão ao concluir.</span>
+          <button type="submit" id="b-n3-add" class="btn bp sm">Enfileirar</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="drv-nav">
+      <div class="seg seg-3" role="tablist" aria-label="Seções da fila NB3">
+        <button type="button" id="nt-queue" class="sbtn on" role="tab" aria-selected="true" data-a="n3tab" data-t="queue">Fila</button>
+        <button type="button" id="nt-done" class="sbtn" role="tab" aria-selected="false" data-a="n3tab" data-t="done">Concluídos</button>
+        <button type="button" id="nt-batches" class="sbtn" role="tab" aria-selected="false" data-a="n3tab" data-t="batches">Lotes</button>
+      </div>
+    </div>
+
+    <div class="drv-body col">
+      <div id="nb3-list" class="dlist col" aria-label="Itens da fila NB3"></div>
+    </div>
+
+    <div class="m-ft btw">
+      <span id="nb3-ft-info" class="sub num">Fila nativa integrada ao daemon</span>
+      <div class="row">
+        <p id="n3-msg" class="fb" role="status" hidden></p>
+        <button type="button" class="btn bs sm" data-x="1">Fechar</button>
+      </div>
+    </div>
   </div>
 </div>
 

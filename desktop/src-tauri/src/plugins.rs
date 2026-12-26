@@ -1,5 +1,5 @@
 use crate::services::{build_cli_command, configure_background_command, locate_agy_cli, locate_node_cli, strip_ansi_codes};
-use crate::telemetry::{now_iso_utc, now_unix_ms, user_home_dir};
+use crate::telemetry::{now_iso_utc, now_unix_ms, unix_secs_to_iso_utc, user_home_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -12,6 +12,7 @@ pub const HIGH_QUOTA_WARN_THRESHOLD_PCT: f64 = 85.0;
 const HIGH_QUOTA_RESET_HYSTERESIS_PCT: f64 = 80.0;
 const HIGH_QUOTA_COOLDOWN_SECS: u64 = 900;
 const SNAPSHOT_FRESH_MAX_AGE_SECS: u64 = 90;
+const DEFAULT_USAGE_PANEL_PORT: u16 = 8787;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +53,19 @@ pub struct PluginActionResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct UsageQuotaPool {
+    pub pool_key: String,
+    pub pool_label: String,
+    pub quota_5h_pct: Option<f64>,
+    pub quota_weekly_pct: Option<f64>,
+    pub quota_5h_remaining_pct: Option<f64>,
+    pub quota_weekly_remaining_pct: Option<f64>,
+    pub reset_5h_at: Option<String>,
+    pub reset_weekly_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageMonitorTelemetry {
     pub installed: bool,
     pub plugin_dir: Option<String>,
@@ -71,6 +85,20 @@ pub struct UsageMonitorTelemetry {
     pub raw_summary: String,
     pub panel_url: Option<String>,
     pub updated_at: String,
+    #[serde(default)]
+    pub quota_5h_reset_at: Option<String>,
+    #[serde(default)]
+    pub quota_weekly_reset_at: Option<String>,
+    #[serde(default)]
+    pub cache_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
+    pub quota_is_stale: bool,
+    #[serde(default)]
+    pub ai_credits: Option<f64>,
+    #[serde(default)]
+    pub pools: Vec<UsageQuotaPool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,20 +387,110 @@ pub fn find_usage_monitor_dir(plugins_dir: &Path) -> Option<PathBuf> {
         .map(|p| PathBuf::from(p.path))
 }
 
+const TOOLKIT_SYNC_SUBDIRS: &[&str] = &[
+    "modules",
+    "skills",
+    "rules",
+    "claude",
+    "config-templates",
+    "scripts",
+    "assets",
+];
+
+const TOOLKIT_SYNC_TOP_FILES: &[&str] = &[
+    "hooks.json",
+    "mcp_config.json",
+    "plugin.json",
+    "package.json",
+    "README.md",
+    "README.pt-BR.md",
+];
+
+static PLUGIN_UPDATE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn plugin_update_lock() -> &'static tokio::sync::Mutex<()> {
+    PLUGIN_UPDATE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_safe_dest_dir(dst: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Refusing to write into symlink/junction directory: {}",
+                    dst.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Destination path is not a directory: {}",
+                    dst.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dst).map_err(|err| format!("Failed creating {}: {err}", dst.display()))
+        }
+        Err(e) => Err(format!("Failed inspecting {}: {e}", dst.display())),
+    }
+}
+
 fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    ensure_safe_dest_dir(dst)?;
     for entry in fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        if name == ".git" || name == "node_modules" || name == "target" {
+        if name == ".git"
+            || name == "node_modules"
+            || name == "__pycache__"
+            || name == ".pytest_cache"
+            || name == "target"
+        {
             continue;
         }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             continue;
         }
         let target = dst.join(&name);
+        if let Ok(target_meta) = fs::symlink_metadata(&target) {
+            if is_symlink_or_reparse(&target_meta) {
+                return Err(format!(
+                    "Refusing to overwrite symlink or junction at {}",
+                    target.display()
+                ));
+            }
+            if meta.is_dir() && !target_meta.is_dir() {
+                return Err(format!(
+                    "Destination conflict: {} exists and is not a directory",
+                    target.display()
+                ));
+            }
+            if meta.is_file() && target_meta.is_dir() {
+                return Err(format!(
+                    "Destination conflict: {} exists and is a directory",
+                    target.display()
+                ));
+            }
+        }
         if meta.is_dir() {
             copy_dir_safe(&path, &target)?;
         } else if meta.is_file() {
@@ -381,6 +499,59 @@ fn copy_dir_safe(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn sync_core_toolkit_allowlisted_fallback(source_dir: &Path, dest_dir: &Path) -> Result<String, String> {
+    ensure_safe_dest_dir(dest_dir)?;
+    let canon_src = fs::canonicalize(source_dir).map_err(|e| e.to_string())?;
+    let canon_dst = fs::canonicalize(dest_dir).map_err(|e| e.to_string())?;
+    if canon_src == canon_dst
+        || canon_dst.starts_with(&canon_src)
+        || canon_src.starts_with(&canon_dst)
+    {
+        return Err("Refusing overlapping toolkit sync paths.".into());
+    }
+
+    for rel_file in TOOLKIT_SYNC_TOP_FILES {
+        let src_file = canon_src.join(rel_file);
+        let Ok(src_meta) = fs::symlink_metadata(&src_file) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&src_meta) || !src_meta.is_file() {
+            continue;
+        }
+        let dst_file = canon_dst.join(rel_file);
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst_file) {
+            if is_symlink_or_reparse(&dst_meta) {
+                return Err(format!(
+                    "Refusing to overwrite symlink or junction at {}",
+                    dst_file.display()
+                ));
+            }
+            if dst_meta.is_dir() {
+                return Err(format!(
+                    "Destination conflict: {} is a directory",
+                    dst_file.display()
+                ));
+            }
+        }
+        fs::copy(&src_file, &dst_file)
+            .map_err(|e| format!("Failed copying {}: {e}", src_file.display()))?;
+    }
+
+    for rel_dir in TOOLKIT_SYNC_SUBDIRS {
+        let src_sub = canon_src.join(rel_dir);
+        let Ok(src_meta) = fs::symlink_metadata(&src_sub) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&src_meta) || !src_meta.is_dir() {
+            continue;
+        }
+        let dst_sub = canon_dst.join(rel_dir);
+        copy_dir_safe(&src_sub, &dst_sub)?;
+    }
+
+    Ok("sincronizado via cópia local (allowlist)".into())
 }
 
 pub async fn install_plugin_in_dir(
@@ -526,7 +697,7 @@ fn resolve_contained_plugin_path(plugins_dir: &Path, slug: &str) -> Result<PathB
     let target = plugins_dir.join(&valid_slug);
     let meta = fs::symlink_metadata(&target)
         .map_err(|_| format!("Plugin '{valid_slug}' not found."))?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&meta) {
         return Err("Refusing to operate on symlinked plugin path.".into());
     }
     let canon_target = fs::canonicalize(&target).map_err(|e| e.to_string())?;
@@ -536,12 +707,176 @@ fn resolve_contained_plugin_path(plugins_dir: &Path, slug: &str) -> Result<PathB
     Ok(canon_target)
 }
 
-pub async fn update_plugin_in_dir(
+fn locate_toolkit_source_repo(explicit_override: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit_override {
+        candidates.push(p.to_path_buf());
+    }
+    if let Some(env_src) = std::env::var_os("AGY_TOOLKIT_SOURCE_DIR") {
+        if !env_src.is_empty() {
+            candidates.push(PathBuf::from(env_src));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(PathBuf::from(r"C:\src\agy-toolkit"));
+    }
+    if let Some(home) = user_home_dir() {
+        candidates.push(home.join("src").join("agy-toolkit"));
+    }
+    candidates.into_iter().find(|p| p.join(".git").exists() && p.join("plugin.json").is_file())
+}
+
+async fn sync_core_toolkit_via_updater(source_dir: &Path, dest_dir: &Path) -> Result<String, String> {
+    let updater = source_dir
+        .join("modules")
+        .join("dashboard")
+        .join("lib")
+        .join("github_updater.mjs");
+    if updater.is_file() {
+        let node_bin = locate_node_cli();
+        let script = r#"
+import { pathToFileURL } from 'node:url';
+const mod = await import(pathToFileURL(process.env.AGY_UPDATER_MJS).href);
+const res = mod.syncToolkitToInstalledPlugin({
+  sourceDir: process.env.AGY_SYNC_SRC,
+  destDir: process.env.AGY_SYNC_DST,
+});
+process.stdout.write(JSON.stringify(res));
+"#;
+        let mut cmd = build_cli_command(&node_bin);
+        cmd.arg("--input-type=module")
+            .arg("-e")
+            .arg(script)
+            .env("AGY_UPDATER_MJS", &updater)
+            .env("AGY_SYNC_SRC", source_dir)
+            .env("AGY_SYNC_DST", dest_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| {
+                "Tempo limite (30s) ao sincronizar agy-toolkit via github_updater.mjs.".to_string()
+            })?
+            .map_err(|e| {
+                format!(
+                    "Falha ao executar Node ({}) para sincronizar agy-toolkit: {e}",
+                    node_bin.display()
+                )
+            })?;
+
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+                let copied = val.get("copiedFiles").and_then(Value::as_u64).unwrap_or(0);
+                let removed = val.get("removedStale").and_then(Value::as_u64).unwrap_or(0);
+                return Ok(format!(
+                    "sincronizado ({copied} atualizado(s), {removed} obsoleto(s) removido(s))"
+                ));
+            }
+            return Ok("sincronizado via github_updater.mjs".into());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit {}", out.status)
+        } else {
+            stderr
+        };
+        return Err(format!("Falha ao sincronizar agy-toolkit: {detail}"));
+    }
+
+    // Allowlisted pure-Rust fallback ONLY when github_updater.mjs is absent (e.g. minimal fixtures)
+    sync_core_toolkit_allowlisted_fallback(source_dir, dest_dir)
+}
+
+async fn update_core_toolkit_plugin(
+    target: &Path,
+    source_override: Option<&Path>,
+) -> Result<PluginActionResult, String> {
+    let source = locate_toolkit_source_repo(source_override).ok_or_else(|| {
+        "Repositório Git fonte do 'agy-toolkit' não encontrado (defina AGY_TOOLKIT_SOURCE_DIR ou atualize pela aba GitHub no painel AGY Toolkit).".to_string()
+    })?;
+
+    // Check dirty status first so uncommitted edits in source repo are protected (matching github_updater.mjs)
+    let mut status_cmd = Command::new("git");
+    status_cmd
+        .arg("-C")
+        .arg(&source)
+        .arg("status")
+        .arg("--porcelain")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    configure_background_command(&mut status_cmd);
+
+    let status_out = tokio::time::timeout(Duration::from_secs(15), status_cmd.output())
+        .await
+        .map_err(|_| "Tempo limite ao verificar git status do agy-toolkit.".to_string())?
+        .map_err(|e| format!("Falha ao executar git status: {e}"))?;
+    if !status_out.status.success() {
+        let err = String::from_utf8_lossy(&status_out.stderr).trim().to_string();
+        return Err(format!("git status falhou em {}: {err}", source.display()));
+    }
+
+    let dirty_lines = String::from_utf8_lossy(&status_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+
+    let git_summary = if dirty_lines > 0 {
+        format!("worktree local com {dirty_lines} alteração(ões) (pull protegido)")
+    } else {
+        let mut pull_cmd = Command::new("git");
+        pull_cmd
+            .arg("-C")
+            .arg(&source)
+            .arg("pull")
+            .arg("--ff-only")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        configure_background_command(&mut pull_cmd);
+
+        let pull_out = tokio::time::timeout(Duration::from_secs(45), pull_cmd.output())
+            .await
+            .map_err(|_| "Tempo limite ao atualizar agy-toolkit via git pull.".to_string())?
+            .map_err(|e| format!("Falha ao executar git pull: {e}"))?;
+
+        if !pull_out.status.success() {
+            let err = String::from_utf8_lossy(&pull_out.stderr).trim().to_string();
+            return Err(format!("Update failed for 'agy-toolkit': {err}"));
+        }
+        let stdout = String::from_utf8_lossy(&pull_out.stdout).trim().to_string();
+        if stdout.is_empty() {
+            "git pull concluído".into()
+        } else {
+            stdout.lines().last().unwrap_or(&stdout).trim().to_string()
+        }
+    };
+
+    let sync_summary = sync_core_toolkit_via_updater(&source, target).await?;
+    Ok(PluginActionResult {
+        ok: true,
+        slug: "agy-toolkit".to_string(),
+        message: format!("AGY Toolkit: {git_summary}; plugin {sync_summary}."),
+    })
+}
+
+pub async fn update_plugin_in_dir_with_source(
     plugins_dir: &Path,
     slug: &str,
+    toolkit_source_override: Option<&Path>,
 ) -> Result<PluginActionResult, String> {
+    let _update_guard = plugin_update_lock().lock().await;
     let target = resolve_contained_plugin_path(plugins_dir, slug)?;
     if !target.join(".git").exists() {
+        if slug.eq_ignore_ascii_case("agy-toolkit") {
+            return update_core_toolkit_plugin(&target, toolkit_source_override).await;
+        }
         return Err(format!("Plugin '{slug}' is not a Git repository."));
     }
     let mut cmd = Command::new("git");
@@ -574,6 +909,13 @@ pub async fn update_plugin_in_dir(
             stdout
         },
     })
+}
+
+pub async fn update_plugin_in_dir(
+    plugins_dir: &Path,
+    slug: &str,
+) -> Result<PluginActionResult, String> {
+    update_plugin_in_dir_with_source(plugins_dir, slug, None).await
 }
 
 pub fn remove_plugin_in_dir(plugins_dir: &Path, slug: &str) -> Result<PluginActionResult, String> {
@@ -622,6 +964,184 @@ fn format_raw_summary(t: &UsageMonitorTelemetry) -> String {
     }
 }
 
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn ms_to_iso_utc(v: Option<&Value>) -> Option<String> {
+    let ms = v.and_then(|x| {
+        x.as_u64()
+            .or_else(|| x.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
+    })?;
+    if ms == 0 {
+        return None;
+    }
+    Some(unix_secs_to_iso_utc(ms / 1000))
+}
+
+fn parse_quota_pool_value(p: &Value) -> UsageQuotaPool {
+    let pool_key = non_empty_str(p.get("poolKey").or_else(|| p.get("family")))
+        .unwrap_or_else(|| "Gemini".into());
+    let pool_label = non_empty_str(p.get("poolLabel")).unwrap_or_else(|| pool_key.clone());
+
+    let rem_5h = p
+        .get("remainingPct")
+        .or_else(|| p.get("remaining5hPct"))
+        .and_then(Value::as_f64)
+        .map(clamp_pct);
+    let used_5h = p
+        .get("usedPct")
+        .and_then(Value::as_f64)
+        .map(clamp_pct)
+        .or_else(|| rem_5h.map(|r| clamp_pct(100.0 - r)));
+    let rem_5h = rem_5h.or_else(|| used_5h.map(|u| clamp_pct(100.0 - u)));
+
+    let rem_weekly = p
+        .get("weeklyRemainingPct")
+        .or_else(|| p.get("remainingWeeklyPct"))
+        .and_then(Value::as_f64)
+        .map(clamp_pct);
+    let used_weekly = p
+        .get("weeklyUsedPct")
+        .and_then(Value::as_f64)
+        .map(clamp_pct)
+        .or_else(|| rem_weekly.map(|r| clamp_pct(100.0 - r)));
+    let rem_weekly = rem_weekly.or_else(|| used_weekly.map(|u| clamp_pct(100.0 - u)));
+
+    let reset_5h_at = non_empty_str(p.get("resetTime").or_else(|| p.get("reset5h")))
+        .or_else(|| ms_to_iso_utc(p.get("reset5hMs")));
+    let reset_weekly_at = non_empty_str(p.get("weeklyResetTime").or_else(|| p.get("resetWeekly")))
+        .or_else(|| ms_to_iso_utc(p.get("resetWeeklyMs")));
+
+    UsageQuotaPool {
+        pool_key,
+        pool_label,
+        quota_5h_pct: used_5h,
+        quota_weekly_pct: used_weekly,
+        quota_5h_remaining_pct: rem_5h,
+        quota_weekly_remaining_pct: rem_weekly,
+        reset_5h_at,
+        reset_weekly_at,
+    }
+}
+
+fn parse_quota_pools(quotas: Option<&Value>) -> Vec<UsageQuotaPool> {
+    quotas
+        .and_then(|q| q.get("pools"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(parse_quota_pool_value).collect())
+        .unwrap_or_default()
+}
+
+fn select_primary_quota_pool(
+    pools: &[UsageQuotaPool],
+    explicit_active: Option<&UsageQuotaPool>,
+) -> Option<UsageQuotaPool> {
+    if let Some(active) = explicit_active {
+        if active.quota_5h_pct.is_some() || active.quota_weekly_pct.is_some() {
+            return Some(active.clone());
+        }
+    }
+    if let Some(gemini) = pools.iter().find(|p| {
+        p.pool_key.eq_ignore_ascii_case("gemini")
+            && (p.quota_5h_pct.is_some() || p.quota_weekly_pct.is_some())
+    }) {
+        return Some(gemini.clone());
+    }
+    if let Some(with_5h) = pools.iter().find(|p| p.quota_5h_pct.is_some()) {
+        return Some(with_5h.clone());
+    }
+    pools
+        .iter()
+        .find(|p| p.quota_weekly_pct.is_some())
+        .cloned()
+        .or_else(|| explicit_active.cloned())
+}
+
+fn apply_quota_fields(
+    tele: &mut UsageMonitorTelemetry,
+    quotas: Option<&Value>,
+    fallback_auto_rem: Option<f64>,
+) {
+    let pools = parse_quota_pools(quotas);
+    let explicit_active = quotas
+        .and_then(|q| q.get("activePool"))
+        .filter(|v| v.is_object())
+        .map(parse_quota_pool_value);
+    let chosen = select_primary_quota_pool(&pools, explicit_active.as_ref());
+
+    tele.pools = pools;
+    tele.quota_is_stale = quotas
+        .and_then(|q| {
+            q.get("meta")
+                .and_then(|m| m.get("isStale"))
+                .or_else(|| q.get("isStale"))
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(pool) = chosen {
+        tele.active_pool = Some(pool.pool_label.clone());
+        tele.quota_5h_pct = pool.quota_5h_pct;
+        tele.quota_5h_remaining_pct = pool.quota_5h_remaining_pct;
+        tele.quota_weekly_pct = pool.quota_weekly_pct;
+        tele.quota_weekly_remaining_pct = pool.quota_weekly_remaining_pct;
+        tele.quota_5h_reset_at = pool.reset_5h_at;
+        tele.quota_weekly_reset_at = pool.reset_weekly_at;
+    }
+
+    if let Some(weekly) = quotas.and_then(|q| q.get("weekly")).filter(|v| v.is_object()) {
+        if tele.quota_weekly_remaining_pct.is_none() && tele.quota_weekly_pct.is_none() {
+            let rem = weekly.get("remainingPct").and_then(Value::as_f64).map(clamp_pct);
+            let used = weekly
+                .get("usedPct")
+                .and_then(Value::as_f64)
+                .map(clamp_pct)
+                .or_else(|| rem.map(|r| clamp_pct(100.0 - r)));
+            let rem = rem.or_else(|| used.map(|u| clamp_pct(100.0 - u)));
+            tele.quota_weekly_pct = used;
+            tele.quota_weekly_remaining_pct = rem;
+        }
+        if tele.quota_weekly_reset_at.is_none() {
+            tele.quota_weekly_reset_at = non_empty_str(weekly.get("resetTime"));
+        }
+        if tele.active_pool.is_none() {
+            tele.active_pool = non_empty_str(weekly.get("poolFamily"));
+        }
+    }
+
+    if tele.quota_5h_pct.is_none() {
+        if let Some(rem) = fallback_auto_rem.map(clamp_pct) {
+            tele.quota_5h_remaining_pct = Some(rem);
+            tele.quota_5h_pct = Some(clamp_pct(100.0 - rem));
+        }
+    }
+}
+
+fn merge_quotas_if_missing(tele: &mut UsageMonitorTelemetry, donor: &UsageMonitorTelemetry) {
+    if tele.quota_5h_pct.is_none() {
+        tele.quota_5h_pct = donor.quota_5h_pct;
+        tele.quota_5h_remaining_pct = donor.quota_5h_remaining_pct;
+        tele.quota_5h_reset_at = donor.quota_5h_reset_at.clone();
+    }
+    if tele.quota_weekly_pct.is_none() {
+        tele.quota_weekly_pct = donor.quota_weekly_pct;
+        tele.quota_weekly_remaining_pct = donor.quota_weekly_remaining_pct;
+        tele.quota_weekly_reset_at = donor.quota_weekly_reset_at.clone();
+    }
+    if tele.active_pool.is_none() {
+        tele.active_pool = donor.active_pool.clone();
+    }
+    if tele.pools.is_empty() && !donor.pools.is_empty() {
+        tele.pools = donor.pools.clone();
+        tele.quota_is_stale = true;
+    }
+    tele.raw_summary = format_raw_summary(tele);
+}
+
 /// Tier 1 parser: `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/cli-status-snapshot.json`
 pub fn parse_usage_snapshot_json(raw: &str) -> Option<UsageMonitorTelemetry> {
     let val: Value = serde_json::from_str(raw.trim()).ok()?;
@@ -633,7 +1153,11 @@ pub fn parse_usage_snapshot_json(raw: &str) -> Option<UsageMonitorTelemetry> {
 
     let conv = val.get("activeConversation");
     let tokens_per_sec = conv
-        .and_then(|c| c.get("latestTokPerSec").or_else(|| c.get("lastKnownTokPerSec")))
+        .and_then(|c| {
+            c.get("latestTokPerSec")
+                .or_else(|| c.get("lastKnownTokPerSec"))
+                .or_else(|| c.get("latestStreamTokPerSec"))
+        })
         .and_then(Value::as_f64)
         .map(round1);
     let avg_tokens_per_sec = conv
@@ -651,41 +1175,13 @@ pub fn parse_usage_snapshot_json(raw: &str) -> Option<UsageMonitorTelemetry> {
     let session_cost_usd = conv
         .and_then(|c| c.get("sessionCostUsd"))
         .and_then(Value::as_f64);
-
-    let active_pool = val
-        .get("quotas")
-        .and_then(|q| q.get("activePool"))
-        .or_else(|| {
-            val.get("quotas")
-                .and_then(|q| q.get("pools"))
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-        });
-
-    let active_pool_name = active_pool
-        .and_then(|p| p.get("poolLabel").or_else(|| p.get("poolKey")))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let quota_5h_remaining = active_pool
-        .and_then(|p| p.get("remainingPct"))
+    let cache_hit_pct = conv
+        .and_then(|c| c.get("latestCacheHitPct"))
         .and_then(Value::as_f64)
         .map(clamp_pct);
-    let quota_5h_used = active_pool
-        .and_then(|p| p.get("usedPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct)
-        .or_else(|| quota_5h_remaining.map(|r| clamp_pct(100.0 - r)));
-
-    let quota_weekly_remaining = active_pool
-        .and_then(|p| p.get("weeklyRemainingPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct);
-    let quota_weekly_used = active_pool
-        .and_then(|p| p.get("weeklyUsedPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct)
-        .or_else(|| quota_weekly_remaining.map(|r| clamp_pct(100.0 - r)));
+    let active_model = conv.and_then(|c| {
+        non_empty_str(c.get("modelDisplayName").or_else(|| c.get("model")))
+    });
 
     let mut telemetry = UsageMonitorTelemetry {
         installed: true,
@@ -697,16 +1193,102 @@ pub fn parse_usage_snapshot_json(raw: &str) -> Option<UsageMonitorTelemetry> {
         avg_tokens_per_sec,
         ttft_sec,
         context_used_pct,
-        quota_5h_pct: quota_5h_used,
-        quota_weekly_pct: quota_weekly_used,
-        quota_5h_remaining_pct: quota_5h_remaining,
-        quota_weekly_remaining_pct: quota_weekly_remaining,
-        active_pool: active_pool_name,
         session_cost_usd,
-        raw_summary: String::new(),
-        panel_url: None,
+        cache_hit_pct,
+        active_model,
         updated_at: now_iso_utc(),
+        ..Default::default()
     };
+    apply_quota_fields(&mut telemetry, val.get("quotas"), None);
+    telemetry.raw_summary = format_raw_summary(&telemetry);
+    Some(telemetry)
+}
+
+/// Live HTTP panel parser: `GET http://127.0.0.1:<port>/api/telemetry`
+pub fn parse_usage_api_telemetry_json(raw: &str) -> Option<UsageMonitorTelemetry> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let running_arr = val.get("runningConversations").and_then(Value::as_array);
+    let active_sessions = running_arr.map(|a| a.len() as u64).unwrap_or(0);
+    let subagent_sessions = running_arr
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("runningSubagentCount").and_then(Value::as_u64))
+                .sum()
+        })
+        .unwrap_or(0);
+
+    let conv = val.get("activeConversation");
+    let agg = conv.and_then(|c| c.get("aggregated")).or(conv);
+    let tokens_per_sec = agg
+        .and_then(|c| {
+            c.get("latestTokPerSec")
+                .or_else(|| c.get("lastKnownTokPerSec"))
+                .or_else(|| c.get("latestStreamTokPerSec"))
+        })
+        .and_then(Value::as_f64)
+        .map(round1);
+    let avg_tokens_per_sec = agg
+        .and_then(|c| c.get("avgTokPerSec"))
+        .and_then(Value::as_f64)
+        .map(round1);
+    let ttft_sec = agg
+        .and_then(|c| c.get("latestTtftSec").or_else(|| c.get("lastKnownTtftSec")))
+        .and_then(Value::as_f64)
+        .map(round1);
+    let session_cost_usd = agg
+        .and_then(|c| c.get("sessionCostUsd"))
+        .and_then(Value::as_f64);
+    let cache_hit_pct = agg
+        .and_then(|c| c.get("latestCacheHitPct"))
+        .and_then(Value::as_f64)
+        .map(clamp_pct);
+    let active_model = conv.and_then(|c| {
+        non_empty_str(
+            c.get("modelDisplayName")
+                .or_else(|| c.get("model"))
+                .or_else(|| c.get("latestModel")),
+        )
+    });
+
+    let context_used_pct = conv.and_then(|c| {
+        c.get("usedPct").and_then(Value::as_f64).map(clamp_pct).or_else(|| {
+            let ctx = c.get("context")?;
+            if let Some(p) = ctx.get("usedPct").and_then(Value::as_f64) {
+                return Some(clamp_pct(p));
+            }
+            let total = ctx.get("totalTokens").and_then(Value::as_f64)?;
+            let limit = ctx
+                .get("compactionLimitTokens")
+                .or_else(|| ctx.get("limitTokens"))
+                .and_then(Value::as_f64)
+                .filter(|l| *l > 0.0)?;
+            Some(clamp_pct((total / limit) * 100.0))
+        })
+    });
+
+    let ai_credits = val
+        .get("account")
+        .and_then(|a| a.get("aiCredits"))
+        .and_then(Value::as_f64);
+
+    let mut telemetry = UsageMonitorTelemetry {
+        installed: true,
+        plugin_dir: None,
+        source: "panel_api".into(),
+        active_sessions,
+        subagent_sessions,
+        tokens_per_sec,
+        avg_tokens_per_sec,
+        ttft_sec,
+        context_used_pct,
+        session_cost_usd,
+        cache_hit_pct,
+        active_model,
+        ai_credits,
+        updated_at: now_iso_utc(),
+        ..Default::default()
+    };
+    apply_quota_fields(&mut telemetry, val.get("quotas"), None);
     telemetry.raw_summary = format_raw_summary(&telemetry);
     Some(telemetry)
 }
@@ -716,7 +1298,7 @@ pub fn parse_usage_statusline_json(raw: &str) -> Option<UsageMonitorTelemetry> {
     let val: Value = serde_json::from_str(raw.trim()).ok()?;
     let speed = val.get("speed");
     let tokens_per_sec = speed
-        .and_then(|s| s.get("tps"))
+        .and_then(|s| s.get("tps").or_else(|| s.get("streamTps")))
         .and_then(Value::as_f64)
         .map(round1);
     let avg_tokens_per_sec = speed
@@ -736,25 +1318,19 @@ pub fn parse_usage_statusline_json(raw: &str) -> Option<UsageMonitorTelemetry> {
         .get("cost")
         .and_then(|c| c.get("sessionUsd"))
         .and_then(Value::as_f64);
+    let cache_hit_pct = val
+        .get("cache")
+        .and_then(|c| c.get("hitPct"))
+        .and_then(Value::as_f64)
+        .map(clamp_pct);
+    let active_model = val
+        .get("model")
+        .and_then(|m| non_empty_str(m.get("displayName")));
 
-    let pool = val
+    let auto_rem = val
         .get("quotas")
-        .and_then(|q| q.get("pools"))
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first());
-
-    let active_pool = pool
-        .and_then(|p| p.get("poolKey"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let rem_5h = pool
-        .and_then(|p| p.get("remaining5hPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct);
-    let rem_weekly = pool
-        .and_then(|p| p.get("remainingWeeklyPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct);
+        .and_then(|q| q.get("autoRemainingPct"))
+        .and_then(Value::as_f64);
 
     let mut telemetry = UsageMonitorTelemetry {
         installed: true,
@@ -769,16 +1345,13 @@ pub fn parse_usage_statusline_json(raw: &str) -> Option<UsageMonitorTelemetry> {
         avg_tokens_per_sec,
         ttft_sec,
         context_used_pct,
-        quota_5h_pct: rem_5h.map(|r| clamp_pct(100.0 - r)),
-        quota_weekly_pct: rem_weekly.map(|r| clamp_pct(100.0 - r)),
-        quota_5h_remaining_pct: rem_5h,
-        quota_weekly_remaining_pct: rem_weekly,
-        active_pool,
         session_cost_usd,
-        raw_summary: String::new(),
-        panel_url: None,
+        cache_hit_pct,
+        active_model,
         updated_at: now_iso_utc(),
+        ..Default::default()
     };
+    apply_quota_fields(&mut telemetry, val.get("quotas"), auto_rem);
     telemetry.raw_summary = format_raw_summary(&telemetry);
     Some(telemetry)
 }
@@ -806,34 +1379,27 @@ pub fn parse_usage_cli_json(raw: &str) -> Option<UsageMonitorTelemetry> {
     let session_cost_usd = sess
         .and_then(|s| s.get("costUsd"))
         .and_then(Value::as_f64);
+    let cache_hit_pct = sess
+        .and_then(|s| s.get("cacheHitPct"))
+        .and_then(Value::as_f64)
+        .map(clamp_pct);
+    let active_model = sess.and_then(|s| non_empty_str(s.get("model")));
 
-    let pool = val
-        .get("quotas")
-        .and_then(|q| q.get("pools"))
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first());
-    let active_pool = pool
-        .and_then(|p| p.get("poolKey"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let rem_5h = pool
-        .and_then(|p| p.get("remaining5hPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct);
-    let rem_weekly = pool
-        .and_then(|p| p.get("remainingWeeklyPct"))
-        .and_then(Value::as_f64)
-        .map(clamp_pct);
+    // `diagnostics.liveScannedCount` is the count of scanned ledger/PB files, NOT running sessions.
+    let is_current_running = val
+        .get("isCurrentSession")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && sess
+            .and_then(|s| s.get("isRunning"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
     let mut telemetry = UsageMonitorTelemetry {
         installed: true,
         plugin_dir: None,
         source: "cli_usage_json".into(),
-        active_sessions: val
-            .get("diagnostics")
-            .and_then(|d| d.get("liveScannedCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        active_sessions: if is_current_running { 1 } else { 0 },
         subagent_sessions: sess
             .and_then(|s| s.get("subagentCount"))
             .and_then(Value::as_u64)
@@ -842,16 +1408,13 @@ pub fn parse_usage_cli_json(raw: &str) -> Option<UsageMonitorTelemetry> {
         avg_tokens_per_sec,
         ttft_sec,
         context_used_pct,
-        quota_5h_pct: rem_5h.map(|r| clamp_pct(100.0 - r)),
-        quota_weekly_pct: rem_weekly.map(|r| clamp_pct(100.0 - r)),
-        quota_5h_remaining_pct: rem_5h,
-        quota_weekly_remaining_pct: rem_weekly,
-        active_pool,
         session_cost_usd,
-        raw_summary: String::new(),
-        panel_url: None,
+        cache_hit_pct,
+        active_model,
         updated_at: now_iso_utc(),
+        ..Default::default()
     };
+    apply_quota_fields(&mut telemetry, val.get("quotas"), None);
     telemetry.raw_summary = format_raw_summary(&telemetry);
     Some(telemetry)
 }
@@ -924,12 +1487,13 @@ pub fn parse_usage_text_fallback(raw: &str) -> Option<UsageMonitorTelemetry> {
         raw_summary: String::new(),
         panel_url: None,
         updated_at: now_iso_utc(),
+        ..Default::default()
     };
     telemetry.raw_summary = format_raw_summary(&telemetry);
     Some(telemetry)
 }
 
-fn candidate_snapshot_files(home_dir: &Path) -> Vec<PathBuf> {
+fn candidate_usage_data_dirs(home_dir: &Path) -> Vec<PathBuf> {
     let gemini = home_dir.join(".gemini");
     vec![
         gemini
@@ -937,50 +1501,203 @@ fn candidate_snapshot_files(home_dir: &Path) -> Vec<PathBuf> {
             .join("sidecar_data")
             .join("usage-monitor")
             .join("panel")
-            .join("data")
-            .join("cli-status-snapshot.json"),
+            .join("data"),
+        gemini
+            .join("antigravity")
+            .join("sidecar_data")
+            .join("usage-monitor")
+            .join("data"),
         gemini
             .join("antigravity-ide")
             .join("sidecar_data")
             .join("usage-monitor")
             .join("panel")
-            .join("data")
-            .join("cli-status-snapshot.json"),
+            .join("data"),
         gemini
             .join("antigravity-cli")
             .join("sidecar_data")
             .join("usage-monitor")
             .join("panel")
-            .join("data")
-            .join("cli-status-snapshot.json"),
+            .join("data"),
+        gemini
+            .join("antigravity-idea")
+            .join("sidecar_data")
+            .join("usage-monitor")
+            .join("panel")
+            .join("data"),
     ]
 }
 
+fn candidate_snapshot_files(home_dir: &Path) -> Vec<PathBuf> {
+    candidate_usage_data_dirs(home_dir)
+        .into_iter()
+        .map(|d| d.join("cli-status-snapshot.json"))
+        .collect()
+}
+
+fn resolve_snapshot_timestamp_ms(raw: &str, mtime: Option<SystemTime>) -> u64 {
+    if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
+        if let Some(ms) = val.get("updatedAtMs").and_then(Value::as_u64).filter(|v| *v > 0) {
+            return ms;
+        }
+    }
+    mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn read_fresh_snapshot_file(home_dir: &Path) -> Option<(UsageMonitorTelemetry, bool)> {
-    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    let now_ms = now_unix_ms();
+    let mut best: Option<(u64, UsageMonitorTelemetry)> = None;
     for path in candidate_snapshot_files(home_dir) {
-        if let Ok(meta) = fs::metadata(&path) {
-            if let Ok(mtime) = meta.modified() {
-                if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                    newest = Some((mtime, path));
-                }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(tele) = parse_usage_snapshot_json(&raw) else {
+            continue;
+        };
+        let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let ts_ms = resolve_snapshot_timestamp_ms(&raw, mtime);
+        if best.as_ref().map(|(prev_ts, _)| ts_ms > *prev_ts).unwrap_or(true) {
+            best = Some((ts_ms, tele));
+        }
+    }
+    let (ts_ms, mut telemetry) = best?;
+    let age_secs = now_ms.saturating_sub(ts_ms) / 1000;
+    let is_fresh = ts_ms > 0 && age_secs <= SNAPSHOT_FRESH_MAX_AGE_SECS;
+    if !is_fresh {
+        telemetry.quota_is_stale = true;
+    }
+    Some((telemetry, is_fresh))
+}
+
+/// Fast synchronous startup read (<1ms) so `CoreState` knows immediately whether Usage Monitor
+/// is installed and hydrates any fresh snapshot before the async poller loop finishes its first tick.
+pub fn read_initial_usage_monitor_telemetry(
+    plugins_dir: &Path,
+    home_dir: &Path,
+) -> UsageMonitorTelemetry {
+    let Some(plugin_dir) = find_usage_monitor_dir(plugins_dir) else {
+        return UsageMonitorTelemetry {
+            installed: false,
+            source: "not_installed".into(),
+            raw_summary: "Usage Monitor não instalado".into(),
+            updated_at: now_iso_utc(),
+            ..Default::default()
+        };
+    };
+    let plugin_dir_str = plugin_dir.to_string_lossy().to_string();
+    if let Some((mut tele, is_fresh)) = read_fresh_snapshot_file(home_dir) {
+        tele.plugin_dir = Some(plugin_dir_str);
+        if !is_fresh {
+            tele.source = "snapshot_stale".into();
+        }
+        return tele;
+    }
+    UsageMonitorTelemetry {
+        installed: true,
+        plugin_dir: Some(plugin_dir_str),
+        source: "initializing".into(),
+        raw_summary: "Usage Monitor pronto".into(),
+        updated_at: now_iso_utc(),
+        ..Default::default()
+    }
+}
+
+fn resolve_configured_standalone_port(home_dir: &Path) -> Option<u16> {
+    for dir in candidate_usage_data_dirs(home_dir) {
+        let settings_path = dir.join("settings.json");
+        let Ok(raw) = fs::read_to_string(settings_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(port) = val.get("standalonePort").and_then(Value::as_u64) {
+            if (1024..=65535).contains(&port) {
+                return Some(port as u16);
             }
         }
     }
-    let (mtime, path) = newest?;
-    let age_secs = SystemTime::now()
-        .duration_since(mtime)
-        .map(|d| d.as_secs())
-        .unwrap_or(u64::MAX);
-    let raw = fs::read_to_string(&path).ok()?;
-    let telemetry = parse_usage_snapshot_json(&raw)?;
-    Some((telemetry, age_secs <= SNAPSHOT_FRESH_MAX_AGE_SECS))
+    None
 }
 
-/// Zero-quota 3-tier poller:
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host_str().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
+fn candidate_live_panel_urls(cached_panel_url: Option<&str>, home_dir: &Path) -> Vec<String> {
+    let mut candidate_urls = Vec::new();
+    if let Some(url) = cached_panel_url.filter(|u| is_loopback_http_url(u)) {
+        candidate_urls.push(url.trim_end_matches('/').to_string());
+    }
+    if let Some(port) = resolve_configured_standalone_port(home_dir) {
+        let url = format!("http://127.0.0.1:{port}");
+        if !candidate_urls.contains(&url) {
+            candidate_urls.push(url);
+        }
+    }
+    let default_url = format!("http://127.0.0.1:{DEFAULT_USAGE_PANEL_PORT}");
+    if !candidate_urls.contains(&default_url) {
+        candidate_urls.push(default_url);
+    }
+    candidate_urls
+}
+
+async fn fetch_live_panel_telemetry_from_urls(
+    candidate_urls: &[String],
+) -> Option<(UsageMonitorTelemetry, String)> {
+    if candidate_urls.is_empty() {
+        return None;
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(900))
+        .build()
+        .ok()?;
+
+    for base in candidate_urls {
+        let target = format!("{base}/api/telemetry?range=today");
+        let Ok(resp) = client.get(&target).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.text().await else {
+            continue;
+        };
+        if let Some(tele) = parse_usage_api_telemetry_json(&body) {
+            return Some((tele, base.clone()));
+        }
+    }
+    None
+}
+
+async fn fetch_live_panel_telemetry(
+    cached_panel_url: Option<&str>,
+    home_dir: &Path,
+) -> Option<(UsageMonitorTelemetry, String)> {
+    let candidate_urls = candidate_live_panel_urls(cached_panel_url, home_dir);
+    fetch_live_panel_telemetry_from_urls(&candidate_urls).await
+}
+
+/// Zero-quota multi-tier poller:
 /// 1. `<1 ms` direct read of fresh `cli-status-snapshot.json`
-/// 2. `node sidecars/panel/cli-statusline.mjs --json`
-/// 3. `node sidecars/panel/cli-usage.mjs overview --json` (or ANSI text fallback)
+/// 2. Live loopback HTTP `GET /api/telemetry` if the Usage Monitor panel/daemon is already running
+/// 3. `node sidecars/panel/cli-statusline.mjs --json`
+/// 4. `node sidecars/panel/cli-usage.mjs overview --json` (or ANSI text fallback)
 pub async fn poll_usage_monitor_telemetry(
     plugins_dir: &Path,
     home_dir: &Path,
@@ -1009,7 +1726,19 @@ pub async fn poll_usage_monitor_telemetry(
         None => None,
     };
 
-    // Tier 2: Fast CLI statusline JSON (~1s)
+    // Tier 2: Live local panel `/api/telemetry` when already running
+    if let Some((mut tele, resolved_url)) =
+        fetch_live_panel_telemetry(cached_panel_url.as_deref(), home_dir).await
+    {
+        tele.plugin_dir = Some(plugin_dir_str);
+        tele.panel_url = Some(cached_panel_url.unwrap_or(resolved_url));
+        if let Some(ref donor) = stale_snapshot {
+            merge_quotas_if_missing(&mut tele, donor);
+        }
+        return tele;
+    }
+
+    // Tier 3: Fast CLI statusline JSON (~1s; skipped automatically by plugin if enableCliStatusLine == false)
     let node_bin = locate_node_cli();
     let statusline = plugin_dir
         .join("sidecars")
@@ -1030,12 +1759,15 @@ pub async fn poll_usage_monitor_telemetry(
             {
                 tele.plugin_dir = Some(plugin_dir_str);
                 tele.panel_url = cached_panel_url;
+                if let Some(ref donor) = stale_snapshot {
+                    merge_quotas_if_missing(&mut tele, donor);
+                }
                 return tele;
             }
         }
     }
 
-    // Tier 3: `cli-usage.mjs overview --json` (or text fallback)
+    // Tier 4: `cli-usage.mjs overview --json` (works even when CLI statusLine is disabled)
     let cli_usage = plugin_dir
         .join("sidecars")
         .join("panel")
@@ -1056,6 +1788,9 @@ pub async fn poll_usage_monitor_telemetry(
             {
                 tele.plugin_dir = Some(plugin_dir_str);
                 tele.panel_url = cached_panel_url;
+                if let Some(ref donor) = stale_snapshot {
+                    merge_quotas_if_missing(&mut tele, donor);
+                }
                 return tele;
             }
         }
@@ -1066,6 +1801,7 @@ pub async fn poll_usage_monitor_telemetry(
         tele.plugin_dir = Some(plugin_dir_str);
         tele.panel_url = cached_panel_url;
         tele.source = "snapshot_stale".into();
+        tele.quota_is_stale = true;
         return tele;
     }
 
@@ -1223,15 +1959,27 @@ mod tests {
     #[test]
     fn parses_all_usage_monitor_formats_and_quota_guard() {
         let snap = r#"{
+          "updatedAtMs": 1798292612699,
           "runningCount": 5,
           "runningSubCount": 1,
           "quotas": {
+            "meta": {"isStale": false},
             "activePool": {
+              "poolKey": "Gemini",
               "poolLabel": "Gemini",
               "remainingPct": 80.1,
               "usedPct": 19.9,
-              "weeklyRemainingPct": 61.9,
-              "weeklyUsedPct": 38.1
+              "resetTime": "2026-12-26T15:44:07Z"
+            },
+            "pools": [
+              {"poolKey": "Gemini", "poolLabel": "Gemini", "remainingPct": 80.1, "usedPct": 19.9, "weeklyRemainingPct": 61.9, "weeklyUsedPct": 38.1},
+              {"poolKey": "Claude & GPT", "poolLabel": "Claude & GPT", "remainingPct": 100, "usedPct": 0, "weeklyRemainingPct": 100, "weeklyUsedPct": 0}
+            ],
+            "weekly": {
+              "poolFamily": "Gemini",
+              "remainingPct": 61.9,
+              "usedPct": 38.1,
+              "resetTime": "2026-12-26T21:52:02Z"
             }
           },
           "activeConversation": {
@@ -1239,6 +1987,7 @@ mod tests {
             "latestTokPerSec": 44.9,
             "avgTokPerSec": 142.7,
             "latestTtftSec": 6.22,
+            "latestCacheHitPct": 86.3,
             "sessionCostUsd": 8.33
           }
         }"#;
@@ -1246,19 +1995,94 @@ mod tests {
         assert_eq!(t1.active_sessions, 5);
         assert_eq!(t1.tokens_per_sec, Some(44.9));
         assert_eq!(t1.ttft_sec, Some(6.2));
+        assert_eq!(t1.cache_hit_pct, Some(86.3));
         assert_eq!(t1.quota_5h_pct, Some(19.9));
         assert_eq!(t1.quota_weekly_pct, Some(38.1));
+        assert_eq!(t1.quota_5h_reset_at.as_deref(), Some("2026-12-26T15:44:07Z"));
+        assert_eq!(t1.quota_weekly_reset_at.as_deref(), Some("2026-12-26T21:52:02Z"));
+        assert_eq!(t1.pools.len(), 2);
 
         let sl = r#"{
           "runningCount": 3,
+          "model": {"displayName": "Gemini Neon (High)"},
           "speed": {"tps": 57.4, "avgTps": 109.5, "ttftSec": 3.59},
+          "cache": {"hitPct": 91.3},
           "context": {"usedPct": 12},
-          "quotas": {"pools": [{"poolKey": "Gemini", "remaining5hPct": 10.0, "remainingWeeklyPct": 60.0}]}
+          "quotas": {
+            "autoRemainingPct": 40.0,
+            "pools": [
+              {"poolKey": "Argon", "remaining5hPct": null, "remainingWeeklyPct": 80.0},
+              {"poolKey": "Gemini", "remaining5hPct": 10.0, "remainingWeeklyPct": 60.0, "reset5h": "2026-12-26T15:44:07Z"}
+            ]
+          }
         }"#;
         let t2 = parse_usage_statusline_json(sl).expect("statusline");
         assert_eq!(t2.tokens_per_sec, Some(57.4));
+        assert_eq!(t2.active_pool.as_deref(), Some("Gemini"));
+        assert_eq!(t2.active_model.as_deref(), Some("Gemini Neon (High)"));
+        assert_eq!(t2.cache_hit_pct, Some(91.3));
         assert_eq!(t2.quota_5h_pct, Some(90.0));
         assert_eq!(t2.quota_weekly_pct, Some(40.0));
+        assert_eq!(t2.quota_5h_reset_at.as_deref(), Some("2026-12-26T15:44:07Z"));
+
+        // cli-usage overview --json must NOT report diagnostics.liveScannedCount (30) as active_sessions
+        let cli_json = r#"{
+          "isCurrentSession": false,
+          "session": {
+            "model": "neon-4-xhigh",
+            "subagentCount": 6,
+            "cacheHitPct": 74.1,
+            "latestTps": 114.9,
+            "avgTps": 133.7,
+            "latestTtftSec": 4.43,
+            "costUsd": 2.99,
+            "usedPct": 32.5
+          },
+          "quotas": {
+            "isStale": false,
+            "pools": [
+              {"poolKey": "Gemini", "remaining5hPct": 88, "remainingWeeklyPct": 45, "reset5hMs": 1798299847000, "resetWeeklyMs": 1798321922000}
+            ]
+          },
+          "diagnostics": {"liveScannedCount": 30}
+        }"#;
+        let t_cli = parse_usage_cli_json(cli_json).expect("cli overview");
+        assert_eq!(t_cli.active_sessions, 0);
+        assert_eq!(t_cli.subagent_sessions, 6);
+        assert_eq!(t_cli.active_model.as_deref(), Some("neon-4-xhigh"));
+        assert_eq!(t_cli.quota_5h_pct, Some(12.0));
+        assert_eq!(t_cli.quota_weekly_pct, Some(55.0));
+        assert_eq!(t_cli.quota_5h_reset_at.as_deref(), Some("2026-12-26T15:44:07Z"));
+        assert_eq!(t_cli.quota_weekly_reset_at.as_deref(), Some("2026-12-26T21:52:02Z"));
+
+        let api_json = r#"{
+          "account": {"aiCredits": 1250},
+          "runningConversations": [
+            {"cascadeId": "a", "runningSubagentCount": 2},
+            {"cascadeId": "b", "runningSubagentCount": 1}
+          ],
+          "activeConversation": {
+            "modelDisplayName": "Gemini Neon",
+            "latestTokPerSec": 77.9,
+            "avgTokPerSec": 105.1,
+            "latestTtftSec": 5.63,
+            "latestCacheHitPct": 86.3,
+            "sessionCostUsd": 0.51,
+            "context": {"totalTokens": 51200, "compactionLimitTokens": 512000}
+          },
+          "quotas": {
+            "meta": {"isStale": false},
+            "activePool": {"poolKey": "Gemini", "remainingPct": 86.0, "usedPct": 14.0, "weeklyRemainingPct": 44.5, "weeklyUsedPct": 55.5}
+          }
+        }"#;
+        let t_api = parse_usage_api_telemetry_json(api_json).expect("api telemetry");
+        assert_eq!(t_api.source, "panel_api");
+        assert_eq!(t_api.active_sessions, 2);
+        assert_eq!(t_api.subagent_sessions, 3);
+        assert_eq!(t_api.ai_credits, Some(1250.0));
+        assert_eq!(t_api.context_used_pct, Some(10.0));
+        assert_eq!(t_api.quota_5h_pct, Some(14.0));
+        assert_eq!(t_api.quota_weekly_pct, Some(55.5));
 
         let ansi_txt = "\x1b[36m38.4 t/s\x1b[0m | TTFT: 2.7s | 5h: 88% | Weekly: 42%";
         let t3 = parse_usage_text_fallback(ansi_txt).expect("text fallback");
@@ -1274,5 +2098,246 @@ mod tests {
         assert!(guard.evaluate(&t2, 1022).is_none());
         // After cooldown elapses, re-notifies if still >= 85%
         assert!(guard.evaluate(&t2, 2000).is_some());
+    }
+
+    #[test]
+    fn reads_initial_usage_monitor_snapshot_and_legacy_path() {
+        let tmp = std::env::temp_dir().join(format!("agy_um_init_{}", now_unix_ms()));
+        let plugins_dir = tmp.join("plugins");
+        let um_dir = plugins_dir.join("usage-monitor");
+        let home_dir = tmp.join("home");
+        let legacy_data = home_dir
+            .join(".gemini")
+            .join("antigravity")
+            .join("sidecar_data")
+            .join("usage-monitor")
+            .join("data");
+        fs::create_dir_all(&um_dir).unwrap();
+        fs::create_dir_all(&legacy_data).unwrap();
+        fs::write(um_dir.join("plugin.json"), r#"{"name":"usage-monitor"}"#).unwrap();
+        let fresh_ms = now_unix_ms();
+        fs::write(
+            legacy_data.join("cli-status-snapshot.json"),
+            format!(
+                r#"{{"updatedAtMs":{fresh_ms},"runningCount":2,"quotas":{{"activePool":{{"poolKey":"Gemini","remainingPct":75,"usedPct":25,"weeklyRemainingPct":50,"weeklyUsedPct":50}}}},"activeConversation":{{"latestTokPerSec":62.5,"latestTtftSec":1.8}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let init = read_initial_usage_monitor_telemetry(&plugins_dir, &home_dir);
+        assert!(init.installed);
+        assert_eq!(init.source, "snapshot_json");
+        assert_eq!(init.active_sessions, 2);
+        assert_eq!(init.tokens_per_sec, Some(62.5));
+        assert_eq!(init.quota_5h_pct, Some(25.0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updates_non_git_core_agy_toolkit_via_source_pull_and_sync_while_blocking_other_non_git_plugins() {
+        let tmp = std::env::temp_dir().join(format!("agy_core_upd_{}", now_unix_ms()));
+        let remote = tmp.join("remote.git");
+        let source = tmp.join("source-toolkit");
+        let plugins_dir = tmp.join("plugins");
+        let installed_tk = plugins_dir.join("agy-toolkit");
+        let installed_other = plugins_dir.join("other-plugin");
+        fs::create_dir_all(&installed_tk).unwrap();
+        fs::create_dir_all(&installed_other).unwrap();
+
+        // Helper to run git synchronously in tests
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(cwd).args(args);
+            let out = c.output().expect("git should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        fs::create_dir_all(&remote).unwrap();
+        run_git(&remote, &["init", "--bare"]);
+        let clone_out = std::process::Command::new("git")
+            .args([
+                "clone",
+                remote.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+        run_git(&source, &["config", "user.email", "test@agy.local"]);
+        run_git(&source, &["config", "user.name", "AGY Test"]);
+        fs::write(
+            source.join("plugin.json"),
+            r#"{"name":"agy-toolkit","version":"2.1.0"}"#,
+        )
+        .unwrap();
+        run_git(&source, &["add", "."]);
+        run_git(&source, &["commit", "-m", "init"]);
+        run_git(&source, &["push", "-u", "origin", "HEAD"]);
+
+        // Installed agy-toolkit has NO .git and older version
+        fs::write(
+            installed_tk.join("plugin.json"),
+            r#"{"name":"agy-toolkit","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            installed_other.join("plugin.json"),
+            r#"{"name":"other-plugin","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // 1) Non-core non-git plugin still returns not-a-git-repo error
+        let other_err = update_plugin_in_dir_with_source(&plugins_dir, "other-plugin", Some(&source))
+            .await
+            .unwrap_err();
+        assert!(other_err.contains("not a Git repository"));
+
+        // 2) Clean source repo pulls & syncs non-git core agy-toolkit
+        let res = update_plugin_in_dir_with_source(&plugins_dir, "agy-toolkit", Some(&source))
+            .await
+            .expect("core agy-toolkit update should succeed");
+        assert!(res.ok);
+        assert_eq!(res.slug, "agy-toolkit");
+        assert!(fs::read_to_string(installed_tk.join("plugin.json"))
+            .unwrap()
+            .contains("2.1.0"));
+
+        // 3) Dirty source repo protects worktree (skips git pull) and still syncs allowlisted files only
+        fs::write(
+            source.join("plugin.json"),
+            r#"{"name":"agy-toolkit","version":"2.2.0-dirty"}"#,
+        )
+        .unwrap();
+        fs::write(source.join(".env"), "SECRET_KEY=must-not-copy").unwrap();
+        fs::create_dir_all(source.join("modules").join("demo")).unwrap();
+        fs::write(
+            source.join("modules").join("demo").join("ok.mjs"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+        let dirty_res = update_plugin_in_dir_with_source(&plugins_dir, "agy-toolkit", Some(&source))
+            .await
+            .expect("dirty core agy-toolkit sync should succeed without clobbering");
+        assert!(dirty_res.ok);
+        assert!(dirty_res.message.contains("pull protegido"));
+        assert!(fs::read_to_string(installed_tk.join("plugin.json"))
+            .unwrap()
+            .contains("2.2.0-dirty"));
+        assert!(installed_tk.join("modules").join("demo").join("ok.mjs").is_file());
+        assert!(
+            !installed_tk.join(".env").exists(),
+            "allowlisted fallback must NEVER copy non-allowlisted files like .env"
+        );
+
+        // 4) If github_updater.mjs exists and fails, sync MUST return Err (no silent fallthrough)
+        let updater_dir = source.join("modules").join("dashboard").join("lib");
+        fs::create_dir_all(&updater_dir).unwrap();
+        fs::write(
+            updater_dir.join("github_updater.mjs"),
+            "export function syncToolkitToInstalledPlugin() { throw new Error('boom-updater'); }\n",
+        )
+        .unwrap();
+        let fail_err = update_plugin_in_dir_with_source(&plugins_dir, "agy-toolkit", Some(&source))
+            .await
+            .unwrap_err();
+        assert!(
+            fail_err.contains("boom-updater") || fail_err.contains("Falha ao sincronizar"),
+            "updater failure must propagate as Err instead of silent fallback: {fail_err}"
+        );
+
+        // 5) copy_dir_safe rejects destination symlink/junction traversal
+        #[cfg(target_os = "windows")]
+        {
+            let outside_dir = tmp.join("outside_secret");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let dst_root = tmp.join("dst_junction_test");
+            fs::create_dir_all(&dst_root).unwrap();
+            let junc = dst_root.join("modules");
+            let mkj = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&outside_dir)
+                .output()
+                .unwrap();
+            if mkj.status.success() {
+                let err = sync_core_toolkit_allowlisted_fallback(&source, &dst_root)
+                    .expect_err("must reject destination junction");
+                assert!(
+                    err.contains("symlink") || err.contains("junction"),
+                    "unexpected error: {err}"
+                );
+                let _ = fs::remove_dir(&junc);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn probes_default_8787_and_live_panel_api_candidates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!("agy_um_urls_{}", now_unix_ms()));
+        let home_empty = tmp.join("home_empty");
+        fs::create_dir_all(&home_empty).unwrap();
+
+        // 1) Even with no cached_panel_url and no settings.json, default 8787 is always probed
+        assert_eq!(
+            candidate_live_panel_urls(None, &home_empty),
+            vec!["http://127.0.0.1:8787".to_string()]
+        );
+
+        // 2) Configured standalonePort precedes default 8787 without duplicating when equal
+        let data_dir = home_empty
+            .join(".gemini")
+            .join("antigravity")
+            .join("sidecar_data")
+            .join("usage-monitor")
+            .join("panel")
+            .join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("settings.json"), r#"{"standalonePort": 9191}"#).unwrap();
+        assert_eq!(
+            candidate_live_panel_urls(Some("http://127.0.0.1:4900/"), &home_empty),
+            vec![
+                "http://127.0.0.1:4900".to_string(),
+                "http://127.0.0.1:9191".to_string(),
+                "http://127.0.0.1:8787".to_string(),
+            ]
+        );
+
+        // 3) Live loopback /api/telemetry probe succeeds on ephemeral mock server
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"runningConversations":[{"cascadeId":"c1","runningSubagentCount":1}],"activeConversation":{"latestTokPerSec":68.4,"latestTtftSec":1.9},"quotas":{"activePool":{"poolKey":"Gemini","remainingPct":82.0,"usedPct":18.0,"weeklyRemainingPct":55.0,"weeklyUsedPct":45.0}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let urls = vec![format!("http://127.0.0.1:{port}")];
+        let (tele, resolved) = fetch_live_panel_telemetry_from_urls(&urls)
+            .await
+            .expect("live telemetry probe should succeed");
+        assert_eq!(resolved, format!("http://127.0.0.1:{port}"));
+        assert_eq!(tele.source, "panel_api");
+        assert_eq!(tele.active_sessions, 1);
+        assert_eq!(tele.tokens_per_sec, Some(68.4));
+        assert_eq!(tele.quota_5h_pct, Some(18.0));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

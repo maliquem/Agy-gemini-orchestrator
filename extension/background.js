@@ -18,6 +18,13 @@ const STEP_AFTER_SUBMIT_MS = 700;
 const MICRO_WAKE_SETTLE_MS = 320;
 const MICRO_WAKE_AFTER_SUBMIT_MS = 450;
 
+const TAB_STATE_PUSH_MIN_INTERVAL_MS = 3500;
+const TAB_STATE_HEARTBEAT_REFRESH_MS = 15_000;
+const CLIENT_INSTANCE_ID =
+  typeof globalThis.crypto?.randomUUID === 'function'
+    ? `ext_${globalThis.crypto.randomUUID().slice(0, 8)}`
+    : `ext_${Math.random().toString(36).slice(2, 10)}`;
+
 const DEFAULT_STORE = {
   bridgeUrl: Logic.DEFAULT_BRIDGE_URL,
   theme: 'dark',
@@ -52,6 +59,8 @@ const inFlightHealth = new Map();
 const resolvedBridgeBases = new Map();
 let isPollingMonitoredTabs = false;
 let lastSwPollAt = 0;
+let lastTabStatePushAt = 0;
+let lastTabStateFingerprint = '';
 
 function maybeMarkTabNonDiscardable(tabOrId) {
   const tabId = typeof tabOrId === 'number' ? tabOrId : tabOrId?.id;
@@ -367,6 +376,146 @@ async function syncBackupAlarm(minutes) {
   }
 }
 
+async function pushExtensionTabState({
+  bridgeUrl,
+  bridgeReachable,
+  store,
+  runtimes,
+  tabs,
+  force = false,
+} = {}) {
+  if (!bridgeReachable || !bridgeUrl) return { ok: false, skipped: true, reason: 'bridge_offline' };
+  const tabList = Array.isArray(tabs) ? tabs : [];
+  const payloads = [];
+  const seenChats = new Set();
+  for (const tab of tabList) {
+    const cid = getTabChatId(tab);
+    if (!cid || cid === 'draft' || seenChats.has(cid)) continue;
+    const isSaved = Boolean(store?.chats && Object.hasOwn(store.chats, cid));
+    const rt = runtimes && Object.hasOwn(runtimes, cid) ? runtimes[cid] : null;
+    if (!isSaved && !rt) continue;
+    seenChats.add(cid);
+    const cfg = getChatConfigFromStore(store, cid);
+    payloads.push({
+      label: cfg.label || '',
+      chatId: cid,
+      title: String(tab?.title || '').slice(0, 120),
+      url: getTabUrl(tab),
+      status: rt?.isStreaming
+        ? 'streaming'
+        : rt?.waitingUserDecision
+          ? 'waiting_decision'
+          : rt?.pendingQuestion
+            ? 'waiting_question'
+            : rt?.waitingAntigravity
+              ? 'waiting_antigravity'
+              : 'idle',
+      hibernated: Boolean(tab?.discarded),
+      boundRepo: cfg.boundRepo || '',
+      pendingQuestion: rt?.pendingQuestion || null,
+      mentionedCycleIds: Array.isArray(rt?.mentionedCycleIds) ? rt.mentionedCycleIds : [],
+      updatedAt: rt?.updatedAt || new Date().toISOString(),
+    });
+  }
+
+  const now = Date.now();
+  const fingerprint = JSON.stringify(payloads);
+  const changed = fingerprint !== lastTabStateFingerprint;
+  const elapsed = now - lastTabStatePushAt;
+  if (!force && !changed && elapsed < TAB_STATE_HEARTBEAT_REFRESH_MS) {
+    return { ok: true, skipped: true, reason: 'unchanged' };
+  }
+  if (!force && changed && elapsed < TAB_STATE_PUSH_MIN_INTERVAL_MS && lastTabStatePushAt > 0) {
+    return { ok: true, skipped: true, reason: 'throttled' };
+  }
+
+  try {
+    const res = await fetchBridge(bridgeUrl, '/bridge/tab-state', {
+      method: 'POST',
+      timeoutMs: 5000,
+      body: {
+        source: 'extension',
+        clientInstanceId: CLIENT_INSTANCE_ID,
+        tabs: payloads,
+      },
+    });
+    if (res.ok) {
+      lastTabStatePushAt = Date.now();
+      lastTabStateFingerprint = fingerprint;
+    }
+    return res;
+  } catch (err) {
+    return { ok: false, status: 0, message: err?.message || 'tab_state_push_failed' };
+  }
+}
+
+async function acquireExtensionDispatchLease({
+  bridgeUrl,
+  bridgeStatus = null,
+  chatId = '',
+  chatConfig = null,
+  cycle = null,
+  reason = 'auto_dispatch',
+} = {}) {
+  if (typeof Logic?.shouldExtensionEnterMirrorMode === 'function') {
+    const mirror = Logic.shouldExtensionEnterMirrorMode({
+      coordination: bridgeStatus?.coordination || null,
+      chatId,
+      cycle,
+      boundRepo: chatConfig?.boundRepo || '',
+    });
+    if (mirror.mirror) {
+      return {
+        allowed: false,
+        mirrorMode: true,
+        reason: mirror.reason || 'desktop_is_leader',
+      };
+    }
+  }
+
+  const leaseKey = cycle?.id
+    ? `cycle:${cycle.id}`
+    : chatId
+      ? `chat:${chatId}`
+      : `ext:${Date.now()}`;
+
+  try {
+    const res = await fetchBridge(bridgeUrl, '/bridge/dispatch-lease', {
+      method: 'POST',
+      timeoutMs: 5000,
+      body: {
+        key: leaseKey,
+        source: 'extension',
+        clientInstanceId: CLIENT_INSTANCE_ID,
+        chatId: chatId || '',
+        cycleId: cycle?.id || '',
+        reason: reason || 'auto_dispatch',
+        ttlSec: 45,
+      },
+    });
+    if (res.status === 404) {
+      return { allowed: true, legacyFallback: true };
+    }
+    if (res.data && typeof res.data.granted === 'boolean') {
+      if (res.data.granted) {
+        return { allowed: true, leaseId: res.data.leaseId || '' };
+      }
+      return {
+        allowed: false,
+        mirrorMode: res.data.reason === 'desktop_is_leader',
+        reason: res.data.reason || 'lease_held',
+        heldBy: res.data.heldBy || '',
+      };
+    }
+    if (!res.ok) {
+      return { allowed: false, reason: `lease_http_${res.status}` };
+    }
+    return { allowed: true };
+  } catch {
+    return { allowed: true, networkFallback: true };
+  }
+}
+
 async function syncTabsForChat(chatId, store, bridgeStatus, runtime) {
   if (!chatId) return;
   try {
@@ -391,6 +540,7 @@ async function syncTabsForChat(chatId, store, bridgeStatus, runtime) {
                 recentTerminalCycles: bridgeStatus.recentTerminalCycles || [],
                 repos: bridgeStatus.repos || [],
                 server: bridgeStatus.server || null,
+                coordination: bridgeStatus.coordination || null,
               }
             : { ok: false },
         })
@@ -918,6 +1068,18 @@ async function evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime }
 
     if (!decision.shouldRecover) return latestRuntime;
 
+    const lease = await acquireExtensionDispatchLease({
+      bridgeUrl: store.bridgeUrl,
+      bridgeStatus: health.bridgeStatus,
+      chatId,
+      chatConfig,
+      cycle: decision.cycle,
+      reason: decision.reason,
+    });
+    if (!lease.allowed) {
+      return latestRuntime;
+    }
+
     const prompt = Logic.buildRecoveryPrompt({
       reason: decision.reason,
       cycle: decision.cycle,
@@ -1408,7 +1570,15 @@ async function applyTabStateToRuntime({
   });
 }
 
-async function maybeRetryPendingNextPhase({ chatId, tabId, rt, isStreaming, userTypingActive }) {
+async function maybeRetryPendingNextPhase({
+  chatId,
+  tabId,
+  rt,
+  isStreaming,
+  userTypingActive,
+  store = null,
+  health = null,
+}) {
   if (
     rt?.awaitingUserDecisionCard ||
     rt?.waitingUserDecision ||
@@ -1442,6 +1612,30 @@ async function maybeRetryPendingNextPhase({ chatId, tabId, rt, isStreaming, user
       lastAutoDispatchedTurnHash:
         isExpired && pending.turnHash ? pending.turnHash : prev.lastAutoDispatchedTurnHash,
     }));
+  }
+  if (store && health?.bridgeReachable) {
+    const chatConfig = getChatConfigFromStore(store, chatId);
+    const relevantCycle = Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+      tabRuntime: rt,
+      includeRecentTerminal: false,
+    });
+    const lease = await acquireExtensionDispatchLease({
+      bridgeUrl: store.bridgeUrl,
+      bridgeStatus: health.bridgeStatus,
+      chatId,
+      chatConfig,
+      cycle: relevantCycle,
+      reason: 'phase_handoff_retry',
+    });
+    if (!lease.allowed) {
+      if (lease.mirrorMode) {
+        return updateTabRuntime(chatId, (prev) => ({
+          ...prev,
+          pendingNextPhasePrompt: null,
+        }));
+      }
+      return rt;
+    }
   }
   activePendingDispatches.add(chatId);
   try {
@@ -1629,40 +1823,64 @@ async function processSettledTurn({
             backupResult: pipeRes.backupResult,
             customTemplate: chatConfig.customPromptTemplate,
           });
-          const injected = await injectPromptIntoTab(tabId, prompt, 'phase_handoff');
-          if (injected.ok) {
-            const sentAt = Date.now();
-            rt = await updateTabRuntime(chatId, (prev) => ({
-              ...prev,
-              pendingNextPhasePrompt: null,
-              lastAutoDispatchedTurnHash: turnHash,
-              lastPromptSentAt: sentAt,
-              lastPromptBaseTurnHash: turnHash,
-            }));
+          const handoffCycle = health.bridgeStatus
+            ? Logic.findRelevantCycle(health.bridgeStatus, chatConfig, { tabRuntime: rt, includeRecentTerminal: false })
+            : null;
+          const lease = health.bridgeReachable
+            ? await acquireExtensionDispatchLease({
+                bridgeUrl: latestStore.bridgeUrl,
+                bridgeStatus: health.bridgeStatus,
+                chatId,
+                chatConfig,
+                cycle: handoffCycle,
+                reason: 'phase_handoff',
+              })
+            : { allowed: true };
+
+          if (!lease.allowed) {
+            if (lease.mirrorMode) {
+              rt = await updateTabRuntime(chatId, (prev) => ({
+                ...prev,
+                pendingNextPhasePrompt: null,
+                lastAutoDispatchedTurnHash: turnHash,
+              }));
+            }
           } else {
-            rt = await updateTabRuntime(chatId, (prev) => ({
-              ...prev,
-              pendingNextPhasePrompt: {
-                prompt,
-                phaseLabel,
-                nextPhase: classification.nextPhase || null,
-                turnHash,
-                createdAt: Date.now(),
-              },
-            }));
-            notifyUser(
-              'AGY Carbon Bridge — Avanço Aguardando Composer',
-              `Não foi possível enviar a próxima fase automaticamente (${injected.reason || 'busy'}). Tentaremos novamente no próximo ciclo ocioso.`,
-            );
+            const injected = await injectPromptIntoTab(tabId, prompt, 'phase_handoff');
+            if (injected.ok) {
+              const sentAt = Date.now();
+              rt = await updateTabRuntime(chatId, (prev) => ({
+                ...prev,
+                pendingNextPhasePrompt: null,
+                lastAutoDispatchedTurnHash: turnHash,
+                lastPromptSentAt: sentAt,
+                lastPromptBaseTurnHash: turnHash,
+              }));
+            } else {
+              rt = await updateTabRuntime(chatId, (prev) => ({
+                ...prev,
+                pendingNextPhasePrompt: {
+                  prompt,
+                  phaseLabel,
+                  nextPhase: classification.nextPhase || null,
+                  turnHash,
+                  createdAt: Date.now(),
+                },
+              }));
+              notifyUser(
+                'AGY Carbon Bridge — Avanço Aguardando Composer',
+                `Não foi possível enviar a próxima fase automaticamente (${injected.reason || 'busy'}). Tentaremos novamente no próximo ciclo ocioso.`,
+              );
+            }
+            await appendLog({
+              level: injected.ok ? 'info' : 'warn',
+              code: injected.ok ? 'NEXT_PHASE_DISPATCHED' : 'NEXT_PHASE_INJECT_DEFERRED',
+              chatId,
+              message: injected.ok
+                ? `Avanço automático enviado (${phaseLabel} -> Fase ${classification.nextPhase || 'próxima'})`
+                : `Avanço aguardando composer (${injected.reason || 'busy'})`,
+            });
           }
-          await appendLog({
-            level: injected.ok ? 'info' : 'warn',
-            code: injected.ok ? 'NEXT_PHASE_DISPATCHED' : 'NEXT_PHASE_INJECT_DEFERRED',
-            chatId,
-            message: injected.ok
-              ? `Avanço automático enviado (${phaseLabel} -> Fase ${classification.nextPhase || 'próxima'})`
-              : `Avanço aguardando composer (${injected.reason || 'busy'})`,
-          });
         } else if (classification.kind === 'ALL_COMPLETE') {
           rt = await updateTabRuntime(chatId, (prev) => ({
             ...prev,
@@ -1817,6 +2035,8 @@ async function pollAllMonitoredTabs() {
         rt,
         isStreaming: Boolean(snap.isStreaming),
         userTypingActive: Boolean(snap.userTypingActive),
+        store,
+        health,
       });
 
       const hasUnsettledTurn =
@@ -1872,6 +2092,17 @@ async function pollAllMonitoredTabs() {
           );
         }
       }
+    }
+
+    if (health.bridgeReachable) {
+      const latestRuntimes = await readRuntimes();
+      await pushExtensionTabState({
+        bridgeUrl: store.bridgeUrl,
+        bridgeReachable: health.bridgeReachable,
+        store,
+        runtimes: latestRuntimes,
+        tabs,
+      });
     }
   } finally {
     isPollingMonitoredTabs = false;
@@ -2058,6 +2289,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         rt,
         isStreaming: Boolean(msg.isStreaming),
         userTypingActive: Boolean(msg.userTypingActive),
+        store,
+        health,
       });
 
       if (chatId && tabId && (!msg.quiescencePending || msg.disconnectSignal?.detected)) {
@@ -2663,3 +2896,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   return true;
 });
+
+globalThis.__AGY_BG_TEST__ = {
+  CLIENT_INSTANCE_ID,
+  pushExtensionTabState,
+  acquireExtensionDispatchLease,
+  evaluateAndMaybeRecover,
+  maybeRetryPendingNextPhase,
+  processSettledTurn,
+  pollAllMonitoredTabs,
+  resetCoordinationState() {
+    lastTabStatePushAt = 0;
+    lastTabStateFingerprint = '';
+  },
+};

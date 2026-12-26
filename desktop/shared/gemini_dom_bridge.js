@@ -26,6 +26,7 @@
     composer: [
       'div.ql-editor[contenteditable="true"]',
       'rich-textarea div[contenteditable="true"]',
+      'rich-textarea [contenteditable="true"]',
       'div[contenteditable="true"][role="textbox"]',
       'textarea[aria-label]',
       'div[contenteditable="true"]',
@@ -35,6 +36,9 @@
       'button[aria-label*="Send" i]',
       'button.send-button',
       'button[data-test-id="send-button"]',
+      'button[data-mat-icon-name="send"]',
+      '.send-button-container button',
+      'button[aria-label*="Submit" i]',
       'button[mattooltip*="Send" i]',
       'button[mattooltip*="Enviar" i]',
     ],
@@ -42,8 +46,12 @@
       'button[aria-label*="Interromper" i]',
       'button[aria-label*="Parar" i]',
       'button[aria-label*="Stop" i]',
+      'button[aria-label*="Cancel" i]',
+      'button[aria-label*="Cancelar" i]',
       'button.stop-button',
       '[data-test-id="stop-button"]',
+      'button[data-test-id*="stop" i]',
+      '.stop-icon',
     ],
     assistantMessage: [
       'model-response message-content',
@@ -64,6 +72,41 @@
       'button[aria-label*="Try again" i]',
       'button[aria-label*="Regenerate" i]',
       'button[aria-label*="Gerar novamente" i]',
+      'button[data-test-id*="retry" i]',
+      'button[data-test-id*="regenerate" i]',
+      'button[mattooltip*="Regenerate" i]',
+      'button[mattooltip*="Tentar" i]',
+    ],
+    toolSpinner: [
+      'extension-response-loading',
+      'tool-call-indicator',
+      '[data-test-id*="tool-loading" i]',
+      '[data-test-id*="extension-loading" i]',
+      'model-response mat-progress-bar',
+      'model-response mat-spinner',
+      'model-response [aria-busy="true"]',
+      'bard-avatar.thinking',
+      '.loading-content-spinner',
+    ],
+    thoughtBlock: [
+      'model-thoughts',
+      '[data-test-id*="thought" i]',
+      '.thoughts-container',
+      'expansion-panel.thought-panel',
+    ],
+    continueButton: [
+      'button[aria-label*="Continue generating" i]',
+      'button[aria-label*="Continuar gerando" i]',
+      'button[data-test-id*="continue" i]',
+    ],
+    modelBadge: [
+      '[data-test-id="bard-mode-menu-button"]',
+      'bard-mode-switcher button',
+      'model-picker button',
+      '.logo-pill-label-container',
+      'button[aria-label*="model" i]',
+      'button[aria-label*="modelo" i]',
+      '[data-test-id="gem-title"]',
     ],
   });
 
@@ -293,23 +336,184 @@
   }
 
   const DISCONNECT_PATTERNS = [
-    { phrase: 'algo deu errado', reason: 'gemini_generic_error' },
-    { phrase: 'something went wrong', reason: 'gemini_generic_error' },
-    { phrase: 'conexao foi perdida', reason: 'connection_lost' },
-    { phrase: 'perda de conexao', reason: 'connection_lost' },
-    { phrase: 'connection lost', reason: 'connection_lost' },
-    { phrase: 'network error', reason: 'network_error' },
-    { phrase: 'erro de rede', reason: 'network_error' },
-    { phrase: 'tempo limite', reason: 'timeout' },
-    { phrase: 'timed out', reason: 'timeout' },
-    { phrase: 'nao foi possivel concluir', reason: 'incomplete_stream' },
-    { phrase: 'ocorreu um erro', reason: 'gemini_generic_error' },
-    { phrase: 'tentar novamente', reason: 'retry_prompted' },
-    { phrase: 'try again', reason: 'retry_prompted' },
-    { phrase: 'unable to generate', reason: 'generation_failed' },
-    { phrase: 'nao foi possivel gerar', reason: 'generation_failed' },
-    { phrase: 'stream interrupted', reason: 'stream_interrupted' },
+    { phrase: 'algo deu errado', reason: 'gemini_generic_error', category: 'generation_error' },
+    { phrase: 'something went wrong', reason: 'gemini_generic_error', category: 'generation_error' },
+    { phrase: 'conexao foi perdida', reason: 'connection_lost', category: 'network_drop' },
+    { phrase: 'perda de conexao', reason: 'connection_lost', category: 'network_drop' },
+    { phrase: 'connection lost', reason: 'connection_lost', category: 'network_drop' },
+    { phrase: 'network error', reason: 'network_error', category: 'network_drop' },
+    { phrase: 'erro de rede', reason: 'network_error', category: 'network_drop' },
+    { phrase: 'tempo limite', reason: 'timeout', category: 'network_drop' },
+    { phrase: 'timed out', reason: 'timeout', category: 'network_drop' },
+    { phrase: 'nao foi possivel concluir', reason: 'incomplete_stream', category: 'generation_error' },
+    { phrase: 'ocorreu um erro', reason: 'gemini_generic_error', category: 'generation_error' },
+    { phrase: 'tentar novamente', reason: 'retry_prompted', category: 'generation_error' },
+    { phrase: 'try again', reason: 'retry_prompted', category: 'generation_error' },
+    { phrase: 'unable to generate', reason: 'generation_failed', category: 'generation_error' },
+    { phrase: 'nao foi possivel gerar', reason: 'generation_failed', category: 'generation_error' },
+    { phrase: 'stream interrupted', reason: 'stream_interrupted', category: 'network_drop' },
   ];
+
+  const ERROR_BANNER_RULES = [
+    { phrase: 'reached your limit', reason: 'rate_limit_reached', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'atingiu seu limite', reason: 'rate_limit_reached', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'limite atingido', reason: 'rate_limit_reached', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'too many requests', reason: 'rate_limit_too_many_requests', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'muitas solicitacoes', reason: 'rate_limit_too_many_requests', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'high demand', reason: 'rate_limit_high_demand', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'alta demanda', reason: 'rate_limit_high_demand', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'temporarily unavailable', reason: 'rate_limit_unavailable', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'temporariamente indisponivel', reason: 'rate_limit_unavailable', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'try again later', reason: 'rate_limit_try_later', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'tente novamente mais tarde', reason: 'rate_limit_try_later', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'rate limit', reason: 'rate_limit_reached', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+    { phrase: 'quota exceeded', reason: 'rate_limit_quota', category: 'rate_limit', retryable: true, backoffMs: 60000 },
+
+    { phrase: 'session expired', reason: 'auth_session_expired', category: 'auth_expired', retryable: false, backoffMs: 0 },
+    { phrase: 'sessao expirada', reason: 'auth_session_expired', category: 'auth_expired', retryable: false, backoffMs: 0 },
+    { phrase: 'sign in again', reason: 'auth_sign_in_required', category: 'auth_expired', retryable: false, backoffMs: 0 },
+    { phrase: 'faca login novamente', reason: 'auth_sign_in_required', category: 'auth_expired', retryable: false, backoffMs: 0 },
+    { phrase: 'reload the page', reason: 'auth_reload_required', category: 'auth_expired', retryable: false, backoffMs: 0 },
+    { phrase: 'recarregue a pagina', reason: 'auth_reload_required', category: 'auth_expired', retryable: false, backoffMs: 0 },
+
+    { phrase: "couldn't connect", reason: 'mcp_connect_failed', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'could not connect', reason: 'mcp_connect_failed', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'nao foi possivel conectar', reason: 'mcp_connect_failed', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'extension is unavailable', reason: 'mcp_extension_unavailable', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'extensao indisponivel', reason: 'mcp_extension_unavailable', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'unable to access', reason: 'mcp_unable_to_access', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'nao conseguiu acessar', reason: 'mcp_unable_to_access', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'failed to call', reason: 'mcp_tool_call_failed', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'erro ao chamar ferramenta', reason: 'mcp_tool_call_failed', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'tool failed', reason: 'mcp_tool_call_failed', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'connector offline', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'connector unavailable', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'connector error', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'connector disconnected', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'mcp connector failed', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'erro no conector', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+    { phrase: 'conector indisponivel', reason: 'mcp_connector_error', category: 'mcp_disconnected', retryable: true, backoffMs: 5000 },
+  ];
+
+  const STANDALONE_ERROR_TURN_PATTERNS = [
+    {
+      re: /^(?:you(?:'ve| have) reached your limit|voce atingiu seu limite|too many requests|muitas solicitacoes|quota exceeded|rate limit(?:\s+(?:exceeded|reached))?)(?:[.!:\s]|$)/i,
+      reason: 'rate_limit_reached',
+      category: 'rate_limit',
+      retryable: true,
+      backoffMs: 60000,
+    },
+    {
+      re: /^(?:high demand|temporarily unavailable|temporariamente indisponivel)[^.!?]{0,80}(?:[.!]|$)/i,
+      reason: 'rate_limit_unavailable',
+      category: 'rate_limit',
+      retryable: true,
+      backoffMs: 60000,
+    },
+    {
+      re: /^(?:your session(?: has)? expired|session expired|sessao expirada|please sign in again|faca login novamente|reload the page|recarregue a pagina)(?:[.!:\s]|$)/i,
+      reason: 'auth_session_expired',
+      category: 'auth_expired',
+      retryable: false,
+      backoffMs: 0,
+    },
+    {
+      re: /^(?:couldn't connect|could not connect|nao foi possivel conectar|extension is unavailable|extensao indisponivel|unable to access|nao conseguiu acessar|failed to call|erro ao chamar ferramenta|connector (?:offline|unavailable|error|disconnected))(?:[.!:\s]|$)/i,
+      reason: 'mcp_connect_failed',
+      category: 'mcp_disconnected',
+      retryable: true,
+      backoffMs: 5000,
+    },
+    {
+      re: /^(?:something went wrong|algo deu errado|ocorreu um erro|connection lost|a conexao foi perdida|perda de conexao|network error|erro de rede|unable to generate|nao foi possivel gerar|stream interrupted)(?:[.!:\s]|$)/i,
+      reason: 'gemini_generic_error',
+      category: 'generation_error',
+      retryable: true,
+      backoffMs: 5000,
+    },
+  ];
+
+  function classifyErrorBanner({
+    bannerText = '',
+    alertText = '',
+    retryButtonLabel = '',
+    lastTurnText = '',
+  } = {}) {
+    const retryButtonAvailable = Boolean(String(retryButtonLabel || '').trim());
+    const domSources = [
+      ['banner', bannerText],
+      ['alert', alertText],
+      ['retryButton', retryButtonLabel],
+    ];
+    for (const [source, rawVal] of domSources) {
+      const trimmed = String(rawVal || '').trim();
+      const norm = normalizeTextForMatch(trimmed);
+      if (!norm) continue;
+      for (const pat of ERROR_BANNER_RULES) {
+        if (norm.includes(pat.phrase)) {
+          return {
+            detected: true,
+            category: pat.category,
+            reason: pat.reason,
+            matchedPhrase: pat.phrase,
+            source,
+            retryable: pat.retryable,
+            retryButtonAvailable,
+            suggestedBackoffMs: pat.backoffMs,
+            excerpt: trimmed.slice(0, 220),
+          };
+        }
+      }
+      for (const pat of DISCONNECT_PATTERNS) {
+        if (norm.includes(pat.phrase)) {
+          return {
+            detected: true,
+            category: pat.category,
+            reason: pat.reason,
+            matchedPhrase: pat.phrase,
+            source,
+            retryable: true,
+            retryButtonAvailable,
+            suggestedBackoffMs: 5000,
+            excerpt: trimmed.slice(0, 220),
+          };
+        }
+      }
+    }
+
+    const trimmedTurn = String(lastTurnText || '').trim();
+    if (trimmedTurn && trimmedTurn.length < 260) {
+      const normTurn = normalizeTextForMatch(trimmedTurn);
+      for (const pat of STANDALONE_ERROR_TURN_PATTERNS) {
+        const m = normTurn.match(pat.re);
+        if (m) {
+          return {
+            detected: true,
+            category: pat.category,
+            reason: pat.reason,
+            matchedPhrase: m[0].trim().slice(0, 80),
+            source: 'lastTurn',
+            retryable: pat.retryable,
+            retryButtonAvailable,
+            suggestedBackoffMs: pat.backoffMs,
+            excerpt: trimmedTurn.slice(0, 220),
+          };
+        }
+      }
+    }
+
+    return {
+      detected: false,
+      category: null,
+      reason: null,
+      matchedPhrase: null,
+      source: null,
+      retryable: false,
+      retryButtonAvailable,
+      suggestedBackoffMs: 0,
+      excerpt: '',
+    };
+  }
 
   function detectDisconnectSignal({ snackbarText = '', alertText = '', retryButtonLabel = '', lastTurnErrorText = '' } = {}) {
     const sources = [
@@ -333,6 +537,537 @@
       }
     }
     return { detected: false, reason: null, matchedPhrase: null, source: null };
+  }
+
+  const MCP_TOOL_FAILURE_PROSE_RE =
+    /(?:nao tenho acesso a|nao consegui acessar|nao consigo acessar|cannot access|don't have access to|do not have access to|unable to connect to|failed to invoke|failed to call|ferramenta indisponivel|connector unavailable|extensao indisponivel).{0,80}(?:agy|orchestrator|mcp|tool|ferramenta|poll_cycle|start_cycle|connector)/i;
+
+  function detectMcpToolFailure(baseText = '', errorBanner = null) {
+    if (errorBanner?.detected && errorBanner.category === 'mcp_disconnected') {
+      return {
+        detected: true,
+        reason: errorBanner.reason || 'mcp_error_banner',
+        matchedPhrase: errorBanner.matchedPhrase || 'mcp_disconnected',
+      };
+    }
+    const norm = normalizeTextForMatch(baseText);
+    if (!norm) {
+      return { detected: false, reason: null, matchedPhrase: null };
+    }
+    const m = norm.match(MCP_TOOL_FAILURE_PROSE_RE);
+    if (m) {
+      return {
+        detected: true,
+        reason: 'mcp_tool_failure_prose',
+        matchedPhrase: m[0].slice(0, 80),
+      };
+    }
+    return { detected: false, reason: null, matchedPhrase: null };
+  }
+
+  const EXPLICIT_QUESTION_TAG_RE = /\[agy_(?:question|wait_decision|awaiting_decision)\]/i;
+  const EXPLICIT_WAIT_TAG_RE = /\[agy_(?:wait_decision|awaiting_decision)\]/i;
+  const BULLET_OR_NUMBERED_LINE_RE = /^\s*(?:[-*•]|\d+[.)])\s+(.+)$/;
+
+  const RHETORICAL_HEADER_PATTERNS = [
+    /^(?:#{1,6}\s*)?por\s+que(?:\s+isso)?\s+(?:acontece|ocorreu|falhou|funciona|importa|e\s+necessario|mudou)\??$/i,
+    /^(?:#{1,6}\s*)?como(?:\s+isso)?\s+funciona\??$/i,
+    /^(?:#{1,6}\s*)?o\s+que(?:\s+isso)?\s+(?:significa|e|faz|muda|acontece|quer\s+dizer)\??$/i,
+    /^(?:#{1,6}\s*)?qual(?:\s+e)?\s+a\s+diferenca\??$/i,
+    /^(?:#{1,6}\s*)?(?:quando\s+usar|onde\s+fica|vale\s+a\s+pena|e\s+agora|mas\s+por\s+que)\??$/i,
+    /^(?:#{1,6}\s*)?why\s+(?:does\s+this|did\s+this|is\s+this|does\s+it|did\s+it|do\s+we)\s+(?:happen|occur|fail|matter|work|exist|change)\??$/i,
+    /^(?:#{1,6}\s*)?how\s+(?:does\s+(?:this|it)\s+work|it\s+works)\??$/i,
+    /^(?:#{1,6}\s*)?what\s+(?:does\s+(?:this|that|it)\s+mean|is\s+(?:this|that)|happened|changed|is\s+the\s+difference)\??$/i,
+    /^(?:#{1,6}\s*)?what'?s\s+the\s+difference\??$/i,
+    /^(?:#{1,6}\s*)?(?:when\s+to\s+use|what\s+next|why\s+now)\??$/i,
+  ];
+
+  const COURTESY_SIGNOFF_PATTERNS = [
+    /\bprecisa\s+de\s+mais\s+alguma\s+coisa\b/i,
+    /\bposso\s+(?:te\s+)?ajudar\s+(?:em|com)\s+(?:mais\s+)?alguma\s+coisa\b/i,
+    /\bposso\s+ajudar\s+em\s+algo\s+mais\b/i,
+    /\bem\s+que\s+mais\s+posso\s+ajudar\b/i,
+    /^(?:e\s+)?(?:mais\s+)?algo\s+mais\??$/i,
+    /^(?:mais\s+)?alguma\s+(?:coisa|duvida|pergunta)\??$/i,
+    /\b(?:tem|ficou|restou)\s+alguma\s+duvida\b/i,
+    /\b(?:deseja|quer|gostaria\s+de)\s+mais\s+alguma\s+coisa\b/i,
+    /\bse\s+precisar\s+de\s+(?:mais\s+)?(?:ajuda|alguma\s+coisa|algo)\b/i,
+    /\bqualquer\s+duvida\b/i,
+    /\bme\s+avise\s+se\s+precisar\b/i,
+    /\banything\s+else\s+(?:i\s+can\s+help(?:\s+you)?\s+with|you\s+need)\b/i,
+    /\bis\s+there\s+anything\s+else\b/i,
+    /\bcan\s+i\s+help(?:\s+you)?\s+with\s+anything\s+else\b/i,
+    /\bhow\s+else\s+can\s+i\s+help\b/i,
+    /\blet\s+me\s+know\s+if\s+you\s+(?:need\s+anything\s+else|have\s+any(?:\s+other)?\s+questions)\b/i,
+    /\b(?:do\s+you\s+have\s+)?any(?:\s+other)?\s+questions\b/i,
+    /^(?:need\s+)?anything\s+else\??$/i,
+    /\bfeel\s+free\s+to\s+ask\b/i,
+  ];
+
+  const CLARIFICATION_RULES = [
+    {
+      rule: 'clarification_pt_could_confirm',
+      re: /\bpod(?:e|eria)\s+(?:me\s+)?(?:confirmar|informar|esclarecer|enviar|dizer|especificar|detalhar|compartilhar)\b/i,
+    },
+    {
+      rule: 'clarification_pt_before_proceed',
+      re: /\bantes\s+de\s+(?:prosseguir|continuar|aplicar|avancar|seguir|executar|alterar|commitar)\b(?=[\s\S]*(?:\?|\b(?:preciso|confirme|informe|esclareca|envie|indique|diga|qual|quais|como|onde|quando)\b))/i,
+    },
+    {
+      rule: 'clarification_pt_need_info',
+      re: /\bpreciso\s+(?:saber|confirmar|entender|que\s+(?:voce\s+)?(?:confirme|informe|envie|esclareca|diga))\b/i,
+    },
+    {
+      rule: 'clarification_pt_which_what',
+      re: /\bqua(?:l|is)\s+(?:e|o|a|os|as|sao|seria|deve|devemos)\b[^.!?\n]{0,140}\?/i,
+    },
+    {
+      rule: 'clarification_en_could_clarify',
+      re: /\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:clarify|confirm|provide|share|specify|tell\s+me|let\s+me\s+know|send)\b/i,
+    },
+    {
+      rule: 'clarification_en_before_proceed',
+      re: /\bbefore\s+(?:i|we)\s+(?:proceed|continue|apply|make\s+changes)\b(?=[\s\S]*(?:\?|\b(?:need|clarify|confirm|provide|share|specify|which|what|let\s+me\s+know|tell\s+me)\b))/i,
+    },
+    {
+      rule: 'clarification_en_which_should_i',
+      re: /\bwhich\b[^.!?\n]{1,120}\b(?:should|do\s+you\s+want\s+me\s+to|shall)\s+(?:i|we)\b/i,
+    },
+    {
+      rule: 'clarification_en_need_info',
+      re: /\b(?:i\s+need\s+to\s+know|need\s+you\s+to\s+(?:clarify|confirm|provide|specify)|please\s+(?:clarify|confirm|provide|specify))\b/i,
+    },
+  ];
+
+  const CONFIRMATION_RULES = [
+    {
+      rule: 'confirmation_pt_may_i',
+      re: /\bposso\s+(?:apagar|remover|deletar|excluir|alterar|modificar|aplicar|commitar|fazer\s+commit|continuar|prosseguir|executar|rodar|sobrescrever|substituir|criar|enviar|publicar|mesclar|mergear)\b[^.!?]{0,160}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_want_me_to',
+      re: /\b(?:deseja|quer|gostaria)\s+que\s+(?:eu|a\s+gente)\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_do_you_confirm',
+      re: /\b(?:voce\s+)?confirma\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_should_i',
+      re: /\bdevo\s+(?:usar|manter|remover|apagar|alterar|aplicar|continuar|prosseguir|seguir|ignorar|substituir|criar|rodar)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_prefer_that',
+      re: /\b(?:voce\s+)?prefere\s+que\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_en_should_i',
+      re: /\bshould\s+(?:i|we)\s+(?:delete|remove|apply|use|keep|update|modify|overwrite|commit|proceed|continue|run|create|replace)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_en_do_you_want',
+      re: /\bdo\s+you\s+want\s+(?:me|us)\s+to\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_en_would_you_like',
+      re: /\bwould\s+you\s+like\s+(?:me|us)\s+to\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_en_can_i',
+      re: /\b(?:can|may)\s+i\s+(?:go\s+ahead|proceed|delete|remove|apply|continue|commit|overwrite)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_en_shall_i',
+      re: /\bshall\s+(?:i|we)\b[^.!?]{1,160}\?/i,
+    },
+  ];
+
+  function stripExplicitQuestionTags(text) {
+    return String(text || '')
+      .replace(/\[agy_(?:question|wait_decision|awaiting_decision)\]/gi, ' ')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function stripNoiseForQuestionDetection(rawText) {
+    let s = String(rawText || '').replace(/\r\n/g, '\n');
+    if (!s.trim()) return '';
+    // Strip fenced code blocks (closed and unclosed trailing fences)
+    s = s.replace(/```[\s\S]*?```/g, '\n').replace(/```[\s\S]*$/g, '\n');
+    // Strip inline code spans
+    s = s.replace(/`[^`\n]*`/g, ' ');
+    // Strip URLs while keeping trailing sentence punctuation outside the URL
+    s = s.replace(/https?:\/\/[^\s<>()[\]"'`]+?(?=[.,;:!?]*(?:[\s)>\]"'`]|$))/gi, '');
+    // Strip markdown blockquotes
+    s = s.replace(/^\s*>.*$/gm, '');
+
+    // Strip unified diff lines block-by-block so markdown "- " bullet lists are preserved
+    const blocks = s.split(/\n{2,}/);
+    const cleanedBlocks = [];
+    for (const block of blocks) {
+      const lines = block.split('\n');
+      const hasDiffMarkers = lines.some((line) =>
+        /^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s+[ab]\/|\+\+\+\s+[ab]\/|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@|\+(?!\+).*$)/.test(
+          line,
+        ),
+      );
+      const kept = lines.filter((line) => {
+        if (
+          /^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s+[ab]\/|\+\+\+\s+[ab]\/|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@)/.test(
+            line,
+          )
+        ) {
+          return false;
+        }
+        if (/^\+(?!\+).*$/.test(line)) return false;
+        if (/^-(?!-).*$/.test(line)) {
+          if (/^-\s+/.test(line) && !hasDiffMarkers) return true;
+          return false;
+        }
+        return true;
+      });
+      const joined = kept.map((l) => l.replace(/[ \t]+$/g, '')).join('\n').trim();
+      if (joined) cleanedBlocks.push(joined);
+    }
+    return cleanedBlocks.join('\n\n').trim();
+  }
+
+  function isRhetoricalOrCourtesySentence(sentence) {
+    const clean = String(sentence || '')
+      .replace(/^\s*(?:#{1,6}\s*|[-*•]\s*|\d+[.)]\s*)/, '')
+      .replace(/[*_~]+/g, '')
+      .trim();
+    const norm = normalizeTextForMatch(clean);
+    if (!norm) return true;
+    if (RHETORICAL_HEADER_PATTERNS.some((re) => re.test(norm))) return true;
+    if (COURTESY_SIGNOFF_PATTERNS.some((re) => re.test(norm))) return true;
+    return false;
+  }
+
+  function isBulletOrNumberedListBlock(blockText) {
+    const lines = String(blockText || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return lines.length > 0 && lines.every((l) => BULLET_OR_NUMBERED_LINE_RE.test(l));
+  }
+
+  function matchesClarificationOrConfirmation(normText) {
+    if (!normText) return false;
+    return (
+      CLARIFICATION_RULES.some((r) => r.re.test(normText)) ||
+      CONFIRMATION_RULES.some((r) => r.re.test(normText))
+    );
+  }
+
+  function trimExcerptToMax(text, maxLen = 320) {
+    const s = String(text || '').trim();
+    if (s.length <= maxLen) return s;
+    return `${s.slice(0, maxLen - 3).trimEnd()}...`;
+  }
+
+  function extractQuestionExcerpt(cleanedTail) {
+    const cleaned = stripExplicitQuestionTags(cleanedTail);
+    if (!cleaned) return '';
+    const lines = cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return '';
+
+    let listStart = lines.length;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (BULLET_OR_NUMBERED_LINE_RE.test(lines[i])) {
+        listStart = i;
+      } else {
+        break;
+      }
+    }
+    if (listStart < lines.length) {
+      const trailingList = lines.slice(listStart);
+      const questionBullets = trailingList.filter((line) => {
+        const inner = line.replace(BULLET_OR_NUMBERED_LINE_RE, '$1').trim();
+        return inner.endsWith('?') && !isRhetoricalOrCourtesySentence(inner);
+      });
+      if (questionBullets.length > 0) {
+        return trimExcerptToMax(questionBullets.slice(-3).join('\n'), 320);
+      }
+    }
+
+    let targetLineIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].includes('?') && !isRhetoricalOrCourtesySentence(lines[i])) {
+        targetLineIdx = i;
+        break;
+      }
+    }
+    if (targetLineIdx === -1) {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!isRhetoricalOrCourtesySentence(lines[i])) {
+          targetLineIdx = i;
+          break;
+        }
+      }
+    }
+    if (targetLineIdx === -1) targetLineIdx = lines.length - 1;
+
+    const targetLine = lines[targetLineIdx];
+    const sentences = targetLine
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    let chosenSentence = '';
+    for (let i = sentences.length - 1; i >= 0; i--) {
+      if (sentences[i].includes('?') && !isRhetoricalOrCourtesySentence(sentences[i])) {
+        chosenSentence = sentences[i];
+        break;
+      }
+    }
+    if (!chosenSentence) {
+      for (let i = sentences.length - 1; i >= 0; i--) {
+        if (!isRhetoricalOrCourtesySentence(sentences[i])) {
+          chosenSentence = sentences[i];
+          break;
+        }
+      }
+    }
+    if (!chosenSentence) chosenSentence = targetLine;
+
+    if (targetLineIdx > 0 && /:\s*$/.test(lines[targetLineIdx - 1])) {
+      return trimExcerptToMax(`${lines[targetLineIdx - 1]}\n${chosenSentence}`, 320);
+    }
+    return trimExcerptToMax(chosenSentence, 320);
+  }
+
+  function stripTrailingRhetoricalAndCourtesy(text) {
+    const lines = String(text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const keptLines = [];
+    for (const line of lines) {
+      if (BULLET_OR_NUMBERED_LINE_RE.test(line)) {
+        const inner = line.replace(BULLET_OR_NUMBERED_LINE_RE, '$1').trim();
+        if (inner.endsWith('?') && isRhetoricalOrCourtesySentence(inner)) continue;
+        keptLines.push(line);
+        continue;
+      }
+      const sentences = line
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const keptSentences = sentences.filter((s) => !isRhetoricalOrCourtesySentence(s));
+      if (keptSentences.length > 0) {
+        keptLines.push(keptSentences.join(' '));
+      }
+    }
+    return keptLines.join('\n').trim();
+  }
+
+  function detectAssistantQuestion(
+    baseText,
+    { classification = undefined, hasDecisionCard = false, decisionCard = null, latestTurnRole = 'assistant' } = {},
+  ) {
+    if (latestTurnRole !== 'assistant') {
+      return null;
+    }
+    if (hasDecisionCard) {
+      const cardQuestion = String(decisionCard?.questionText || decisionCard?.promptExcerpt || '').trim();
+      return {
+        kind: 'decision_card',
+        questionText: cardQuestion,
+        confidence: 'high',
+        matchedRule: String(decisionCard?.reason || '').trim() || 'dom_decision_card',
+      };
+    }
+
+    const raw = String(baseText || '').trim();
+    if (!raw) return null;
+
+    const effectiveClassification =
+      classification !== undefined && classification !== null
+        ? classification
+        : classifyAssistantTurn(raw, { hasDecisionCard: false });
+
+    if (
+      effectiveClassification?.kind === 'ALL_COMPLETE' ||
+      effectiveClassification?.matchedRule === 'no_handoff_tag'
+    ) {
+      return null;
+    }
+
+    const strippedFull = stripNoiseForQuestionDetection(raw);
+    if (!strippedFull) return null;
+
+    const explicitTagMatch = strippedFull.match(EXPLICIT_QUESTION_TAG_RE);
+    const hasExplicitTag = Boolean(explicitTagMatch);
+
+    if (effectiveClassification?.kind === 'PHASE_HANDOFF' && !hasExplicitTag) {
+      return null;
+    }
+
+    const allParagraphs = strippedFull
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (allParagraphs.length === 0) return null;
+
+    if (hasExplicitTag || effectiveClassification?.kind === 'WAITING_USER_DECISION') {
+      let sourceBlock = '';
+      if (hasExplicitTag) {
+        const taggedIdx = allParagraphs.findIndex((p) => EXPLICIT_QUESTION_TAG_RE.test(p));
+        if (taggedIdx !== -1) {
+          sourceBlock = allParagraphs.slice(taggedIdx, taggedIdx + 2).join('\n\n');
+        }
+      }
+      if (!sourceBlock) {
+        const tailJoined = allParagraphs.slice(-2).join('\n\n');
+        sourceBlock = tailJoined.length > 700 ? tailJoined.slice(-700).trim() : tailJoined;
+      }
+      const excerpt =
+        extractQuestionExcerpt(sourceBlock) ||
+        stripExplicitQuestionTags(sourceBlock) ||
+        'Aguardando decisão do usuário.';
+      const matchedRule = hasExplicitTag
+        ? EXPLICIT_WAIT_TAG_RE.test(strippedFull)
+          ? 'explicit_wait_decision_tag'
+          : 'explicit_question_tag'
+        : effectiveClassification?.matchedRule || 'waiting_user_decision';
+      return {
+        kind: 'decision_prompt',
+        questionText: trimExcerptToMax(excerpt, 320),
+        confidence: 'high',
+        matchedRule,
+      };
+    }
+
+    let tailParagraphs = allParagraphs.slice(-2);
+    let tailText = tailParagraphs.join('\n\n');
+    if (tailText.length > 700) {
+      tailText = tailText.slice(-700).trim();
+      tailParagraphs = tailText
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+    }
+    if (tailParagraphs.length === 0) return null;
+
+    let activeParagraphs = tailParagraphs;
+    if (tailParagraphs.length >= 2) {
+      const lastPara = tailParagraphs[tailParagraphs.length - 1];
+      const normLast = normalizeTextForMatch(lastPara);
+      const lastHasQuestionOrRequest =
+        lastPara.includes('?') ||
+        matchesClarificationOrConfirmation(normLast) ||
+        isBulletOrNumberedListBlock(lastPara);
+      if (!lastHasQuestionOrRequest) {
+        activeParagraphs = [lastPara];
+      }
+    }
+
+    const activeText = activeParagraphs.join('\n\n').trim();
+    if (!activeText) return null;
+
+    if (activeText.includes('?') && !/\?\s*$/.test(activeText)) {
+      const afterLastQ = activeText.slice(activeText.lastIndexOf('?') + 1).trim();
+      if (
+        afterLastQ &&
+        !isBulletOrNumberedListBlock(afterLastQ) &&
+        !/^\([^)]{1,40}\)\.?$/.test(afterLastQ) &&
+        !matchesClarificationOrConfirmation(normalizeTextForMatch(afterLastQ))
+      ) {
+        return null;
+      }
+    }
+
+    const candidateText = stripTrailingRhetoricalAndCourtesy(activeText);
+    if (!candidateText) return null;
+
+    const normCandidate = normalizeTextForMatch(candidateText);
+
+    for (const { rule, re } of CLARIFICATION_RULES) {
+      if (re.test(normCandidate)) {
+        const questionText = extractQuestionExcerpt(candidateText) || trimExcerptToMax(candidateText, 320);
+        return {
+          kind: 'clarification',
+          questionText,
+          confidence: 'high',
+          matchedRule: rule,
+        };
+      }
+    }
+
+    for (const { rule, re } of CONFIRMATION_RULES) {
+      if (re.test(normCandidate)) {
+        const questionText = extractQuestionExcerpt(candidateText) || trimExcerptToMax(candidateText, 320);
+        return {
+          kind: 'confirmation',
+          questionText,
+          confidence: 'high',
+          matchedRule: rule,
+        };
+      }
+    }
+
+    const candidateLines = candidateText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (candidateLines.length === 0) return null;
+
+    let listStart = candidateLines.length;
+    for (let i = candidateLines.length - 1; i >= 0; i--) {
+      if (BULLET_OR_NUMBERED_LINE_RE.test(candidateLines[i])) {
+        listStart = i;
+      } else {
+        break;
+      }
+    }
+    if (listStart < candidateLines.length) {
+      const trailingList = candidateLines.slice(listStart);
+      const hasQuestionBullet = trailingList.some((line) => {
+        const inner = line.replace(BULLET_OR_NUMBERED_LINE_RE, '$1').trim();
+        const words = inner.split(/\s+/).filter(Boolean);
+        return inner.endsWith('?') && inner.length >= 8 && words.length >= 2 && !isRhetoricalOrCourtesySentence(inner);
+      });
+      if (hasQuestionBullet) {
+        return {
+          kind: 'direct_question',
+          questionText: extractQuestionExcerpt(candidateText),
+          confidence: 'medium',
+          matchedRule: 'trailing_question_list',
+        };
+      }
+    }
+
+    const proseLines = listStart < candidateLines.length ? candidateLines.slice(0, listStart) : candidateLines;
+    if (proseLines.length > 0) {
+      const lastProseLine = proseLines[proseLines.length - 1];
+      const sentences = lastProseLine
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalSentence = sentences.length > 0 ? sentences[sentences.length - 1] : '';
+      const words = finalSentence.split(/\s+/).filter(Boolean);
+      if (
+        finalSentence.endsWith('?') &&
+        finalSentence.length >= 12 &&
+        finalSentence.length <= 360 &&
+        words.length >= 3 &&
+        !isRhetoricalOrCourtesySentence(finalSentence)
+      ) {
+        return {
+          kind: 'direct_question',
+          questionText: extractQuestionExcerpt(candidateText),
+          confidence: 'medium',
+          matchedRule: 'trailing_direct_question',
+        };
+      }
+    }
+
+    return null;
   }
 
   function normalizeDecisionCard(raw) {
@@ -452,9 +1187,9 @@
     'PRE', 'BLOCKQUOTE', 'SECTION', 'ARTICLE', 'TABLE', 'TR', 'HR', 'HEADER', 'FOOTER',
   ]);
   const MENTION_OPTION_SELECTOR =
-    '.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, [role="listbox"] mat-option';
+    '.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, [role="listbox"] mat-option, [role="listbox"] [role="option"], extension-mention-menu button';
   const MENTION_OPTION_TEXT_RE = /^@?agy gemini orchestrator(?:\b|$)/;
-  const INLINE_MENTION_NODE_SELECTOR = '[data-mention], .mention, mat-chip, [contenteditable="false"]';
+  const INLINE_MENTION_NODE_SELECTOR = '[data-mention], .mention, mat-chip, [contenteditable="false"], extension-chip';
 
   function getDoc() {
     return root.document || null;
@@ -476,6 +1211,7 @@
     mutationTimer: null,
     quiescenceTimer: null,
     lastObservedText: '',
+    lastObservedBaseText: '',
     lastObservedRawTextContent: '',
     lastObservedChangedAt: 0,
     lastSettledHash: '',
@@ -483,7 +1219,17 @@
     pendingMentionBody: '',
     lastDisconnectSignature: '',
     lastDecisionCardSignature: '',
+    lastPendingQuestion: null,
+    lastPendingQuestionSignature: '',
     lastConversationTitle: '',
+    lastSelectorHealthOverall: 'healthy',
+    streamStartedAt: 0,
+    lastStreamGrowthAt: 0,
+    lastStreamResponseChars: 0,
+    streamHungEmitted: false,
+    telemetryTickTimer: null,
+    shadowRootCache: { root: null, ts: 0, roots: [] },
+    knownRepoNames: [],
   };
 
   let observer = null;
@@ -501,11 +1247,20 @@
     state.pendingForceRecheck = false;
     state.pendingMentionBody = '';
     state.lastObservedText = '';
+    state.lastObservedBaseText = '';
     state.lastObservedRawTextContent = '';
     state.lastObservedChangedAt = 0;
     state.lastDisconnectSignature = '';
     state.lastDecisionCardSignature = '';
+    state.lastPendingQuestion = null;
+    state.lastPendingQuestionSignature = '';
     state.lastConversationTitle = '';
+    state.streamStartedAt = 0;
+    state.lastStreamGrowthAt = 0;
+    state.lastStreamResponseChars = 0;
+    state.streamHungEmitted = false;
+    state.shadowRootCache = { root: null, ts: 0, roots: [] };
+    stopTelemetryTicker();
     return true;
   }
 
@@ -552,12 +1307,7 @@
     const doc = getDoc();
     if (!doc) return '';
     for (const sel of CONVERSATION_TITLE_SELECTORS) {
-      let nodes;
-      try {
-        nodes = doc.querySelectorAll(sel);
-      } catch {
-        continue;
-      }
+      const nodes = deepQuerySelectorAll(doc, sel, { maxDepth: 4, skipHost: true, allMatches: true });
       for (const el of nodes) {
         if (!el || el.closest?.(`#${HOST_ID}`)) continue;
         if (!isElementEffectivelyVisible(el)) continue;
@@ -627,52 +1377,325 @@
       .trim();
   }
 
-  function queryFirstMatching(selectors, { enabledOnly = false, visibleOnly = false } = {}) {
+  function collectOpenShadowRoots(rootNode, maxDepth = 4, skipHost = true) {
+    if (!rootNode || maxDepth <= 0) return [];
+    const doc = getDoc();
+    const now = Date.now();
+    if (
+      rootNode === doc &&
+      state.shadowRootCache.root === doc &&
+      now - state.shadowRootCache.ts < 250
+    ) {
+      return state.shadowRootCache.roots;
+    }
+
+    const roots = [];
+    const seen = new Set();
+    const walkContainer = (container, depth) => {
+      if (!container || depth > maxDepth) return;
+      let candidates = [];
+      if (typeof container.querySelectorAll === 'function') {
+        try {
+          candidates = Array.from(container.querySelectorAll('*'));
+        } catch {
+          candidates = [];
+        }
+      }
+      if (candidates.length === 0) {
+        const stack = [];
+        if (Array.isArray(container.children) || container.children?.length) {
+          stack.push(...Array.from(container.children));
+        } else if (container.documentElement) {
+          stack.push(container.documentElement);
+        }
+        while (stack.length > 0) {
+          const cur = stack.shift();
+          if (!cur) continue;
+          candidates.push(cur);
+          if (cur.children?.length) {
+            stack.push(...Array.from(cur.children));
+          }
+        }
+      }
+      for (const el of candidates) {
+        if (!el) continue;
+        const tag = String(el.tagName || '').toUpperCase();
+        if (SKIP_DOM_TAGS.has(tag)) continue;
+        if (skipHost && (el.id === HOST_ID || el.closest?.(`#${HOST_ID}`))) continue;
+        if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+          seen.add(el.shadowRoot);
+          roots.push(el.shadowRoot);
+          if (depth < maxDepth) {
+            walkContainer(el.shadowRoot, depth + 1);
+          }
+        }
+      }
+    };
+
+    walkContainer(rootNode, 1);
+    if (rootNode === doc) {
+      state.shadowRootCache = { root: doc, ts: now, roots };
+    }
+    return roots;
+  }
+
+  function deepQuerySelectorAll(rootNode, selector, { maxDepth = 4, skipHost = true, allMatches = false } = {}) {
+    if (!rootNode || !selector || typeof rootNode.querySelectorAll !== 'function') return [];
+    const seen = new Set();
+    const out = [];
+    const pushList = (list) => {
+      for (const el of list || []) {
+        if (!el || seen.has(el)) continue;
+        if (skipHost && (el.id === HOST_ID || el.closest?.(`#${HOST_ID}`))) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    };
+    try {
+      pushList(rootNode.querySelectorAll(selector));
+    } catch {
+      return [];
+    }
+    if (!allMatches && out.length > 0) {
+      return out;
+    }
+    const shadowRoots = collectOpenShadowRoots(rootNode, maxDepth, skipHost);
+    for (const sr of shadowRoots) {
+      if (!sr || typeof sr.querySelectorAll !== 'function') continue;
+      try {
+        pushList(sr.querySelectorAll(selector));
+      } catch {
+        // ignore invalid selector inside shadow root
+      }
+    }
+    return out;
+  }
+
+  const HEURISTIC_EXCLUDE_BTN_RE =
+    /\b(?:mic|microfone|microphone|voice|voz|upload|anexar|attach|add|adicionar|stop|parar|cancel|close|fechar|menu|settings|config)\b/i;
+  const SEND_LABEL_RE = /\b(?:send|enviar|submit)\b/i;
+  const STOP_LABEL_RE = /\b(?:stop|parar|interromper|cancelar|cancel)\b/i;
+  const CONTINUE_BTN_TEXT_RE = /^(?:continue generating|continuar gerando|continue response|continuar resposta)$/i;
+  const MODEL_BADGE_TEXT_RE = /(?:2\.[05]|3\.0|pro|flash|thinking|ultra|carbon|gem)/i;
+  const RETRY_BTN_TEXT_RE = /^(?:try again|tentar novamente|regenerate|gerar novamente|refazer|retry)$/i;
+  const TOOL_STATUS_CHIP_RE =
+    /\b(?:usando|using|calling|chamando|consultando|running)\b.{0,40}(?:agy|orchestrator|tool|ferramenta)/i;
+
+  function resolveSelectorGroup(selectors) {
+    if (!selectors) return null;
+    for (const key of [
+      'composer',
+      'sendButton',
+      'stopButton',
+      'assistantMessage',
+      'errorBanner',
+      'retryButton',
+      'toolSpinner',
+      'thoughtBlock',
+      'continueButton',
+      'modelBadge',
+    ]) {
+      if (state.customSelectors?.[key] === selectors || DEFAULT_SELECTORS[key] === selectors) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  function findHeuristicElement(group, { enabledOnly = false, visibleOnly = false } = {}) {
+    const doc = getDoc();
+    if (!doc || !group) return null;
+
+    if (group === 'composer') {
+      const candidates = deepQuerySelectorAll(doc, '[contenteditable="true"], textarea', { allMatches: true }).filter(
+        (el) => {
+          if (el.closest?.(`#${HOST_ID}, nav, aside, mat-sidenav, header`)) return false;
+          if (el.closest?.(DECISION_CARD_SELECTOR)) return false;
+          if (isControlDisabled(el)) return false;
+          if (visibleOnly && !isElementEffectivelyVisible(el)) return false;
+          return true;
+        },
+      );
+      if (candidates.length === 0) return null;
+      const vh = Number(root.innerHeight) || 768;
+      let best = null;
+      let bestScore = -1;
+      for (const el of candidates) {
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+        const bottom = Number(rect?.bottom) || 0;
+        const width = Number(rect?.width) || 0;
+        const score = (bottom > vh * 0.55 ? 10000 : 0) + (width >= 180 ? 500 : 0) + width;
+        if (score > bestScore) {
+          bestScore = score;
+          best = el;
+        }
+      }
+      return best;
+    }
+
+    if (group === 'sendButton') {
+      const comp = queryFirstMatching(state.customSelectors.composer, { fallbackGroup: 'composer' }).el;
+      const scope =
+        comp?.closest?.('form, input-area-v2, .input-area-container, [class*="input-area"], rich-textarea') || doc;
+      const buttons = deepQuerySelectorAll(scope, 'button, [role="button"]', { allMatches: true }).filter((btn) => {
+        if (btn.closest?.(`#${HOST_ID}, nav, aside, header, model-response, user-query`)) return false;
+        if (!isElementEffectivelyVisible(btn)) return false;
+        if (enabledOnly && isControlDisabled(btn)) return false;
+        const aria = String(btn.getAttribute?.('aria-label') || '');
+        const txt = String(btn.textContent || '').trim();
+        const combined = `${aria} ${txt}`.trim();
+        if (HEURISTIC_EXCLUDE_BTN_RE.test(combined) && !SEND_LABEL_RE.test(combined)) return false;
+        return true;
+      });
+      for (const btn of buttons) {
+        const iconTxt = normalizeTextForMatch(btn.querySelector?.('mat-icon')?.textContent || '');
+        const aria = String(btn.getAttribute?.('aria-label') || '');
+        const txt = String(btn.textContent || '').trim();
+        if (
+          iconTxt === 'send' ||
+          iconTxt === 'arrow_upward' ||
+          iconTxt === 'arrow_forward' ||
+          SEND_LABEL_RE.test(`${aria} ${txt}`)
+        ) {
+          return btn;
+        }
+      }
+      if (comp && scope !== doc && buttons.length > 0) {
+        return buttons[buttons.length - 1];
+      }
+      return null;
+    }
+
+    if (group === 'stopButton') {
+      const buttons = deepQuerySelectorAll(doc, 'button, [role="button"]', { allMatches: true }).filter((btn) => {
+        if (btn.closest?.(`#${HOST_ID}, nav, aside, header`)) return false;
+        if (!isElementEffectivelyVisible(btn)) return false;
+        const iconTxt = normalizeTextForMatch(btn.querySelector?.('mat-icon')?.textContent || '');
+        const aria = String(btn.getAttribute?.('aria-label') || '');
+        const hasRectStopSvg = Boolean(btn.querySelector?.('svg rect')) && !SEND_LABEL_RE.test(aria);
+        return (
+          iconTxt === 'stop' ||
+          iconTxt === 'stop_circle' ||
+          STOP_LABEL_RE.test(aria) ||
+          hasRectStopSvg
+        );
+      });
+      return buttons[0] || null;
+    }
+
+    if (group === 'toolSpinner') {
+      const latestResp = queryLastMatching(state.customSelectors.assistantMessage).el;
+      const scope = latestResp?.closest?.('model-response, [data-message-author-role="model"]') || latestResp || doc;
+      const spinners = deepQuerySelectorAll(
+        scope,
+        '[role="progressbar"], mat-progress-bar, mat-spinner, [aria-busy="true"], [class*="spinner" i], [class*="loading" i]',
+        { allMatches: true },
+      ).filter((el) => !el.closest?.(`#${HOST_ID}, nav, aside, header`) && isElementEffectivelyVisible(el));
+      if (spinners.length > 0) return spinners[0];
+      const chips = deepQuerySelectorAll(scope, 'span, div, button', { allMatches: true }).filter((el) => {
+        if (!isElementEffectivelyVisible(el)) return false;
+        const txt = String(el.textContent || '').trim();
+        return txt.length > 0 && txt.length <= 120 && TOOL_STATUS_CHIP_RE.test(normalizeTextForMatch(txt));
+      });
+      return chips[0] || null;
+    }
+
+    if (group === 'continueButton') {
+      const buttons = deepQuerySelectorAll(doc, 'button, [role="button"]', { allMatches: true }).filter((btn) => {
+        if (btn.closest?.(`#${HOST_ID}, nav, aside, header, rich-textarea, form`)) return false;
+        if (!isElementEffectivelyVisible(btn)) return false;
+        if (enabledOnly && isControlDisabled(btn)) return false;
+        const label = normalizeTextForMatch(btn.getAttribute?.('aria-label') || btn.textContent || '');
+        return CONTINUE_BTN_TEXT_RE.test(label);
+      });
+      return buttons[buttons.length - 1] || null;
+    }
+
+    if (group === 'modelBadge') {
+      const buttons = deepQuerySelectorAll(
+        doc,
+        'header button, bard-mode-switcher button, model-picker button, button, [role="button"]',
+        { allMatches: true },
+      ).filter((btn) => {
+        if (btn.closest?.(`#${HOST_ID}, model-response, user-query, rich-textarea, form`)) return false;
+        if (!isElementEffectivelyVisible(btn)) return false;
+        const txt = String(btn.textContent || btn.getAttribute?.('aria-label') || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        return txt.length >= 2 && txt.length <= 48 && MODEL_BADGE_TEXT_RE.test(txt);
+      });
+      return buttons[0] || null;
+    }
+
+    if (group === 'retryButton') {
+      const buttons = deepQuerySelectorAll(doc, 'button, [role="button"]', { allMatches: true }).filter((btn) => {
+        if (btn.closest?.(`#${HOST_ID}, nav, aside, header, rich-textarea, form`)) return false;
+        if (!isElementEffectivelyVisible(btn)) return false;
+        if (enabledOnly && isControlDisabled(btn)) return false;
+        const label = normalizeTextForMatch(btn.getAttribute?.('aria-label') || btn.textContent || '');
+        return RETRY_BTN_TEXT_RE.test(label);
+      });
+      return buttons[buttons.length - 1] || null;
+    }
+
+    if (group === 'assistantMessage') {
+      const nodes = deepQuerySelectorAll(
+        doc,
+        'model-response, [data-message-author-role="model"], message-content, .markdown',
+        { allMatches: true },
+      ).filter((el) => !el.closest?.(`#${HOST_ID}`) && String(el.textContent || '').trim().length > 0);
+      if (nodes.length === 0) return null;
+      return { el: nodes[nodes.length - 1], count: nodes.length };
+    }
+
+    return null;
+  }
+
+  function queryFirstMatching(selectors, { enabledOnly = false, visibleOnly = false, fallbackGroup = null } = {}) {
     const doc = getDoc();
     if (!doc || typeof doc.querySelectorAll !== 'function') {
-      return { el: null, selector: null };
+      return { el: null, selector: null, mode: 'missing' };
     }
     for (const sel of selectors || []) {
       if (!sel) continue;
-      let list;
-      try {
-        list = doc.querySelectorAll(sel);
-      } catch {
-        continue;
-      }
+      const list = deepQuerySelectorAll(doc, sel, { maxDepth: 4, skipHost: true, allMatches: false });
       for (const el of list) {
         if (!el || el.closest?.(`#${HOST_ID}`)) continue;
         if (visibleOnly && !isElementEffectivelyVisible(el)) continue;
-        if (enabledOnly) {
-          if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') continue;
-        }
-        return { el, selector: sel };
+        if (enabledOnly && isControlDisabled(el)) continue;
+        return { el, selector: sel, mode: 'primary' };
       }
     }
-    return { el: null, selector: null };
+    const group = fallbackGroup || resolveSelectorGroup(selectors);
+    if (group) {
+      const heuristicEl = findHeuristicElement(group, { enabledOnly, visibleOnly });
+      if (heuristicEl && heuristicEl !== doc) {
+        return { el: heuristicEl, selector: `heuristic:${group}`, mode: 'heuristic' };
+      }
+    }
+    return { el: null, selector: null, mode: 'missing' };
   }
 
-  function queryLastMatching(selectors) {
+  function queryLastMatching(selectors, { fallbackGroup = null } = {}) {
     const doc = getDoc();
     if (!doc || typeof doc.querySelectorAll !== 'function') {
-      return { el: null, selector: null, count: 0 };
+      return { el: null, selector: null, count: 0, mode: 'missing' };
     }
     for (const sel of selectors || []) {
       if (!sel) continue;
-      let list;
-      try {
-        list = doc.querySelectorAll(sel);
-      } catch {
-        continue;
-      }
-      if (list.length > 0) {
-        const filtered = Array.from(list).filter((n) => !n.closest?.(`#${HOST_ID}`));
-        if (filtered.length > 0) {
-          return { el: filtered[filtered.length - 1], selector: sel, count: filtered.length };
-        }
+      const filtered = deepQuerySelectorAll(doc, sel, { maxDepth: 4, skipHost: true, allMatches: true });
+      if (filtered.length > 0) {
+        return { el: filtered[filtered.length - 1], selector: sel, count: filtered.length, mode: 'primary' };
       }
     }
-    return { el: null, selector: null, count: 0 };
+    const group = fallbackGroup || resolveSelectorGroup(selectors);
+    if (group === 'assistantMessage') {
+      const h = findHeuristicElement('assistantMessage');
+      if (h?.el) {
+        return { el: h.el, selector: 'heuristic:assistantMessage', count: h.count || 1, mode: 'heuristic' };
+      }
+    }
+    return { el: null, selector: null, count: 0, mode: 'missing' };
   }
 
   function isComposerEmpty(el) {
@@ -683,60 +1706,142 @@
 
   function auditSelectors(customSelectors = state.customSelectors) {
     const sel = customSelectors || DEFAULT_SELECTORS;
-    const composer = queryFirstMatching(sel.composer, { visibleOnly: false });
+    const composer = queryFirstMatching(sel.composer, { visibleOnly: false, fallbackGroup: 'composer' });
     const composerEmpty = isComposerEmpty(composer.el);
-    const sendButton = queryFirstMatching(sel.sendButton);
-    const stopButton = queryFirstMatching(sel.stopButton, { visibleOnly: true });
-    const assistantMessage = queryLastMatching(sel.assistantMessage);
+    const sendButton = queryFirstMatching(sel.sendButton, { fallbackGroup: 'sendButton' });
+    const stopButton = queryFirstMatching(sel.stopButton, { visibleOnly: true, fallbackGroup: 'stopButton' });
+    const assistantMessage = queryLastMatching(sel.assistantMessage, { fallbackGroup: 'assistantMessage' });
     const errorBanner = queryFirstMatching(sel.errorBanner, { visibleOnly: true });
-    const retryButton = queryFirstMatching(sel.retryButton, { visibleOnly: true });
+    const retryButton = queryFirstMatching(sel.retryButton, { visibleOnly: true, fallbackGroup: 'retryButton' });
+    const toolSpinner = queryFirstMatching(sel.toolSpinner || DEFAULT_SELECTORS.toolSpinner, {
+      visibleOnly: true,
+      fallbackGroup: 'toolSpinner',
+    });
+    const thoughtBlock = queryLastMatching(sel.thoughtBlock || DEFAULT_SELECTORS.thoughtBlock);
+    const continueButton = queryFirstMatching(sel.continueButton || DEFAULT_SELECTORS.continueButton, {
+      visibleOnly: true,
+      fallbackGroup: 'continueButton',
+    });
+    const modelBadge = queryFirstMatching(sel.modelBadge || DEFAULT_SELECTORS.modelBadge, {
+      visibleOnly: true,
+      fallbackGroup: 'modelBadge',
+    });
+
+    const sendIdleHidden = !sendButton.el && Boolean(composer.el) && composerEmpty;
+    const sendMode = sendButton.el ? sendButton.mode : sendIdleHidden ? 'idle_hidden' : 'missing';
+    const hasHeuristic =
+      composer.mode === 'heuristic' ||
+      sendMode === 'heuristic' ||
+      assistantMessage.mode === 'heuristic';
+    const isBroken = composer.mode === 'missing' || sendMode === 'missing';
+    const overall = isBroken ? 'broken' : hasHeuristic ? 'degraded_heuristic' : 'healthy';
+
+    const selectorHealth = {
+      overall,
+      composer: { mode: composer.mode, selector: composer.selector },
+      sendButton: { mode: sendMode, selector: sendButton.selector },
+      assistantMessage: { mode: assistantMessage.mode, selector: assistantMessage.selector, count: assistantMessage.count },
+      stopButton: { mode: stopButton.el ? stopButton.mode : 'idle', selector: stopButton.selector },
+      toolSpinner: { mode: toolSpinner.el ? toolSpinner.mode : 'idle', selector: toolSpinner.selector },
+      thoughtBlock: { mode: thoughtBlock.el ? thoughtBlock.mode : 'idle', selector: thoughtBlock.selector },
+      continueButton: { mode: continueButton.el ? continueButton.mode : 'idle', selector: continueButton.selector },
+      modelBadge: { mode: modelBadge.el ? modelBadge.mode : 'missing', selector: modelBadge.selector },
+      retryButton: { mode: retryButton.el ? retryButton.mode : 'idle', selector: retryButton.selector },
+    };
 
     return {
-      composer: { found: Boolean(composer.el), selector: composer.selector, empty: composerEmpty },
+      composer: { found: Boolean(composer.el), selector: composer.selector, empty: composerEmpty, mode: composer.mode },
       sendButton: {
         found: Boolean(sendButton.el),
         selector: sendButton.selector,
-        disabled: Boolean(sendButton.el && (sendButton.el.disabled || sendButton.el.getAttribute?.('aria-disabled') === 'true')),
-        idleHidden: !sendButton.el && Boolean(composer.el) && composerEmpty,
+        disabled: Boolean(sendButton.el && isControlDisabled(sendButton.el)),
+        idleHidden: sendIdleHidden,
+        mode: sendMode,
       },
-      stopButton: { found: Boolean(stopButton.el), selector: stopButton.selector },
-      assistantMessage: { found: Boolean(assistantMessage.el), selector: assistantMessage.selector, count: assistantMessage.count },
+      stopButton: { found: Boolean(stopButton.el), selector: stopButton.selector, mode: stopButton.mode },
+      assistantMessage: {
+        found: Boolean(assistantMessage.el),
+        selector: assistantMessage.selector,
+        count: assistantMessage.count,
+        mode: assistantMessage.mode,
+      },
       errorBanner: { found: Boolean(errorBanner.el), selector: errorBanner.selector },
-      retryButton: { found: Boolean(retryButton.el), selector: retryButton.selector },
+      retryButton: { found: Boolean(retryButton.el), selector: retryButton.selector, mode: retryButton.mode },
+      toolSpinner: { found: Boolean(toolSpinner.el), selector: toolSpinner.selector, el: toolSpinner.el || null },
+      thoughtBlock: { found: Boolean(thoughtBlock.el), selector: thoughtBlock.selector, el: thoughtBlock.el || null },
+      continueButton: { found: Boolean(continueButton.el), selector: continueButton.selector, el: continueButton.el || null },
+      modelBadge: { found: Boolean(modelBadge.el), selector: modelBadge.selector, el: modelBadge.el || null },
+      selectorHealth,
     };
+  }
+
+  function isToolSpinnerActive(audit) {
+    if (audit?.toolSpinner?.found) return true;
+    const match = queryFirstMatching(state.customSelectors.toolSpinner || DEFAULT_SELECTORS.toolSpinner, {
+      visibleOnly: true,
+      fallbackGroup: 'toolSpinner',
+    });
+    return Boolean(match.el);
   }
 
   function isStreamingNow(audit) {
     if (audit?.stopButton?.found) return true;
-    const stopMatch = queryFirstMatching(state.customSelectors.stopButton, { visibleOnly: true });
-    return Boolean(stopMatch.el);
+    if (audit?.toolSpinner?.found) return true;
+    const stopMatch = queryFirstMatching(state.customSelectors.stopButton, {
+      visibleOnly: true,
+      fallbackGroup: 'stopButton',
+    });
+    if (stopMatch.el) return true;
+    return isToolSpinnerActive(audit);
+  }
+
+  function collectErrorBanner({ lastTurnText = '' } = {}) {
+    const errMatch = queryFirstMatching(state.customSelectors.errorBanner, { visibleOnly: true });
+    const retryMatch = queryFirstMatching(state.customSelectors.retryButton, {
+      visibleOnly: true,
+      fallbackGroup: 'retryButton',
+    });
+    const retryButtonLabel = retryMatch.el
+      ? retryMatch.el.getAttribute?.('aria-label') || retryMatch.el.textContent?.trim() || ''
+      : '';
+    if (!errMatch.el && !lastTurnText) {
+      return {
+        detected: false,
+        category: null,
+        reason: null,
+        matchedPhrase: null,
+        source: null,
+        retryable: false,
+        retryButtonAvailable: Boolean(retryMatch.el),
+        suggestedBackoffMs: 0,
+        excerpt: '',
+      };
+    }
+    const bannerText = errMatch.el?.textContent?.trim() || '';
+    return classifyErrorBanner({
+      bannerText,
+      alertText: bannerText,
+      retryButtonLabel,
+      lastTurnText,
+    });
   }
 
   function collectDisconnectSignal() {
-    const errMatch = queryFirstMatching(state.customSelectors.errorBanner, { visibleOnly: true });
-    if (!errMatch.el) {
+    const banner = collectErrorBanner();
+    if (!banner.detected) {
       return { detected: false, reason: null, matchedPhrase: null, source: null };
     }
-    const snackbarText = errMatch.el.textContent?.trim() || '';
-    let retryButtonLabel = '';
-    for (const sel of state.customSelectors.retryButton || []) {
-      if (!sel) continue;
-      try {
-        const btn = errMatch.el.querySelector?.(sel);
-        if (btn && isElementEffectivelyVisible(btn)) {
-          retryButtonLabel = btn.getAttribute?.('aria-label') || btn.textContent?.trim() || '';
-          break;
-        }
-      } catch {
-        // ignore invalid custom selector
-      }
-    }
-    return detectDisconnectSignal({
-      snackbarText,
-      alertText: snackbarText,
-      retryButtonLabel,
-      lastTurnErrorText: '',
-    });
+    return {
+      detected: true,
+      reason: banner.reason,
+      matchedPhrase: banner.matchedPhrase,
+      source: banner.source === 'banner' ? 'snackbar' : banner.source,
+      category: banner.category,
+      retryable: banner.retryable,
+      suggestedBackoffMs: banner.suggestedBackoffMs,
+      retryButtonAvailable: banner.retryButtonAvailable,
+      excerpt: banner.excerpt,
+    };
   }
 
   function isLatestTurnFromAssistant(assistantEl) {
@@ -1250,7 +2355,7 @@
   function extractLatestAssistantText({ skipIfIdleUnchanged = false, cachedChips = null } = {}) {
     const msgMatch = queryLastMatching(state.customSelectors.assistantMessage);
     if (!msgMatch.el || !isLatestTurnFromAssistant(msgMatch.el)) {
-      return { text: '', rawTextContent: '', skipped: false };
+      return { text: '', baseText: '', rawTextContent: '', skipped: false };
     }
 
     const rawTextContent = String(msgMatch.el.textContent || '');
@@ -1260,12 +2365,17 @@
       state.lastObservedText &&
       rawTextContent === state.lastObservedRawTextContent
     ) {
-      return { text: state.lastObservedText, rawTextContent, skipped: true };
+      return {
+        text: state.lastObservedText,
+        baseText: state.lastObservedBaseText || state.lastObservedText,
+        rawTextContent,
+        skipped: true,
+      };
     }
 
     const structured = extractStructuredDomText(msgMatch.el);
     const baseText = (structured || String(msgMatch.el.innerText || rawTextContent)).replace(/\u200B/g, '').trim();
-    if (!baseText) return { text: '', rawTextContent, skipped: false };
+    if (!baseText) return { text: '', baseText: '', rawTextContent, skipped: false };
 
     const normBase = normalizeTextForMatch(baseText);
     const chips = Array.isArray(cachedChips)
@@ -1274,7 +2384,7 @@
     const chipLabels = chips.map((c) => c.label);
 
     const text = chipLabels.length > 0 ? `${baseText}\n\n${chipLabels.join('\n')}` : baseText;
-    return { text, rawTextContent, skipped: false };
+    return { text, baseText, rawTextContent, skipped: false };
   }
 
   function isUserTypingActive() {
@@ -1288,41 +2398,40 @@
 
   function inspectConversationDomMeta() {
     const doc = getDoc();
-    let turns = [];
-    if (doc && typeof doc.querySelectorAll === 'function') {
-      try {
-        turns = Array.from(
-          doc.querySelectorAll(
-            'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
-          ),
-        ).filter((el) => el && !el.closest?.(`#${HOST_ID}`));
-      } catch {
-        turns = [];
-      }
-    }
+    const allTurns = deepQuerySelectorAll(
+      doc,
+      'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+      { maxDepth: 4, skipHost: true, allMatches: true },
+    );
 
-    const assistantMatch = queryLastMatching(state.customSelectors.assistantMessage);
+    const assistantMatch = queryLastMatching(state.customSelectors.assistantMessage, {
+      fallbackGroup: 'assistantMessage',
+    });
     let latestTurnRole = 'none';
-    if (turns.length === 0) {
+    if (allTurns.length === 0) {
       latestTurnRole = assistantMatch.el ? 'assistant' : 'none';
     } else {
-      const lastTurn = turns[turns.length - 1];
+      const lastTurn = allTurns[allTurns.length - 1];
       const tag = String(lastTurn?.tagName || '').toLowerCase();
       const roleAttr = String(lastTurn?.getAttribute?.('data-message-author-role') || '').toLowerCase();
       latestTurnRole = tag === 'user-query' || roleAttr === 'user' ? 'user' : 'assistant';
     }
 
-    const scanTargets = turns.slice(-6);
+    const scanTargets = allTurns.slice(-6);
     if (
       assistantMatch.el &&
-      !turns.includes(assistantMatch.el) &&
-      !turns.some((t) => t.contains?.(assistantMatch.el))
+      !allTurns.includes(assistantMatch.el) &&
+      !allTurns.some((t) => t.contains?.(assistantMatch.el))
     ) {
       scanTargets.push(assistantMatch.el);
     }
 
     const cycleSet = new Set();
     const convSet = new Set();
+    const repoHintSet = new Set();
+    const repoHintTargets = allTurns.slice(-4);
+    const totalChatChars = allTurns.reduce((sum, el) => sum + String(el?.textContent || '').length, 0);
+
     for (const el of scanTargets) {
       const raw = String(el?.textContent || el?.innerText || '');
       if (!raw) continue;
@@ -1344,9 +2453,32 @@
       }
     }
 
+    for (const el of repoHintTargets) {
+      const raw = String(el?.textContent || el?.innerText || '');
+      if (!raw) continue;
+      const pathRe = /(?:[a-z]:\\src\\|\/src\/)([a-zA-Z0-9._-]{2,64})/gi;
+      let m;
+      while ((m = pathRe.exec(raw)) !== null) {
+        const hint = String(m[1] || '').trim();
+        if (hint) {
+          repoHintSet.delete(hint);
+          repoHintSet.add(hint);
+        }
+      }
+      for (const knownName of state.knownRepoNames || []) {
+        const clean = String(knownName || '').trim();
+        if (!clean) continue;
+        const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`\\b${escaped}\\b`, 'i').test(raw)) {
+          repoHintSet.delete(clean);
+          repoHintSet.add(clean);
+        }
+      }
+    }
+
     let chips = [];
     let continueChipLabel = '';
-    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const lastTurn = allTurns.length > 0 ? allTurns[allTurns.length - 1] : null;
     if (latestTurnRole === 'assistant') {
       chips = collectLatestFollowUpChips({ msgEl: assistantMatch.el || lastTurn, lastTurn });
       for (const chip of chips) {
@@ -1366,6 +2498,9 @@
       latestTurnRole,
       mentionedCycleIds: [...cycleSet].slice(-6),
       mentionedConversationIds: [...convSet].slice(-6),
+      mentionedRepoHints: [...repoHintSet].slice(-6),
+      turnCount: allTurns.length,
+      totalChatChars,
       continueChipLabel,
       awaitingUserDecisionCard: Boolean(decision.active),
       decisionCardReason: decision.reason || '',
@@ -1374,20 +2509,316 @@
     };
   }
 
+  function detectResponseTruncation(baseText = '', doc = getDoc()) {
+    const raw = String(baseText || '').trim();
+    const contMatch = queryFirstMatching(
+      state.customSelectors.continueButton || DEFAULT_SELECTORS.continueButton,
+      { visibleOnly: true, enabledOnly: true, fallbackGroup: 'continueButton' },
+    );
+    const continueButtonFound = Boolean(contMatch.el);
+    if (continueButtonFound) {
+      return { truncated: true, reason: 'continue_button_present', continueButtonFound: true };
+    }
+    if (!raw) {
+      return { truncated: false, reason: null, continueButtonFound: false };
+    }
+    if (raw.length >= 400) {
+      const fences = raw.match(/^```/gm);
+      if (fences && fences.length % 2 === 1) {
+        return { truncated: true, reason: 'unclosed_code_fence', continueButtonFound: false };
+      }
+    }
+    if (raw.length >= 2500) {
+      const cls = classifyAssistantTurn(raw, { hasDecisionCard: false });
+      const pq = detectAssistantQuestion(raw, { classification: cls, latestTurnRole: 'assistant' });
+      if (cls.kind !== 'ALL_COMPLETE' && cls.kind !== 'WAITING_USER_DECISION' && !pq) {
+        const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const lastLine = lines[lines.length - 1] || '';
+        const isTableOrListOrHeading =
+          /^\|.*\|$/.test(lastLine) ||
+          /^\s*(?:[-*•]|\d+[.)]|#{1,6})\s+/.test(lastLine);
+        if (!isTableOrListOrHeading && /[a-zA-Z0-9,;:\-–—(\[{]$/.test(raw)) {
+          return { truncated: true, reason: 'mid_sentence_cutoff', continueButtonFound: false };
+        }
+      }
+    }
+    return { truncated: false, reason: null, continueButtonFound: false };
+  }
+
+  function emitSelectorHealthIfChanged(selectorHealth) {
+    const nextOverall = selectorHealth?.overall || 'healthy';
+    if (nextOverall === state.lastSelectorHealthOverall) return;
+    const prevOverall = state.lastSelectorHealthOverall;
+    state.lastSelectorHealthOverall = nextOverall;
+    emitToDesktop('selector_health_changed', {
+      chatId: state.chatId,
+      url: getLocationHref(),
+      previousOverall: prevOverall,
+      overall: nextOverall,
+      selectorHealth,
+    });
+  }
+
+  function collectLiveTelemetry({
+    audit = null,
+    domMeta = null,
+    baseText = '',
+    errorBanner = null,
+    mcpToolFailure = null,
+    truncationSignal = null,
+    pendingQuestion = null,
+  } = {}) {
+    const effectiveAudit = audit || auditSelectors();
+    const effectiveDomMeta = domMeta || inspectConversationDomMeta();
+    const streaming = isStreamingNow(effectiveAudit);
+    const toolActive = Boolean(effectiveAudit?.toolSpinner?.found);
+    const banner = errorBanner || collectErrorBanner({ lastTurnText: baseText });
+    const mcpFail = mcpToolFailure || detectMcpToolFailure(baseText, banner);
+
+    const latestMsgEl = queryLastMatching(state.customSelectors.assistantMessage, {
+      fallbackGroup: 'assistantMessage',
+    }).el;
+    const rawRespLen = String(baseText || latestMsgEl?.textContent || '').trim().length;
+
+    const now = Date.now();
+    if (streaming || toolActive) {
+      if (!state.streamStartedAt) {
+        state.streamStartedAt = now;
+        state.lastStreamGrowthAt = now;
+        state.lastStreamResponseChars = rawRespLen;
+        state.streamHungEmitted = false;
+      } else if (rawRespLen > state.lastStreamResponseChars) {
+        state.lastStreamResponseChars = rawRespLen;
+        state.lastStreamGrowthAt = now;
+        state.streamHungEmitted = false;
+      }
+    } else {
+      state.streamStartedAt = 0;
+      state.lastStreamGrowthAt = 0;
+      state.lastStreamResponseChars = 0;
+      state.streamHungEmitted = false;
+    }
+
+    const streamingElapsedMs = state.streamStartedAt ? Math.max(0, now - state.streamStartedAt) : 0;
+    const silentStreamMs =
+      (streaming || toolActive) && state.lastStreamGrowthAt
+        ? Math.max(0, now - state.lastStreamGrowthAt)
+        : 0;
+    const streamHung = Boolean(streaming && !toolActive && silentStreamMs >= 45000);
+
+    let activeToolLabel = null;
+    if (toolActive) {
+      const spinnerTxt = String(effectiveAudit?.toolSpinner?.el?.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      activeToolLabel = /agy|orchestrator/i.test(spinnerTxt)
+        ? 'Agy Gemini Orchestrator'
+        : spinnerTxt.slice(0, 64) || 'Tool';
+    }
+
+    const thoughtEl = effectiveAudit?.thoughtBlock?.el || null;
+    const thoughtExcerpt = thoughtEl
+      ? String(extractStructuredDomText(thoughtEl) || thoughtEl.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 240)
+      : '';
+
+    const badgeEl = effectiveAudit?.modelBadge?.el || null;
+    const detectedModel = badgeEl
+      ? String(badgeEl.textContent || badgeEl.getAttribute?.('aria-label') || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 48)
+      : '';
+    const href = getLocationHref();
+    const gemMatch = href.match(/\/gem\/([a-zA-Z0-9_-]+)/i);
+    const gemId = gemMatch ? gemMatch[1] : null;
+    const isGem = Boolean(gemId || badgeEl?.getAttribute?.('data-test-id') === 'gem-title');
+
+    let activity = 'idle';
+    if (banner.detected) {
+      activity = 'error';
+    } else if (toolActive) {
+      activity = 'calling_tool';
+    } else if (streaming) {
+      activity = thoughtEl && rawRespLen === 0 ? 'thinking' : 'generating';
+    } else if (effectiveDomMeta.awaitingUserDecisionCard) {
+      activity = 'awaiting_decision';
+    } else if (pendingQuestion) {
+      activity = 'awaiting_question';
+    }
+
+    const turnCount = Number(effectiveDomMeta.turnCount) || 0;
+    const totalChatChars = Number(effectiveDomMeta.totalChatChars) || 0;
+    const contextHeavy = turnCount >= 36 || totalChatChars >= 60000;
+    const charsPerSec = streamingElapsedMs >= 500 ? Math.round((rawRespLen / streamingElapsedMs) * 1000) : 0;
+    const effectiveTruncation =
+      truncationSignal ||
+      (streaming
+        ? { truncated: false, reason: null, continueButtonFound: false }
+        : detectResponseTruncation(baseText));
+
+    const telemetry = {
+      activity,
+      activeToolLabel,
+      thoughtExcerpt,
+      detectedModel,
+      isGem,
+      gemId,
+      streamingElapsedMs,
+      silentStreamMs,
+      streamHung,
+      responseChars: rawRespLen,
+      charsPerSec,
+      turnCount,
+      totalChatChars,
+      contextHeavy,
+      truncationSignal: effectiveTruncation,
+      errorBanner: banner.detected ? banner : null,
+      mcpToolFailure: mcpFail.detected ? mcpFail : null,
+      selectorHealth: effectiveAudit.selectorHealth,
+    };
+
+    if (streamHung && !state.streamHungEmitted) {
+      state.streamHungEmitted = true;
+      emitToDesktop('stream_hung_detected', {
+        chatId: state.chatId,
+        url: href,
+        conversationTitle: extractConversationTitle(),
+        silentStreamMs,
+        streamingElapsedMs,
+        liveTelemetry: telemetry,
+      });
+    }
+
+    if (streaming || toolActive) {
+      startTelemetryTicker();
+    } else {
+      stopTelemetryTicker();
+    }
+
+    return telemetry;
+  }
+
+  function startTelemetryTicker() {
+    if (isTornDown || state.telemetryTickTimer) return;
+    const tickMs = Number(state.telemetryTickMs) > 0 ? Number(state.telemetryTickMs) : 1200;
+    state.telemetryTickTimer = setInterval(() => {
+      if (isTornDown) {
+        stopTelemetryTicker();
+        return;
+      }
+      const audit = auditSelectors();
+      const streaming = isStreamingNow(audit);
+      const toolActive = Boolean(audit?.toolSpinner?.found);
+      if (!streaming && !toolActive) {
+        stopTelemetryTicker();
+        return;
+      }
+      const domMeta = inspectConversationDomMeta();
+      const liveTelemetry = collectLiveTelemetry({ audit, domMeta });
+      emitToDesktop('telemetry_tick', {
+        chatId: state.chatId,
+        url: getLocationHref(),
+        conversationTitle: extractConversationTitle(),
+        isStreaming: streaming,
+        liveTelemetry,
+      });
+    }, tickMs);
+    state.telemetryTickTimer?.unref?.();
+  }
+
+  function stopTelemetryTicker() {
+    if (state.telemetryTickTimer) {
+      clearInterval(state.telemetryTickTimer);
+      state.telemetryTickTimer = null;
+    }
+  }
+
+  function buildPendingQuestionSignature(pq) {
+    if (!pq) return '';
+    return JSON.stringify({
+      kind: pq.kind,
+      questionText: pq.questionText,
+      confidence: pq.confidence,
+      matchedRule: pq.matchedRule,
+      turnHash: pq.turnHash,
+    });
+  }
+
+  function computePendingQuestion({ streaming, domMeta, baseText = '', turnHash = '', classification = null } = {}) {
+    if (streaming || !domMeta || domMeta.latestTurnRole !== 'assistant') {
+      return null;
+    }
+    const detected = detectAssistantQuestion(baseText, {
+      classification,
+      hasDecisionCard: Boolean(domMeta.awaitingUserDecisionCard),
+      decisionCard: domMeta.decisionCard || null,
+      latestTurnRole: domMeta.latestTurnRole,
+    });
+    if (!detected) return null;
+    const effectiveTurnHash =
+      turnHash ||
+      (domMeta.decisionCard?.questionText
+        ? fnv1aHash(`${state.chatId || ''}:card:${domMeta.decisionCard.questionText}`)
+        : '');
+    const prev = state.lastPendingQuestion;
+    const sameQuestion =
+      prev &&
+      prev.kind === detected.kind &&
+      prev.questionText === detected.questionText &&
+      prev.matchedRule === detected.matchedRule &&
+      prev.turnHash === effectiveTurnHash;
+    return {
+      kind: detected.kind,
+      questionText: detected.questionText,
+      confidence: detected.confidence,
+      matchedRule: detected.matchedRule,
+      turnHash: effectiveTurnHash,
+      detectedAt: sameQuestion && prev.detectedAt ? prev.detectedAt : new Date().toISOString(),
+    };
+  }
+
   function pullSnapshot() {
     syncChatUrl();
+    state.shadowRootCache = { root: null, ts: 0, roots: [] };
     const doc = getDoc();
     const audit = auditSelectors();
+    emitSelectorHealthIfChanged(audit.selectorHealth);
     const streaming = isStreamingNow(audit);
     const disconnectSignal = collectDisconnectSignal();
     const domMeta = inspectConversationDomMeta();
     const extracted = streaming
-      ? { text: '' }
+      ? { text: '', baseText: '' }
       : extractLatestAssistantText({ skipIfIdleUnchanged: false, cachedChips: domMeta.chips });
     const assistantText = extracted.text || '';
+    const baseText = extracted.baseText || '';
     const classification = classifyAssistantTurn(assistantText, {
       hasDecisionCard: domMeta.awaitingUserDecisionCard,
       decisionCardReason: domMeta.decisionCardReason,
+    });
+    const turnHash = assistantText ? fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '';
+    const pendingQuestion = computePendingQuestion({
+      streaming,
+      domMeta,
+      baseText,
+      turnHash,
+      classification,
+    });
+    const errorBanner = collectErrorBanner({ lastTurnText: baseText });
+    const mcpToolFailure = detectMcpToolFailure(baseText, errorBanner);
+    const truncationSignal = streaming
+      ? { truncated: false, reason: null, continueButtonFound: false }
+      : detectResponseTruncation(baseText, doc);
+    const liveTelemetry = collectLiveTelemetry({
+      audit,
+      domMeta,
+      baseText,
+      errorBanner,
+      mcpToolFailure,
+      truncationSignal,
+      pendingQuestion,
     });
     return {
       ok: true,
@@ -1399,17 +2830,24 @@
       isStreaming: streaming,
       userTypingActive: isUserTypingActive(),
       selectorAudit: audit,
+      selectorHealth: audit.selectorHealth,
       disconnectSignal,
+      errorBanner: errorBanner.detected ? errorBanner : null,
+      mcpToolFailure: mcpToolFailure.detected ? mcpToolFailure : null,
+      truncationSignal,
       latestTurnRole: domMeta.latestTurnRole,
       mentionedCycleIds: domMeta.mentionedCycleIds,
       mentionedConversationIds: domMeta.mentionedConversationIds,
+      mentionedRepoHints: domMeta.mentionedRepoHints,
       continueChipLabel: domMeta.continueChipLabel,
       awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
       decisionCardReason: domMeta.decisionCardReason,
       decisionCard: domMeta.decisionCard,
       assistantText,
-      turnHash: assistantText ? fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '',
+      turnHash,
       classification,
+      pendingQuestion,
+      liveTelemetry,
     };
   }
 
@@ -1494,6 +2932,303 @@
     }
   }
 
+  function dispatchPointerAndClick(el) {
+    if (!el) return;
+    const PtrEv = root.PointerEvent || root.MouseEvent || root.Event;
+    const MouseEv = root.MouseEvent || root.Event;
+    if (typeof el.dispatchEvent === 'function') {
+      try {
+        if (PtrEv) el.dispatchEvent(new PtrEv('pointerdown', { bubbles: true, cancelable: true }));
+        if (MouseEv) el.dispatchEvent(new MouseEv('mousedown', { bubbles: true, cancelable: true }));
+      } catch {
+        // ignore synthetic pointer errors on mocks
+      }
+    }
+    el.click?.();
+  }
+
+  function dispatchKeyupSpace(composer) {
+    const KbEvent = root.KeyboardEvent || root.Event;
+    if (!composer || typeof composer.dispatchEvent !== 'function' || !KbEvent) return;
+    try {
+      composer.dispatchEvent(
+        new KbEvent('keyup', {
+          key: ' ',
+          code: 'Space',
+          keyCode: 32,
+          which: 32,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    } catch {
+      // ignore synthetic keyboard errors
+    }
+  }
+
+  function setCaretInComposer(composer, { collapseToEnd = false } = {}) {
+    const doc = getDoc();
+    if (!doc || typeof doc.createRange !== 'function') return;
+    try {
+      const sel = root.getSelection?.();
+      if (!sel) return;
+      const range = doc.createRange();
+      range.selectNodeContents(composer);
+      if (collapseToEnd && typeof range.collapse === 'function') {
+        range.collapse(false);
+      }
+      sel.removeAllRanges?.();
+      sel.addRange?.(range);
+    } catch {
+      // ignore selection errors in headless/mock DOMs
+    }
+  }
+
+  function insertChunk(composer, chunk, { replace = false, preserveMention = false } = {}) {
+    if (!composer) return { ok: false, tier: null };
+    const doc = getDoc();
+    const rawChunk = String(chunk || '');
+    if (!rawChunk) return { ok: !isComposerEmpty(composer), tier: null };
+
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      if (replace) {
+        setNativeInputValue(composer, rawChunk);
+      } else {
+        const cur = String(composer.value || '');
+        setNativeInputValue(composer, cur ? `${cur}${rawChunk}` : rawChunk);
+      }
+      dispatchInputEvents(composer, rawChunk);
+      return { ok: !isComposerEmpty(composer), tier: 'dom' };
+    }
+
+    const normExpected = normalizeTextForMatch(rawChunk).slice(0, 24);
+    const hadMentionBefore = Boolean(preserveMention && composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR));
+
+    // Tier A: Unconditional execCommand('insertText')
+    try {
+      setCaretInComposer(composer, { collapseToEnd: !replace });
+      const execOk = Boolean(doc?.execCommand?.('insertText', false, rawChunk));
+      const afterA = normalizeTextForMatch(composer.textContent || '');
+      const mentionOkA = !hadMentionBefore || Boolean(composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR));
+      if (execOk && mentionOkA && !isComposerEmpty(composer) && (!normExpected || afterA.includes(normExpected))) {
+        return { ok: true, tier: 'execCommand' };
+      }
+    } catch {
+      // fall through to Tier B
+    }
+
+    // Tier B: Synthetic ClipboardEvent('paste')
+    if (typeof root.ClipboardEvent === 'function' && typeof composer.dispatchEvent === 'function') {
+      try {
+        let dt = null;
+        if (typeof root.DataTransfer === 'function') {
+          dt = new root.DataTransfer();
+          dt.setData('text/plain', rawChunk);
+        } else {
+          dt = {
+            types: ['text/plain'],
+            getData: (t) => (t === 'text/plain' ? rawChunk : ''),
+          };
+        }
+        const pasteEv = new root.ClipboardEvent('paste', {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+        });
+        composer.dispatchEvent(pasteEv);
+        const afterB = normalizeTextForMatch(composer.textContent || '');
+        const mentionOkB = !hadMentionBefore || Boolean(composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR));
+        if (mentionOkB && !isComposerEmpty(composer) && (!normExpected || afterB.includes(normExpected))) {
+          return { ok: true, tier: 'paste' };
+        }
+      } catch {
+        // fall through to Tier C
+      }
+    }
+
+    // Tier C: Structured DOM <p> + Events
+    composer.classList?.remove?.('ql-blank');
+    const mentionEl = preserveMention ? composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR) : null;
+    if (mentionEl) {
+      appendTextPreservingMention(composer, mentionEl, rawChunk.trimStart());
+    } else if (replace) {
+      populateContentEditableLines(composer, rawChunk);
+    } else {
+      const cur = String(composer.textContent || '');
+      populateContentEditableLines(composer, cur ? `${cur}${rawChunk}` : rawChunk);
+    }
+    dispatchInputEvents(composer, rawChunk);
+    dispatchKeyupSpace(composer);
+    return { ok: !isComposerEmpty(composer), tier: 'dom' };
+  }
+
+  function findVisibleMentionOption() {
+    const doc = getDoc();
+    if (!doc) return null;
+    const options = deepQuerySelectorAll(doc, MENTION_OPTION_SELECTOR, {
+      maxDepth: 4,
+      skipHost: true,
+      allMatches: true,
+    });
+    for (const opt of options) {
+      if (!opt || opt.closest?.(`#${HOST_ID}`)) continue;
+      if (!isElementEffectivelyVisible(opt)) continue;
+      const normalized = normalizeTextForMatch(extractStructuredDomText(opt) || opt.textContent || '');
+      if (MENTION_OPTION_TEXT_RE.test(normalized)) {
+        return opt;
+      }
+    }
+    return null;
+  }
+
+  async function waitForMentionOption(timeoutMs = 900) {
+    const immediate = findVisibleMentionOption();
+    if (immediate) return immediate;
+    if (timeoutMs <= 0) return null;
+
+    const doc = getDoc();
+    return new Promise((resolve) => {
+      let settled = false;
+      let pollId = null;
+      let timeoutId = null;
+      let overlayObs = null;
+
+      const finish = (opt) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(pollId);
+        clearTimeout(timeoutId);
+        try {
+          overlayObs?.disconnect?.();
+        } catch {
+          // ignore
+        }
+        resolve(opt || null);
+      };
+
+      const check = () => {
+        const found = findVisibleMentionOption();
+        if (found) finish(found);
+      };
+
+      if (typeof root.MutationObserver === 'function' && doc) {
+        const overlayRoot =
+          deepQuerySelectorAll(doc, '.cdk-overlay-container', { allMatches: false })[0] ||
+          doc.documentElement ||
+          null;
+        if (overlayRoot) {
+          try {
+            overlayObs = new root.MutationObserver(check);
+            overlayObs.observe(overlayRoot, { childList: true, subtree: true });
+          } catch {
+            overlayObs = null;
+          }
+        }
+      }
+
+      const pollMs = Math.min(60, Math.max(10, Math.floor(timeoutMs / 4)));
+      pollId = setInterval(check, pollMs);
+      pollId?.unref?.();
+      timeoutId = setTimeout(() => finish(findVisibleMentionOption()), timeoutMs);
+      timeoutId?.unref?.();
+    });
+  }
+
+  async function insertPromptWithMention(
+    composer,
+    rawText,
+    { ensureMention = true, force = true, mentionTimeoutMs, stepDelayMs = 100 } = {},
+  ) {
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return { ok: false, reason: 'empty_prompt' };
+    if (!composer) return { ok: false, reason: 'composer_not_found' };
+    if (!force && !isComposerEmpty(composer)) {
+      return { ok: false, reason: 'composer_not_empty' };
+    }
+
+    composer.focus?.();
+    const shouldEnsureMention = ensureMention !== false;
+    if (!shouldEnsureMention) {
+      const res = insertChunk(composer, trimmed, { replace: true });
+      return { ok: res.ok, insertionTier: res.tier, mentionChipResolved: false };
+    }
+
+    const fullText = ensureOrchestratorMention(trimmed);
+    const bodyAfterMention = fullText.startsWith(ORCHESTRATOR_MENTION_PREFIX)
+      ? fullText.slice(ORCHESTRATOR_MENTION_PREFIX.length)
+      : '';
+
+    // Phase 1: Insert ONLY '@Agy Gemini Orchestrator' so caret triggers the mention autocomplete menu
+    const phase1 = insertChunk(composer, ORCHESTRATOR_MENTION, { replace: true });
+    if (!phase1.ok) {
+      return { ok: false, insertionTier: phase1.tier, mentionChipResolved: false, reason: 'insert_failed' };
+    }
+    let insertionTier = phase1.tier;
+
+    // Phase 2: Wait up to mentionTimeoutMs (900ms default) for mention menu option and click it
+    const effectiveMentionTimeout =
+      mentionTimeoutMs !== undefined
+        ? Number(mentionTimeoutMs)
+        : Number(stepDelayMs) <= 20
+          ? 25
+          : 900;
+    const matchedOption = await waitForMentionOption(effectiveMentionTimeout);
+    let mentionChipResolved = false;
+
+    if (matchedOption) {
+      dispatchPointerAndClick(matchedOption);
+      mentionChipResolved = true;
+      const chipWaitCap = Number(stepDelayMs) <= 20 ? 20 : 250;
+      const chipStart = Date.now();
+      while (
+        !composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR) &&
+        Date.now() - chipStart < chipWaitCap
+      ) {
+        await sleepMs(25);
+      }
+    }
+
+    // Phase 3: Append body preserving inline mention chip
+    if (bodyAfterMention) {
+      const normBody = normalizeTextForMatch(bodyAfterMention);
+      const curNorm = normalizeTextForMatch(extractStructuredDomText(composer) || composer.textContent || '')
+        .replace(/^@?agy gemini orchestrator[\s,.:;]*/, '');
+      if (!normBody || !curNorm.includes(normBody)) {
+        const phase3 = insertChunk(composer, ` ${bodyAfterMention}`, {
+          replace: false,
+          preserveMention: mentionChipResolved,
+        });
+        if (phase3.tier) insertionTier = phase3.tier;
+      }
+    }
+
+    // Phase 4: Angular readiness check for enabled Send button
+    const readyMaxMs = Number(stepDelayMs) <= 20 ? 25 : 400;
+    const readyStart = Date.now();
+    let nudged = false;
+    while (Date.now() - readyStart < readyMaxMs) {
+      const sendReady = queryFirstMatching(state.customSelectors.sendButton, {
+        enabledOnly: true,
+        fallbackGroup: 'sendButton',
+      });
+      if (sendReady.el) break;
+      const elapsed = Date.now() - readyStart;
+      if (!nudged && elapsed >= 150) {
+        nudged = true;
+        dispatchInputEvents(composer, bodyAfterMention || ORCHESTRATOR_MENTION);
+      }
+      await sleepMs(Math.min(50, Math.max(10, readyMaxMs - elapsed)));
+    }
+
+    state.pendingMentionBody = '';
+    return {
+      ok: !isComposerEmpty(composer),
+      insertionTier,
+      mentionChipResolved,
+    };
+  }
+
   function stepInsertPrompt(promptText, { force = false, ensureMention = true } = {}) {
     const rawTrimmed = String(promptText || '').trim();
     if (!rawTrimmed) return { ok: false, inserted: false, reason: 'empty_prompt' };
@@ -1512,7 +3247,7 @@
       return { ok: false, inserted: false, reason: 'user_typing' };
     }
 
-    const compMatch = queryFirstMatching(state.customSelectors.composer);
+    const compMatch = queryFirstMatching(state.customSelectors.composer, { fallbackGroup: 'composer' });
     const composer = compMatch.el;
     if (!composer) {
       return { ok: false, inserted: false, reason: 'composer_not_found' };
@@ -1521,72 +3256,27 @@
       return { ok: false, inserted: false, reason: 'composer_not_empty' };
     }
 
-    const doc = getDoc();
     composer.focus?.();
-    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-      setNativeInputValue(composer, text);
-      dispatchInputEvents(composer, text);
-    } else {
-      let inserted = false;
-      if (doc && !doc.hidden && doc.hasFocus?.()) {
-        try {
-          const sel = root.getSelection?.();
-          if (sel && typeof doc.createRange === 'function') {
-            const range = doc.createRange();
-            range.selectNodeContents(composer);
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          if (text.startsWith(ORCHESTRATOR_MENTION_PREFIX) && bodyAfterMention) {
-            const prefixOk = Boolean(doc.execCommand?.('insertText', false, ORCHESTRATOR_MENTION_PREFIX));
-            inserted = prefixOk && Boolean(doc.execCommand?.('insertText', false, bodyAfterMention));
-          } else {
-            inserted = Boolean(doc.execCommand?.('insertText', false, text));
-          }
-        } catch {
-          inserted = false;
-        }
-      }
-      if (!inserted || isComposerEmpty(composer)) {
-        composer.classList?.remove?.('ql-blank');
-        populateContentEditableLines(composer, text);
-        dispatchInputEvents(composer, text);
-      }
-    }
-
-    const ok = !isComposerEmpty(composer);
-    if (ok) {
+    const res = insertChunk(composer, text, { replace: true });
+    if (res.ok) {
       state.pendingMentionBody = shouldEnsureMention ? bodyAfterMention : '';
     }
-    return { ok, inserted: ok, ...(ok ? {} : { reason: 'insert_failed' }) };
+    return {
+      ok: res.ok,
+      inserted: res.ok,
+      insertionTier: res.tier,
+      ...(res.ok ? {} : { reason: 'insert_failed' }),
+    };
   }
 
   function stepResolveMention() {
-    const doc = getDoc();
-    let options = [];
-    if (doc && typeof doc.querySelectorAll === 'function') {
-      try {
-        options = doc.querySelectorAll(MENTION_OPTION_SELECTOR);
-      } catch {
-        options = [];
-      }
-    }
-    let matchedOption = null;
-    for (const opt of options) {
-      if (!opt || opt.closest?.(`#${HOST_ID}`)) continue;
-      if (!isElementEffectivelyVisible(opt)) continue;
-      const normalized = normalizeTextForMatch(extractStructuredDomText(opt) || opt.textContent || '');
-      if (MENTION_OPTION_TEXT_RE.test(normalized)) {
-        matchedOption = opt;
-        break;
-      }
-    }
+    const matchedOption = findVisibleMentionOption();
     if (!matchedOption) {
       return { ok: true, resolvedChip: false };
     }
 
-    matchedOption.click?.();
-    const composer = queryFirstMatching(state.customSelectors.composer).el;
+    dispatchPointerAndClick(matchedOption);
+    const composer = queryFirstMatching(state.customSelectors.composer, { fallbackGroup: 'composer' }).el;
     const body = state.pendingMentionBody || '';
     if (composer && body) {
       const normBody = normalizeTextForMatch(body);
@@ -1605,14 +3295,7 @@
           '',
         );
         if (!curText.includes(body) && (!normBody || !normStrippedCur.includes(normBody))) {
-          const mentionEl = composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR);
-          if (!mentionEl && isComposerEmpty(composer)) {
-            composer.classList?.remove?.('ql-blank');
-            populateContentEditableLines(composer, body);
-          } else {
-            appendTextPreservingMention(composer, mentionEl, body);
-          }
-          dispatchInputEvents(composer, body);
+          insertChunk(composer, ` ${body}`, { replace: false, preserveMention: true });
         }
       }
     }
@@ -1620,39 +3303,170 @@
     return { ok: true, resolvedChip: true };
   }
 
+  function dispatchEnterKey(composer) {
+    if (!composer || typeof composer.dispatchEvent !== 'function') return false;
+    const KbEvent = root.KeyboardEvent || root.Event;
+    if (!KbEvent) return false;
+    for (const evType of ['keydown', 'keypress', 'keyup']) {
+      composer.dispatchEvent(
+        new KbEvent(evType, {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }
+    return true;
+  }
+
   function stepSubmitPrompt() {
     state.pendingMentionBody = '';
-    const compMatch = queryFirstMatching(state.customSelectors.composer);
+    const compMatch = queryFirstMatching(state.customSelectors.composer, { fallbackGroup: 'composer' });
     const composer = compMatch.el;
-    const sendMatch = queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true });
+    const sendMatch = queryFirstMatching(state.customSelectors.sendButton, {
+      enabledOnly: true,
+      fallbackGroup: 'sendButton',
+    });
+    let clickedButton = false;
+    let enterDispatched = false;
     if (sendMatch.el) {
-      sendMatch.el.click?.();
-    } else if (composer && typeof composer.dispatchEvent === 'function') {
-      const KbEvent = root.KeyboardEvent || root.Event;
-      if (KbEvent) {
-        for (const evType of ['keydown', 'keypress', 'keyup']) {
-          composer.dispatchEvent(
-            new KbEvent(evType, {
-              key: 'Enter',
-              code: 'Enter',
-              keyCode: 13,
-              which: 13,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-        }
-      }
+      dispatchPointerAndClick(sendMatch.el);
+      clickedButton = true;
+    } else if (composer) {
+      enterDispatched = dispatchEnterKey(composer);
     }
     const immediateVerified = (Boolean(composer) && isComposerEmpty(composer)) || isStreamingNow(auditSelectors());
-    return { ok: true, clickedButton: Boolean(sendMatch.el), immediateVerified };
+    return { ok: true, clickedButton, enterDispatched, immediateVerified };
   }
 
   function stepVerifyPrompt() {
-    const comp = queryFirstMatching(state.customSelectors.composer).el;
+    const comp = queryFirstMatching(state.customSelectors.composer, { fallbackGroup: 'composer' }).el;
     const postAudit = auditSelectors();
     const verified = (Boolean(comp) && isComposerEmpty(comp)) || isStreamingNow(postAudit);
     return { ok: verified, sent: verified, verified, ...(verified ? {} : { reason: 'send_unverified' }) };
+  }
+
+  function countUserTurns() {
+    const doc = getDoc();
+    if (!doc) return [];
+    return deepQuerySelectorAll(doc, 'user-query, [data-message-author-role="user"]', {
+      maxDepth: 4,
+      skipHost: true,
+      allMatches: true,
+    });
+  }
+
+  async function verifyPromptSubmission(
+    composer,
+    bodyText,
+    {
+      clickedButton = false,
+      enterDispatched = false,
+      preUserCount = 0,
+      preStreaming = false,
+      verifyTimeoutMs = 2500,
+    } = {},
+  ) {
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+    const startedAt = Date.now();
+    const promptFingerprint = normalizeTextForMatch(bodyText).slice(0, 64);
+    const fpPrefix = promptFingerprint.slice(0, 24);
+    const tickMs = verifyTimeoutMs <= 100 ? 15 : 150;
+    let retriedAlt = false;
+
+    const checkSignals = (allowSilver) => {
+      const userTurns = countUserTurns();
+      const postUserCount = userTurns.length;
+      const compEmpty = isComposerEmpty(composer);
+      const streamingNow = isStreamingNow(auditSelectors());
+
+      if (postUserCount > preUserCount) {
+        const latestUserText = normalizeTextForMatch(userTurns[postUserCount - 1]?.textContent || '');
+        if (!fpPrefix || latestUserText.includes(fpPrefix) || compEmpty) {
+          return {
+            verified: true,
+            verificationSignal: 'user_turn_added',
+            postUserCount,
+          };
+        }
+      }
+
+      if (!preStreaming && streamingNow && compEmpty) {
+        return {
+          verified: true,
+          verificationSignal: 'streaming_started',
+          postUserCount,
+        };
+      }
+
+      if (allowSilver && compEmpty) {
+        const domMeta = inspectConversationDomMeta();
+        if (domMeta.latestTurnRole === 'user') {
+          return {
+            verified: true,
+            verificationSignal: 'composer_cleared_user_turn',
+            postUserCount,
+          };
+        }
+        if (clickedButton || enterDispatched) {
+          return {
+            verified: true,
+            verificationSignal: 'composer_cleared',
+            postUserCount,
+          };
+        }
+      }
+      return null;
+    };
+
+    const immediate = checkSignals(false);
+    if (immediate) {
+      return { ...immediate, latencyMs: Date.now() - startedAt, errorReason: null };
+    }
+
+    while (Date.now() - startedAt < verifyTimeoutMs) {
+      const elapsed = Date.now() - startedAt;
+      if (!retriedAlt && verifyTimeoutMs >= 1200 && elapsed >= 1000 && !isComposerEmpty(composer)) {
+        retriedAlt = true;
+        if (clickedButton) {
+          enterDispatched = dispatchEnterKey(composer) || enterDispatched;
+        } else {
+          const altSend = queryFirstMatching(state.customSelectors.sendButton, {
+            enabledOnly: true,
+            fallbackGroup: 'sendButton',
+          }).el;
+          if (altSend) {
+            dispatchPointerAndClick(altSend);
+            clickedButton = true;
+          }
+        }
+      }
+      const remaining = verifyTimeoutMs - (Date.now() - startedAt);
+      if (remaining > 0) {
+        await sleepMs(Math.min(tickMs, remaining));
+      }
+      const allowSilver = Date.now() - startedAt >= Math.min(1800, verifyTimeoutMs);
+      const hit = checkSignals(allowSilver);
+      if (hit) {
+        return { ...hit, latencyMs: Date.now() - startedAt, errorReason: null };
+      }
+    }
+
+    const finalHit = checkSignals(true);
+    if (finalHit) {
+      return { ...finalHit, latencyMs: Date.now() - startedAt, errorReason: null };
+    }
+
+    return {
+      verified: false,
+      verificationSignal: null,
+      postUserCount: countUserTurns().length,
+      latencyMs: Date.now() - startedAt,
+      errorReason: 'send_unverified',
+    };
   }
 
   function clickControlElement(el) {
@@ -1686,15 +3500,53 @@
   async function actuateDecision(request = {}) {
     const {
       mode = 'card_option',
+      deliveryId = null,
+      emitDeliveryResult = true,
+      _emitResult = true,
       optionIndices = [],
       optionLabels = [],
       freeText = '',
       promptText = '',
+      imageAttachment = null,
       ensureMention = true,
       force = true,
       stepDelayMs = 100,
       verifyDelayMs = 900,
+      verifyTimeoutMs = undefined,
+      mentionTimeoutMs = undefined,
     } = request || {};
+
+    const finalizeResult = (res) => {
+      const out = {
+        deliveryId: deliveryId || null,
+        ...res,
+      };
+      if (deliveryId && emitDeliveryResult !== false && _emitResult !== false) {
+        emitToDesktop('delivery_result', {
+          chatId: state.chatId,
+          url: getLocationHref(),
+          ...out,
+        });
+      }
+      return out;
+    };
+
+    if (imageAttachment && typeof imageAttachment === 'object' && imageAttachment.dataUrl) {
+      const imgRes = await attachImageAndPrompt({
+        dataUrl: imageAttachment.dataUrl,
+        fileName: imageAttachment.fileName || 'capture.png',
+        mimeType: imageAttachment.mimeType || 'image/png',
+        promptText: promptText || freeText,
+        ensureMention,
+        force,
+        deliveryId: null,
+        _emitResult: false,
+        stepDelayMs,
+        verifyTimeoutMs,
+        mentionTimeoutMs,
+      });
+      return finalizeResult(imgRes);
+    }
 
     const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
     const reqLabels = (Array.isArray(optionLabels) ? optionLabels : [])
@@ -1702,27 +3554,127 @@
       .filter(Boolean);
 
     const runComposerFallback = async (actuatedMode, rawText) => {
+      const startedAt = Date.now();
       const text = String(rawText || '').trim();
       if (!text) {
-        return { ok: false, actuatedMode, sent: false, reason: 'empty_prompt' };
+        return finalizeResult({
+          ok: false,
+          actuatedMode,
+          sent: false,
+          verified: false,
+          reason: 'empty_prompt',
+          errorReason: 'empty_prompt',
+          latencyMs: 0,
+        });
       }
+
+      const audit = auditSelectors();
+      if (!force && isStreamingNow(audit)) {
+        return finalizeResult({
+          ok: false,
+          actuatedMode,
+          sent: false,
+          verified: false,
+          reason: 'streaming_active',
+          errorReason: 'streaming_active',
+          latencyMs: 0,
+        });
+      }
+      if (!force && isUserTypingActive()) {
+        return finalizeResult({
+          ok: false,
+          actuatedMode,
+          sent: false,
+          verified: false,
+          reason: 'user_typing',
+          errorReason: 'user_typing',
+          latencyMs: 0,
+        });
+      }
+
+      const composer = queryFirstMatching(state.customSelectors.composer, {
+        fallbackGroup: 'composer',
+      }).el;
+      if (!composer) {
+        return finalizeResult({
+          ok: false,
+          actuatedMode,
+          sent: false,
+          verified: false,
+          reason: 'composer_not_found',
+          errorReason: 'composer_not_found',
+          latencyMs: 0,
+        });
+      }
+      if (!force && !isComposerEmpty(composer)) {
+        return finalizeResult({
+          ok: false,
+          actuatedMode,
+          sent: false,
+          verified: false,
+          reason: 'composer_not_empty',
+          errorReason: 'composer_not_empty',
+          latencyMs: 0,
+        });
+      }
+
+      const preUserCount = countUserTurns().length;
+      const preStreaming = isStreamingNow(audit);
       const shouldEnsureMention = ensureMention !== false;
-      const ins = stepInsertPrompt(text, { force, ensureMention: shouldEnsureMention });
+
+      const ins = await insertPromptWithMention(composer, text, {
+        ensureMention: shouldEnsureMention,
+        force,
+        mentionTimeoutMs,
+        stepDelayMs,
+      });
       if (!ins.ok) {
-        return { ok: false, actuatedMode, sent: false, reason: ins.reason || 'insert_failed' };
+        return finalizeResult({
+          ok: false,
+          actuatedMode,
+          sent: false,
+          verified: false,
+          insertionTier: ins.insertionTier || null,
+          mentionChipResolved: Boolean(ins.mentionChipResolved),
+          resolvedChip: Boolean(ins.mentionChipResolved),
+          preUserCount,
+          postUserCount: countUserTurns().length,
+          reason: ins.reason || 'insert_failed',
+          errorReason: ins.reason || 'insert_failed',
+          latencyMs: Date.now() - startedAt,
+        });
       }
-      let resolvedChip = false;
-      if (shouldEnsureMention) {
-        await sleepMs(stepDelayMs);
-        resolvedChip = Boolean(stepResolveMention().resolvedChip);
-      }
-      await sleepMs(stepDelayMs);
+
       const submitRes = stepSubmitPrompt();
-      if (submitRes.immediateVerified) {
-        return { ok: true, actuatedMode, sent: true, verified: true, resolvedChip };
-      }
-      await sleepMs(verifyDelayMs);
-      return { ...stepVerifyPrompt(), actuatedMode, resolvedChip };
+      const effectiveVerifyTimeout =
+        verifyTimeoutMs !== undefined
+          ? Number(verifyTimeoutMs)
+          : Number(verifyDelayMs) <= 50
+            ? 60
+            : 2500;
+      const verifyRes = await verifyPromptSubmission(composer, text, {
+        clickedButton: submitRes.clickedButton,
+        enterDispatched: submitRes.enterDispatched,
+        preUserCount,
+        preStreaming,
+        verifyTimeoutMs: effectiveVerifyTimeout,
+      });
+
+      return finalizeResult({
+        ok: verifyRes.verified,
+        actuatedMode,
+        sent: verifyRes.verified,
+        verified: verifyRes.verified,
+        verificationSignal: verifyRes.verificationSignal,
+        insertionTier: ins.insertionTier || null,
+        mentionChipResolved: Boolean(ins.mentionChipResolved),
+        resolvedChip: Boolean(ins.mentionChipResolved),
+        preUserCount,
+        postUserCount: verifyRes.postUserCount,
+        latencyMs: Date.now() - startedAt,
+        errorReason: verifyRes.errorReason || null,
+        ...(verifyRes.verified ? {} : { reason: verifyRes.errorReason || 'send_unverified' }),
+      });
     };
 
     if (mode === 'composer_prompt') {
@@ -1730,19 +3682,16 @@
     }
 
     const doc = getDoc();
-    let turns = [];
-    if (doc && typeof doc.querySelectorAll === 'function') {
-      try {
-        turns = Array.from(
-          doc.querySelectorAll(
-            'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
-          ),
-        ).filter((el) => el && !el.closest?.(`#${HOST_ID}`));
-      } catch {
-        turns = [];
-      }
-    }
-    const assistantMatch = queryLastMatching(state.customSelectors.assistantMessage);
+    const turns = doc
+      ? deepQuerySelectorAll(
+          doc,
+          'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+          { maxDepth: 4, skipHost: true, allMatches: true },
+        )
+      : [];
+    const assistantMatch = queryLastMatching(state.customSelectors.assistantMessage, {
+      fallbackGroup: 'assistantMessage',
+    });
     let latestTurnRole = 'none';
     if (turns.length === 0) {
       latestTurnRole = assistantMatch.el ? 'assistant' : 'none';
@@ -1764,7 +3713,12 @@
       if (fallbackText) {
         return runComposerFallback('composer_prompt_fallback', fallbackText);
       }
-      return { ok: false, actuatedMode: 'card_option', reason: 'decision_card_not_found' };
+      return finalizeResult({
+        ok: false,
+        actuatedMode: 'card_option',
+        reason: 'decision_card_not_found',
+        errorReason: 'decision_card_not_found',
+      });
     }
 
     const optionEls = decision._controls?.optionElements || [];
@@ -1832,7 +3786,12 @@
       if (fallbackText) {
         return runComposerFallback('composer_prompt_fallback', fallbackText);
       }
-      return { ok: false, actuatedMode: 'card_option', reason: 'no_matching_control' };
+      return finalizeResult({
+        ok: false,
+        actuatedMode: 'card_option',
+        reason: 'no_matching_control',
+        errorReason: 'no_matching_control',
+      });
     }
 
     let submittedCard = false;
@@ -1855,25 +3814,465 @@
       submittedCard = true;
     }
 
-    return {
+    return finalizeResult({
       ok: true,
+      verified: true,
       actuatedMode: 'card_option',
       clickedIndices,
       clickedLabels,
       filledFreeText,
       submittedCard,
-    };
+      errorReason: null,
+    });
   }
 
   async function sendPrompt(promptText, opts = {}) {
     return actuateDecision({
       mode: 'composer_prompt',
+      deliveryId: opts?.deliveryId || null,
       promptText,
       ensureMention: opts?.ensureMention !== false,
       force: Boolean(opts?.force),
       stepDelayMs: opts?.stepDelayMs ?? 100,
       verifyDelayMs: opts?.verifyDelayMs ?? 900,
+      verifyTimeoutMs: opts?.verifyTimeoutMs,
+      mentionTimeoutMs: opts?.mentionTimeoutMs,
     });
+  }
+
+  async function retryLastTurn({ deliveryId = null, verifyTimeoutMs = 2000 } = {}) {
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+    const doc = getDoc();
+    if (!doc) {
+      return {
+        ...(deliveryId ? { deliveryId } : {}),
+        ok: false,
+        verified: false,
+        errorReason: 'document_unavailable',
+        reason: 'document_unavailable',
+      };
+    }
+
+    const checkStreamingStarted = async () => {
+      const start = Date.now();
+      const cap = Math.max(50, Number(verifyTimeoutMs) || 2000);
+      while (Date.now() - start < cap) {
+        if (isStreamingNow(auditSelectors())) return true;
+        await sleepMs(Math.min(100, cap - (Date.now() - start)));
+      }
+      return isStreamingNow(auditSelectors());
+    };
+
+    const retryMatch = queryFirstMatching(state.customSelectors.retryButton, {
+      visibleOnly: true,
+      enabledOnly: true,
+      fallbackGroup: 'retryButton',
+    });
+    if (retryMatch.el) {
+      dispatchPointerAndClick(retryMatch.el);
+      const streamingStarted = await checkStreamingStarted();
+      return {
+        ...(deliveryId ? { deliveryId } : {}),
+        ok: true,
+        verified: true,
+        verificationSignal: 'retry_button_clicked',
+        method: 'retry_button',
+        streamingStarted,
+        errorReason: null,
+      };
+    }
+
+    const latestResp = queryLastMatching(state.customSelectors.assistantMessage, {
+      fallbackGroup: 'assistantMessage',
+    }).el;
+    const scope = latestResp?.closest?.('model-response, [data-message-author-role="model"]') || latestResp || doc;
+    const moreBtns = deepQuerySelectorAll(
+      scope,
+      'button[aria-label*="More" i], button[aria-label*="Mais" i]',
+      { maxDepth: 4, skipHost: true, allMatches: true },
+    ).filter((b) => isElementEffectivelyVisible(b) && !isControlDisabled(b));
+
+    if (moreBtns.length > 0) {
+      dispatchPointerAndClick(moreBtns[moreBtns.length - 1]);
+      await sleepMs(80);
+      const menuItems = deepQuerySelectorAll(
+        doc,
+        '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container button, [role="menu"] [role="menuitem"]',
+        { maxDepth: 4, skipHost: true, allMatches: true },
+      ).filter((item) => isElementEffectivelyVisible(item) && !isControlDisabled(item));
+      for (const item of menuItems) {
+        const label = normalizeTextForMatch(item.getAttribute?.('aria-label') || item.textContent || '');
+        if (/^(?:regenerate|gerar novamente|try again|tentar novamente|refazer|retry)$/.test(label)) {
+          dispatchPointerAndClick(item);
+          const streamingStarted = await checkStreamingStarted();
+          return {
+            ...(deliveryId ? { deliveryId } : {}),
+            ok: true,
+            verified: true,
+            verificationSignal: 'more_menu_regenerate_clicked',
+            method: 'more_menu_regenerate',
+            streamingStarted,
+            errorReason: null,
+          };
+        }
+      }
+    }
+
+    return {
+      ...(deliveryId ? { deliveryId } : {}),
+      ok: false,
+      verified: false,
+      errorReason: 'retry_button_not_found',
+      reason: 'retry_button_not_found',
+    };
+  }
+
+  function clickContinueGenerating({ deliveryId = null } = {}) {
+    const match = queryFirstMatching(
+      state.customSelectors.continueButton || DEFAULT_SELECTORS.continueButton,
+      { visibleOnly: true, enabledOnly: true, fallbackGroup: 'continueButton' },
+    );
+    if (!match.el) {
+      return {
+        ...(deliveryId ? { deliveryId } : {}),
+        ok: false,
+        verified: false,
+        clicked: false,
+        errorReason: 'continue_button_not_found',
+        reason: 'continue_button_not_found',
+      };
+    }
+    dispatchPointerAndClick(match.el);
+    return {
+      ...(deliveryId ? { deliveryId } : {}),
+      ok: true,
+      verified: true,
+      verificationSignal: 'continue_button_clicked',
+      clicked: true,
+      selector: match.selector,
+      errorReason: null,
+    };
+  }
+
+  function exportRecentTurns(maxTurnsOrOpts = 4, opts = {}) {
+    const resolvedOpts =
+      maxTurnsOrOpts && typeof maxTurnsOrOpts === 'object'
+        ? maxTurnsOrOpts
+        : opts && typeof opts === 'object'
+          ? opts
+          : {};
+    const rawLimit =
+      maxTurnsOrOpts && typeof maxTurnsOrOpts === 'object' ? maxTurnsOrOpts.maxTurns : maxTurnsOrOpts;
+    const requestId = resolvedOpts.requestId ? String(resolvedOpts.requestId) : null;
+    const shouldEmit = resolvedOpts._emitResult !== false;
+    const doc = getDoc();
+    const limit = Math.max(1, Math.min(20, Number(rawLimit) || 4));
+    if (!doc) {
+      return { ok: false, ...(requestId ? { requestId } : {}), chatId: state.chatId, turns: [] };
+    }
+    const allTurns = deepQuerySelectorAll(
+      doc,
+      'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+      { maxDepth: 4, skipHost: true, allMatches: true },
+    );
+    const slice = allTurns.slice(-limit);
+    const turns = slice
+      .map((el) => {
+        const tag = String(el?.tagName || '').toLowerCase();
+        const roleAttr = String(el?.getAttribute?.('data-message-author-role') || '').toLowerCase();
+        const role = tag === 'user-query' || roleAttr === 'user' ? 'user' : 'assistant';
+        const raw = extractStructuredDomText(el) || String(el?.innerText || el?.textContent || '');
+        const text = String(raw || '').replace(/\u200B/g, '').trim().slice(0, 1200);
+        return { role, text };
+      })
+      .filter((t) => t.text.length > 0);
+    const result = {
+      ok: true,
+      ...(requestId ? { requestId } : {}),
+      chatId: state.chatId,
+      url: getLocationHref(),
+      turns,
+    };
+    if (shouldEmit) {
+      emitToDesktop('export_turns_result', result);
+    }
+    return result;
+  }
+
+  function decodeBase64ToBytes(b64) {
+    const clean = String(b64 || '').replace(/\s+/g, '');
+    if (typeof root.atob === 'function') {
+      const bin = root.atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+    if (typeof Buffer === 'function') {
+      return new Uint8Array(Buffer.from(clean, 'base64'));
+    }
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const out = [];
+    let buf = 0;
+    let bits = 0;
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean[i];
+      if (ch === '=') break;
+      const val = alphabet.indexOf(ch);
+      if (val === -1) continue;
+      buf = (buf << 6) | val;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((buf >> bits) & 0xff);
+      }
+    }
+    return new Uint8Array(out);
+  }
+
+  const IMAGE_PREVIEW_SELECTOR =
+    'img[src^="blob:"], img[src^="data:"], [data-test-id*="image-preview" i], .file-preview-container, uploader-file-preview';
+
+  function findImagePreview() {
+    const doc = getDoc();
+    if (!doc) return null;
+    const comp = queryFirstMatching(state.customSelectors.composer, { fallbackGroup: 'composer' }).el;
+    const scope =
+      comp?.closest?.('form, input-area-v2, .input-area-container, [class*="input-area"], rich-textarea') || doc;
+    const previews = deepQuerySelectorAll(scope, IMAGE_PREVIEW_SELECTOR, {
+      maxDepth: 4,
+      skipHost: true,
+      allMatches: true,
+    }).filter((el) => !el.closest?.(`#${HOST_ID}, model-response, user-query`) && isElementEffectivelyVisible(el));
+    return previews[0] || null;
+  }
+
+  async function attachImageAndPrompt({
+    dataUrl = '',
+    fileName = 'capture.png',
+    mimeType = 'image/png',
+    promptText = '',
+    ensureMention = true,
+    force = true,
+    deliveryId = null,
+    emitDeliveryResult = true,
+    _emitResult = true,
+    stepDelayMs = 100,
+    verifyTimeoutMs = undefined,
+    mentionTimeoutMs = undefined,
+    previewWaitMs = 600,
+    uploadWaitMs = 3000,
+  } = {}) {
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+    const startedAt = Date.now();
+    const m = String(dataUrl || '').trim().match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!m) {
+      return {
+        deliveryId,
+        ok: false,
+        verified: false,
+        errorReason: 'invalid_image_data_url',
+        reason: 'invalid_image_data_url',
+      };
+    }
+
+    const resolvedMime = String(mimeType || m[1] || 'image/png');
+    const bytes = decodeBase64ToBytes(m[2]);
+    let fileObj = null;
+    if (typeof root.File === 'function') {
+      fileObj = new root.File([bytes], fileName || 'capture.png', { type: resolvedMime });
+    } else if (typeof root.Blob === 'function') {
+      fileObj = new root.Blob([bytes], { type: resolvedMime });
+      fileObj.name = fileName || 'capture.png';
+    } else {
+      fileObj = { name: fileName || 'capture.png', type: resolvedMime, size: bytes.length, bytes };
+    }
+
+    const doc = getDoc();
+    const composer = queryFirstMatching(state.customSelectors.composer, {
+      fallbackGroup: 'composer',
+    }).el;
+    if (!composer) {
+      return {
+        deliveryId,
+        ok: false,
+        verified: false,
+        errorReason: 'composer_not_found',
+        reason: 'composer_not_found',
+      };
+    }
+
+    composer.focus?.();
+    let attachedMethod = null;
+    let dt = null;
+    if (typeof root.DataTransfer === 'function') {
+      try {
+        dt = new root.DataTransfer();
+        if (dt.items && typeof dt.items.add === 'function') {
+          dt.items.add(fileObj);
+        }
+      } catch {
+        dt = null;
+      }
+    }
+    if (!dt) {
+      dt = {
+        files: [fileObj],
+        items: [{ kind: 'file', type: resolvedMime, getAsFile: () => fileObj }],
+        types: ['Files'],
+      };
+    }
+
+    // Tier A: Synthetic ClipboardEvent('paste') with File
+    if (typeof root.ClipboardEvent === 'function' && typeof composer.dispatchEvent === 'function') {
+      try {
+        const pasteEv = new root.ClipboardEvent('paste', {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+        });
+        composer.dispatchEvent(pasteEv);
+        attachedMethod = 'paste';
+      } catch {
+        attachedMethod = null;
+      }
+    }
+
+    const pollWaitPreview = async (capMs) => {
+      const deadline = Date.now() + Math.max(0, Number(capMs) || 0);
+      while (Date.now() < deadline) {
+        const p = findImagePreview();
+        if (p) return p;
+        await sleepMs(Math.min(50, Math.max(10, deadline - Date.now())));
+      }
+      return findImagePreview();
+    };
+
+    let previewEl = await pollWaitPreview(previewWaitMs);
+
+    // Tier B: Hidden input[type="file"] fallback
+    if (!previewEl && doc) {
+      const fileInputs = deepQuerySelectorAll(doc, 'input[type="file"]', {
+        maxDepth: 4,
+        skipHost: true,
+        allMatches: true,
+      });
+      const fileInput = fileInputs[0] || null;
+      if (fileInput) {
+        try {
+          Object.defineProperty(fileInput, 'files', {
+            configurable: true,
+            value: dt.files || [fileObj],
+          });
+        } catch {
+          try {
+            fileInput.files = dt.files || [fileObj];
+          } catch {
+            // ignore readonly files assignment error
+          }
+        }
+        const Ev = root.Event;
+        if (Ev && typeof fileInput.dispatchEvent === 'function') {
+          fileInput.dispatchEvent(new Ev('change', { bubbles: true }));
+          fileInput.dispatchEvent(new Ev('input', { bubbles: true }));
+        }
+        attachedMethod = 'file_input';
+        previewEl = await pollWaitPreview(uploadWaitMs);
+      }
+    }
+
+    // Wait for preview upload spinner (if any) to clear
+    if (previewEl) {
+      const upDeadline = Date.now() + Math.max(0, Number(uploadWaitMs) || 0);
+      while (Date.now() < upDeadline) {
+        const spinner = previewEl.querySelector?.('mat-spinner, mat-progress-bar, [role="progressbar"]');
+        if (!spinner || !isElementEffectivelyVisible(spinner)) break;
+        await sleepMs(50);
+      }
+    }
+
+    if (!previewEl) {
+      return {
+        deliveryId,
+        ok: false,
+        verified: false,
+        attachedMethod,
+        previewFound: false,
+        errorReason: 'image_attach_unverified',
+        reason: 'image_attach_unverified',
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    const cleanPrompt = String(promptText || '').trim();
+    if (!cleanPrompt) {
+      return {
+        deliveryId,
+        ok: true,
+        verified: true,
+        attachedMethod,
+        previewFound: true,
+        latencyMs: Date.now() - startedAt,
+        errorReason: null,
+      };
+    }
+
+    const preUserCount = countUserTurns().length;
+    const preStreaming = isStreamingNow(auditSelectors());
+    const ins = await insertPromptWithMention(composer, cleanPrompt, {
+      ensureMention: ensureMention !== false,
+      force,
+      mentionTimeoutMs,
+      stepDelayMs,
+    });
+    if (!ins.ok) {
+      return {
+        deliveryId,
+        ok: false,
+        verified: false,
+        attachedMethod,
+        previewFound: true,
+        insertionTier: ins.insertionTier || null,
+        errorReason: ins.reason || 'insert_failed',
+        reason: ins.reason || 'insert_failed',
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    const submitRes = stepSubmitPrompt();
+    const effectiveVerifyTimeout =
+      verifyTimeoutMs !== undefined
+        ? Number(verifyTimeoutMs)
+        : Number(stepDelayMs) <= 20
+          ? 60
+          : 2500;
+    const verifyRes = await verifyPromptSubmission(composer, cleanPrompt, {
+      clickedButton: submitRes.clickedButton,
+      enterDispatched: submitRes.enterDispatched,
+      preUserCount,
+      preStreaming,
+      verifyTimeoutMs: effectiveVerifyTimeout,
+    });
+
+    const out = {
+      deliveryId,
+      ok: verifyRes.verified,
+      verified: verifyRes.verified,
+      sent: verifyRes.verified,
+      attachedMethod,
+      previewFound: true,
+      verificationSignal: verifyRes.verificationSignal,
+      insertionTier: ins.insertionTier || null,
+      mentionChipResolved: Boolean(ins.mentionChipResolved),
+      resolvedChip: Boolean(ins.mentionChipResolved),
+      preUserCount,
+      postUserCount: verifyRes.postUserCount,
+      latencyMs: Date.now() - startedAt,
+      errorReason: verifyRes.errorReason || null,
+    };
+    if (deliveryId && emitDeliveryResult !== false && _emitResult !== false) {
+      emitToDesktop('delivery_result', { chatId: state.chatId, url: getLocationHref(), ...out });
+    }
+    return out;
   }
 
   // --- Live Observer, Quiescence & Heartbeat ---
@@ -1905,18 +4304,40 @@
     });
   }
 
+  function emitQuestionStateIfChanged(pendingQuestion, domMeta = null) {
+    const normalized = pendingQuestion || null;
+    const sig = buildPendingQuestionSignature(normalized);
+    if (sig === state.lastPendingQuestionSignature) return;
+    state.lastPendingQuestionSignature = sig;
+    state.lastPendingQuestion = normalized;
+    emitToDesktop('question_state_changed', {
+      chatId: state.chatId,
+      url: getLocationHref(),
+      conversationTitle: extractConversationTitle(),
+      pendingQuestion: normalized,
+      latestTurnRole: domMeta?.latestTurnRole || 'none',
+      awaitingUserDecisionCard: Boolean(domMeta?.awaitingUserDecisionCard),
+    });
+  }
+
   function checkTurnQuiescence({ forceRecheck = false, audit: providedAudit = null, fromHeartbeat = false } = {}) {
     if (isTornDown) return;
     if (forceRecheck) {
       state.pendingForceRecheck = true;
     }
     clearTimeout(state.quiescenceTimer);
+    state.quiescenceTimer = null;
     if (syncChatUrl()) {
-      emitDecisionCardIfChanged(inspectConversationDomMeta());
+      const navMeta = inspectConversationDomMeta();
+      emitDecisionCardIfChanged(navMeta);
+      emitQuestionStateIfChanged(null, navMeta);
     }
     const effectiveForceRecheck = state.pendingForceRecheck;
     const audit = providedAudit || auditSelectors();
+    emitSelectorHealthIfChanged(audit.selectorHealth);
     if (isStreamingNow(audit)) {
+      emitQuestionStateIfChanged(null, inspectConversationDomMeta());
+      collectLiveTelemetry({ audit });
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), 1000);
       state.quiescenceTimer?.unref?.();
       return;
@@ -1925,8 +4346,19 @@
       skipIfIdleUnchanged: Boolean(fromHeartbeat && !effectiveForceRecheck),
     });
     const text = extracted.text;
+    const baseText = extracted.baseText || '';
     if (!text) {
       state.pendingForceRecheck = false;
+      const domMeta = inspectConversationDomMeta();
+      const fallbackQuestion = computePendingQuestion({
+        streaming: false,
+        domMeta,
+        baseText: '',
+        turnHash: '',
+        classification: null,
+      });
+      emitQuestionStateIfChanged(fallbackQuestion, domMeta);
+      collectLiveTelemetry({ audit, domMeta, baseText: '', pendingQuestion: fallbackQuestion });
       return;
     }
     if (extracted.skipped) return;
@@ -1934,12 +4366,14 @@
     const now = Date.now();
     if (text !== state.lastObservedText) {
       state.lastObservedText = text;
+      state.lastObservedBaseText = baseText;
       state.lastObservedRawTextContent = extracted.rawTextContent;
       state.lastObservedChangedAt = now;
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), state.quiescenceMs);
       state.quiescenceTimer?.unref?.();
       return;
     }
+    state.lastObservedBaseText = baseText;
     state.lastObservedRawTextContent = extracted.rawTextContent;
 
     if (now - state.lastObservedChangedAt < state.quiescenceMs - 120) {
@@ -1959,19 +4393,49 @@
       hasDecisionCard: domMeta.awaitingUserDecisionCard,
       decisionCardReason: domMeta.decisionCardReason,
     });
+    const pendingQuestion = computePendingQuestion({
+      streaming: false,
+      domMeta,
+      baseText,
+      turnHash,
+      classification,
+    });
+    emitQuestionStateIfChanged(pendingQuestion, domMeta);
+
+    const errorBanner = collectErrorBanner({ lastTurnText: baseText });
+    const mcpToolFailure = detectMcpToolFailure(baseText, errorBanner);
+    const truncationSignal = detectResponseTruncation(baseText);
+    const liveTelemetry = collectLiveTelemetry({
+      audit,
+      domMeta,
+      baseText,
+      errorBanner,
+      mcpToolFailure,
+      truncationSignal,
+      pendingQuestion,
+    });
 
     emitToDesktop('turn_settled', {
       chatId: state.chatId,
       url: getLocationHref(),
       conversationTitle: extractConversationTitle(),
       text,
+      baseText,
       turnHash,
       forceRecheck: Boolean(effectiveForceRecheck),
       classification,
       selectorAudit: audit,
+      selectorHealth: audit.selectorHealth,
       awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
       decisionCardReason: domMeta.decisionCardReason,
       decisionCard: domMeta.decisionCard,
+      mentionedCycleIds: domMeta.mentionedCycleIds,
+      mentionedConversationIds: domMeta.mentionedConversationIds,
+      mentionedRepoHints: domMeta.mentionedRepoHints,
+      pendingQuestion,
+      truncationSignal,
+      mcpToolFailure: mcpToolFailure.detected ? mcpToolFailure : null,
+      liveTelemetry,
     });
   }
 
@@ -1981,30 +4445,53 @@
     state.mutationTimer = setTimeout(() => {
       if (isTornDown) return;
       syncChatUrl();
+      state.shadowRootCache = { root: null, ts: 0, roots: [] };
       const conversationTitle = emitConversationTitleIfChanged();
       const domMeta = inspectConversationDomMeta();
       emitDecisionCardIfChanged(domMeta);
+      const audit = auditSelectors();
+      emitSelectorHealthIfChanged(audit.selectorHealth);
+      const streaming = isStreamingNow(audit);
+      if (streaming || domMeta.latestTurnRole !== 'assistant') {
+        emitQuestionStateIfChanged(null, domMeta);
+      } else if (domMeta.awaitingUserDecisionCard) {
+        const cardQuestion = computePendingQuestion({
+          streaming: false,
+          domMeta,
+          baseText: '',
+          turnHash: '',
+          classification: null,
+        });
+        emitQuestionStateIfChanged(cardQuestion, domMeta);
+      }
+      if (streaming) {
+        collectLiveTelemetry({ audit, domMeta });
+      }
       const sig = collectDisconnectSignal();
       if (sig.detected) {
         const key = `${sig.reason}:${sig.matchedPhrase}`;
         if (key !== state.lastDisconnectSignature) {
           state.lastDisconnectSignature = key;
-          const audit = auditSelectors();
+          const liveTelemetry = collectLiveTelemetry({ audit, domMeta });
           emitToDesktop('disconnect_detected', {
             chatId: state.chatId,
             url: getLocationHref(),
             conversationTitle,
-            isStreaming: isStreamingNow(audit),
+            isStreaming: streaming,
             userTypingActive: isUserTypingActive(),
             disconnectSignal: sig,
+            errorBanner: liveTelemetry.errorBanner,
             selectorAudit: audit,
+            selectorHealth: audit.selectorHealth,
             latestTurnRole: domMeta.latestTurnRole,
             mentionedCycleIds: domMeta.mentionedCycleIds,
             mentionedConversationIds: domMeta.mentionedConversationIds,
+            mentionedRepoHints: domMeta.mentionedRepoHints,
             continueChipLabel: domMeta.continueChipLabel,
             awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
             decisionCardReason: domMeta.decisionCardReason,
             decisionCard: domMeta.decisionCard,
+            liveTelemetry,
           });
         }
       } else {
@@ -2018,8 +4505,10 @@
   function sendHeartbeat() {
     if (isTornDown) return;
     syncChatUrl();
+    state.shadowRootCache = { root: null, ts: 0, roots: [] };
     const doc = getDoc();
     const audit = auditSelectors();
+    emitSelectorHealthIfChanged(audit.selectorHealth);
     const streaming = isStreamingNow(audit);
     if (!streaming) {
       checkTurnQuiescence({ audit, fromHeartbeat: true });
@@ -2028,6 +4517,48 @@
     const domMeta = inspectConversationDomMeta();
     const conversationTitle = emitConversationTitleIfChanged();
     emitDecisionCardIfChanged(domMeta);
+    let pendingQuestion = null;
+    let baseText = '';
+    if (!streaming && domMeta.latestTurnRole === 'assistant') {
+      if (domMeta.awaitingUserDecisionCard) {
+        pendingQuestion = computePendingQuestion({
+          streaming: false,
+          domMeta,
+          baseText: '',
+          turnHash: '',
+          classification: null,
+        });
+      } else if (state.quiescenceTimer) {
+        pendingQuestion = state.lastPendingQuestion || null;
+        baseText = state.lastObservedBaseText || '';
+      } else {
+        const extracted = extractLatestAssistantText({
+          skipIfIdleUnchanged: true,
+          cachedChips: domMeta.chips,
+        });
+        const assistantText = extracted.text || '';
+        baseText = extracted.baseText || '';
+        const turnHash = assistantText ? fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '';
+        const classification = classifyAssistantTurn(assistantText, {
+          hasDecisionCard: domMeta.awaitingUserDecisionCard,
+          decisionCardReason: domMeta.decisionCardReason,
+        });
+        pendingQuestion = computePendingQuestion({
+          streaming: false,
+          domMeta,
+          baseText,
+          turnHash,
+          classification,
+        });
+      }
+    }
+    emitQuestionStateIfChanged(pendingQuestion, domMeta);
+    const liveTelemetry = collectLiveTelemetry({
+      audit,
+      domMeta,
+      baseText,
+      pendingQuestion,
+    });
     emitToDesktop('heartbeat', {
       chatId: state.chatId,
       url: getLocationHref(),
@@ -2037,14 +4568,19 @@
       userTypingActive: isUserTypingActive(),
       quiescencePending: Boolean(state.quiescenceTimer),
       selectorAudit: audit,
+      selectorHealth: audit.selectorHealth,
       disconnectSignal,
+      errorBanner: liveTelemetry.errorBanner,
       latestTurnRole: domMeta.latestTurnRole,
       mentionedCycleIds: domMeta.mentionedCycleIds,
       mentionedConversationIds: domMeta.mentionedConversationIds,
+      mentionedRepoHints: domMeta.mentionedRepoHints,
       continueChipLabel: domMeta.continueChipLabel,
       awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
       decisionCardReason: domMeta.decisionCardReason,
       decisionCard: domMeta.decisionCard,
+      pendingQuestion,
+      liveTelemetry,
     });
   }
 
@@ -2122,11 +4658,24 @@
         state.heartbeatMs = nextHeartbeat;
         if (!isTornDown) startHeartbeatTimer();
       }
+      const nextTickMs = Number(nextConfig.telemetryTickMs);
+      if (Number.isFinite(nextTickMs) && nextTickMs >= 100) {
+        state.telemetryTickMs = nextTickMs;
+        if (state.telemetryTickTimer) {
+          stopTelemetryTicker();
+          startTelemetryTicker();
+        }
+      }
+      if (Array.isArray(nextConfig.knownRepoNames)) {
+        state.knownRepoNames = nextConfig.knownRepoNames.map((n) => String(n || '').trim()).filter(Boolean);
+      }
     }
     return {
       customSelectors: state.customSelectors,
       quiescenceMs: state.quiescenceMs,
       heartbeatMs: state.heartbeatMs,
+      telemetryTickMs: state.telemetryTickMs || 1200,
+      knownRepoNames: state.knownRepoNames,
     };
   }
 
@@ -2135,6 +4684,7 @@
     isTornDown = true;
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
+    stopTelemetryTicker();
     clearTimeout(state.mutationTimer);
     state.mutationTimer = null;
     clearTimeout(state.quiescenceTimer);
@@ -2163,7 +4713,15 @@
     decisionInteractionHandler = null;
     state.pendingForceRecheck = false;
     state.pendingMentionBody = '';
+    state.lastObservedBaseText = '';
     state.lastObservedRawTextContent = '';
+    state.lastPendingQuestion = null;
+    state.lastPendingQuestionSignature = '';
+    state.streamStartedAt = 0;
+    state.lastStreamGrowthAt = 0;
+    state.lastStreamResponseChars = 0;
+    state.streamHungEmitted = false;
+    state.shadowRootCache = { root: null, ts: 0, roots: [] };
     if (root.__AGY_GEMINI_BRIDGE__ === bridgeApi) {
       delete root.__AGY_GEMINI_BRIDGE__;
     }
@@ -2198,6 +4756,10 @@
     pullSnapshot,
     actuateDecision,
     sendPrompt,
+    retryLastTurn,
+    clickContinueGenerating,
+    exportRecentTurns,
+    attachImageAndPrompt,
     setConfig,
     teardown,
     logic: {
@@ -2213,6 +4775,14 @@
       sanitizeConversationTitle,
       classifyAssistantTurn,
       detectDisconnectSignal,
+      classifyErrorBanner,
+      detectMcpToolFailure,
+      detectResponseTruncation,
+      detectAssistantQuestion,
+      extractQuestionExcerpt,
+      extractLatestAssistantText,
+      deepQuerySelectorAll,
+      auditSelectors,
       normalizeDecisionCard,
     },
   };
@@ -2242,6 +4812,10 @@
       reason: initialSnapshot.decisionCardReason,
       card: initialSnapshot.decisionCard,
     });
+  }
+  if (initialSnapshot.pendingQuestion) {
+    state.lastPendingQuestion = initialSnapshot.pendingQuestion;
+    state.lastPendingQuestionSignature = buildPendingQuestionSignature(initialSnapshot.pendingQuestion);
   }
   if (initialSnapshot.conversationTitle) {
     state.lastConversationTitle = initialSnapshot.conversationTitle;

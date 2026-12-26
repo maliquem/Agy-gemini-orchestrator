@@ -1134,6 +1134,16 @@ export function planInstructsRemotePush(cycle) {
   return false;
 }
 
+const ORCHESTRATOR_ROOT_DIR = path.resolve(import.meta.dirname, '..');
+
+function buildDriveCliHint() {
+  const cliPath = path.join(ORCHESTRATOR_ROOT_DIR, 'src', 'cli.mjs');
+  return (
+    `- Google Drive & Colab transfers: run \`node "${cliPath}" drive status\` before asking the user to upload/download Colab archives manually;\n` +
+    `  when Drive is connected, transfer packs automatically via \`node "${cliPath}" drive <list|upload|download|watch>\`.\n`
+  );
+}
+
 function buildWorkerReportingInstruction(focus) {
   return `- Machine-to-machine reporting rule (Orchestrator <-> Worker): this session reports directly to Carbon/Orchestrator (NOT directly to the end user), so override interactive user-chat mode and reply strictly in precise technical English listing: (a) all modified/created files, (b) ${focus}, (c) anything not fixed/out-of-scope and items needing a separate follow-up session, plus \`Verification:\` and \`/analise:\` sections so Carbon can audit rigorously and translate into a humanized report for the user.`;
 }
@@ -1172,6 +1182,7 @@ export function buildImplementPrompt(
     `- Run relevant build/tests to verify your changes.\n` +
     `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
     `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
+    buildDriveCliHint() +
     (allowRemotePush ? '' : `- Do NOT push to remote.\n`) +
     buildWorkerReportingInstruction('what was implemented, exact root causes fixed, and test results');
   const repoBrainPack = enableRepoBrain
@@ -1249,6 +1260,7 @@ export function buildFixPrompt(
     `- Re-run relevant build/tests to verify.\n` +
     `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
     `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
+    buildDriveCliHint() +
     (allowRemotePush ? '' : `- Do NOT push to remote.\n`) +
     buildWorkerReportingInstruction('exact root causes fixed and verification/test results');
   const rawSummary = review.summary ? clipSection(review.summary, 2_000, 'summary truncated') : '';
@@ -1983,6 +1995,7 @@ export class LoopExecutor extends EventEmitter {
   startImplementation(cycleId) {
     const cycle = this.store.getCycle(cycleId);
     if (!cycle) throw new Error(`Cycle not found: ${cycleId}`);
+    this.store.supersedeIdleRepoCycles?.(cycle, { excludeCycleIds: this.activeRuns });
     this._ensureCycleModelAndProfiles(cycle);
     const liveDefaults = resolveLiveCycleDefaults(this.config);
     const autoAnalise = resolveCycleAutoAnalise(cycle, this.config);
@@ -3715,7 +3728,7 @@ export class LoopExecutor extends EventEmitter {
 
     if (norm === 'pause') {
       this.pausedCycles.add(cycleId);
-      if (!this.activeRuns.has(cycleId) && !['approved', 'stopped', 'failed'].includes(cycle.status)) {
+      if (!this.activeRuns.has(cycleId) && !['approved', 'stopped', 'failed', 'superseded'].includes(cycle.status)) {
         this.store.setCycleStatus(cycleId, 'paused');
       }
       appendToolkitActivity({
@@ -3754,6 +3767,149 @@ export class LoopExecutor extends EventEmitter {
         meta: { cycleId },
       });
       return { ok: true, cycleId, action: 'resume', status: this.store.getCycle(cycleId).status };
+    }
+
+    if (norm === 'continue') {
+      if (cycle.status === 'approved') {
+        return { ok: false, error: 'Cycle is already approved', status: 'approved' };
+      }
+      if (cycle.status === 'superseded') {
+        return {
+          ok: false,
+          error: cycle.supersededBy
+            ? `Cycle was superseded by ${cycle.supersededBy}`
+            : 'Cycle was superseded by a newer cycle',
+          status: 'superseded',
+        };
+      }
+
+      this.pausedCycles.delete(cycleId);
+      const isRunning = this.activeRuns.has(cycleId);
+
+      if (cycle.status === 'executing' && isRunning) {
+        return {
+          ok: true,
+          action: 'continue',
+          cycleId,
+          status: 'executing',
+          resumedExecution: false,
+          needsGeminiWake: false,
+          alreadyRunning: true,
+        };
+      }
+
+      const latest = cycle.rounds[cycle.rounds.length - 1];
+
+      if ((cycle.status === 'paused' || cycle.status === 'changes_requested') && !isRunning) {
+        if (latest?.review?.verdict === 'changes_requested' && cycle.iteration < cycle.maxIterations) {
+          if (cycle.status === 'paused') {
+            this.store.setCycleStatus(cycleId, 'changes_requested');
+          }
+          let launched;
+          try {
+            launched = this.startFix(cycleId, latest.review);
+          } catch (err) {
+            return {
+              ok: false,
+              error: err?.message || String(err),
+              status: this.store.getCycle(cycleId)?.status || cycle.status,
+            };
+          }
+          if (!launched?.started) {
+            return {
+              ok: false,
+              error: launched?.reason || 'Failed to dispatch fix round.',
+              status: this.store.getCycle(cycleId)?.status || cycle.status,
+            };
+          }
+          appendToolkitActivity({
+            action: 'loop_continued',
+            status: 'ok',
+            title: `Continuado · ${cycle.title}`,
+            detail: `Fix round #${this.store.getCycle(cycleId).iteration} dispatched`,
+            meta: { cycleId, resumedExecution: true },
+          });
+          return {
+            ok: true,
+            action: 'continue',
+            cycleId,
+            status: 'executing',
+            resumedExecution: true,
+            needsGeminiWake: false,
+          };
+        }
+
+        const nextStatus = latest ? 'awaiting_review' : 'planned';
+        this.store.setCycleStatus(cycleId, nextStatus);
+        appendToolkitActivity({
+          action: 'loop_continued',
+          status: 'ok',
+          title: `Continuado · ${cycle.title}`,
+          detail: `Status: ${nextStatus} (aguardando Gemini)`,
+          meta: { cycleId, needsGeminiWake: true },
+        });
+        return {
+          ok: true,
+          action: 'continue',
+          cycleId,
+          status: nextStatus,
+          resumedExecution: false,
+          needsGeminiWake: true,
+        };
+      }
+
+      if (cycle.status === 'executing' && !isRunning) {
+        if (latest?.status === 'completed') {
+          this.store.setCycleStatus(cycleId, 'awaiting_review');
+        } else if (latest?.status === 'running') {
+          this.store.finishRound(cycleId, latest.iteration, {
+            status: 'failed',
+            error: 'Stale execution reconciled on continue.',
+          });
+        } else {
+          this.store.setCycleStatus(cycleId, 'failed');
+        }
+        const reconciledStatus = this.store.getCycle(cycleId).status;
+        appendToolkitActivity({
+          action: 'loop_continued',
+          status: 'warn',
+          title: `Reconciliado · ${cycle.title}`,
+          detail: `Stale executing -> ${reconciledStatus}`,
+          meta: { cycleId, needsGeminiWake: true },
+        });
+        return {
+          ok: true,
+          action: 'continue',
+          cycleId,
+          status: reconciledStatus,
+          resumedExecution: false,
+          needsGeminiWake: true,
+        };
+      }
+
+      if (['awaiting_review', 'failed', 'stopped', 'planned'].includes(cycle.status)) {
+        appendToolkitActivity({
+          action: 'loop_continued',
+          status: 'ok',
+          title: `Continuado · ${cycle.title}`,
+          detail: `Status: ${cycle.status} (acordando Gemini)`,
+          meta: { cycleId, needsGeminiWake: true },
+        });
+        return {
+          ok: true,
+          action: 'continue',
+          cycleId,
+          status: cycle.status,
+          resumedExecution: false,
+          needsGeminiWake: true,
+        };
+      }
+
+      return {
+        ok: false,
+        error: `Cannot continue cycle in status "${cycle.status}"`,
+        status: cycle.status,
+      };
     }
 
     if (norm === 'stop') {

@@ -499,9 +499,12 @@ test('4. control.json stop command terminates a long-running execution cleanly',
 test('5. guards: submit_review blocked on stopped/paused/approved, max_iterations resume guard, repo lock, untracked diff, secrets, PKCE fail, refresh, atomic controls', async () => {
   const tmp = makeTempDir('orch-guards-');
   const repo = path.join(tmp, 'repo');
+  const repo2 = path.join(tmp, 'repo2');
   const dataDir = path.join(tmp, 'data');
   fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(repo2, { recursive: true });
   initGitRepo(repo);
+  initGitRepo(repo2);
   fs.writeFileSync(path.join(repo, 'credentials.json'), '{"key":"leaked_cred_999"}\n', 'utf8');
   fs.writeFileSync(path.join(repo, 'new_file.js'), 'export const created = true;\n', 'utf8');
   const mockAgy = writeMockAgyScript(tmp);
@@ -522,7 +525,7 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
   assert.equal(secretSearch.count, 0);
 
   const config = loadConfig({
-    allowedRepos: [repo],
+    allowedRepos: [repo, repo2],
     host: '127.0.0.1',
     port: 0,
     noAuth: false,
@@ -672,10 +675,10 @@ test('5. guards: submit_review blocked on stopped/paused/approved, max_iteration
     });
     assert.equal(revOnPaused.isError, true);
 
-    // 6. Repo busy lock checked BEFORE creating orphan cycle
-    const slow = await mcp.callTool('start_cycle', { title: 'Slow', repo: 'repo', plan: 'SLEEP_LONG' });
+    // 6. Repo busy lock checked BEFORE creating orphan cycle (separate repo2 keeps paused c1 on repo)
+    const slow = await mcp.callTool('start_cycle', { title: 'Slow', repo: 'repo2', plan: 'SLEEP_LONG' });
     const countBefore = store.listCycles(30).length;
-    const busy = await mcp.callTool('start_cycle', { title: 'Orphan', repo: 'repo', plan: 'Other' });
+    const busy = await mcp.callTool('start_cycle', { title: 'Orphan', repo: 'repo2', plan: 'Other' });
     assert.equal(busy.isError, true);
     assert.equal(store.listCycles(30).length, countBefore);
 
@@ -7433,6 +7436,7 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
 
   // Part A: Store pruning policies & cleanedHistory cap/redaction
   const repoBulk = path.join(tmp, 'repo-bulk');
+  const repoActive = path.join(tmp, 'repo-active');
   const store = new OrchestratorStore(dataDir);
   const makeCycle = (title, status, ageMinutes = 0, summary = 'Done', targetRepo = repo) => {
     const c = store.createCycle({ title, repo: targetRepo, plan: `Plan ${title}`, executorModel: 'gemini-4-hydrogen-high' });
@@ -7459,7 +7463,7 @@ test('31. pruneCompletedCycles policies, cleanedHistory/cleanedTotal, collectCyc
     const cApproved = makeCycle('Approved 1', 'approved', 25, `Fix auth ${'a'.repeat(185)} ghp_1234567890abcdefghij1234567890`);
     const cStoppedOld = makeCycle('Stopped old', 'stopped', 20);
     const cFailedNew = makeCycle('Failed new', 'failed', 5);
-    const cActiveOld = makeCycle('Active old', 'awaiting_review', 60);
+    const cActiveOld = makeCycle('Active old', 'awaiting_review', 60, 'Done', repoActive);
 
     // manual removes nothing
     const manualRes = store.pruneCompletedCycles({ policy: 'manual', nowMs });
@@ -8851,6 +8855,327 @@ test('Phase 3: /bridge/status enriched metrics, /bridge/cycle-diff, and /bridge/
     executor.shutdown();
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('applyControl("continue") handles executing, paused, changes_requested, awaiting_review, failed, stopped, planned, stale executing, and approved', async () => {
+  const tmp = makeTempDir('orch-continue-');
+  const repo = path.join(tmp, 'repo');
+  const repo2 = path.join(tmp, 'repo2');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(repo2, { recursive: true });
+  initGitRepo(repo);
+  initGitRepo(repo2);
+  const mockAgy = writeMockAgyScript(tmp);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    executionBackend: 'cli',
+    agyBin: [process.execPath, mockAgy],
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+
+  try {
+    // 1. Missing cycle
+    const missing = executor.applyControl('cyc_missing', 'continue');
+    assert.equal(missing.ok, false);
+
+    // 2. executing + activeRuns -> alreadyRunning: true (and clears pending pause)
+    const cExec = store.createCycle({ title: 'Running Continue', repo, plan: 'Fix arithmetic', maxIterations: 3 });
+    store.beginRound(cExec.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-neon-high' });
+    executor.activeRuns.set(cExec.id, { repo, iteration: 1 });
+    executor.pausedCycles.add(cExec.id);
+    const resExec = executor.applyControl(cExec.id, 'continue');
+    assert.deepEqual(resExec, {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'executing',
+      resumedExecution: false,
+      needsGeminiWake: false,
+      alreadyRunning: true,
+    });
+    assert.equal(executor.pausedCycles.has(cExec.id), false);
+    executor.activeRuns.delete(cExec.id);
+    store.finishRound(cExec.id, 1, { status: 'completed', response: 'ok' });
+
+    // 3. awaiting_review -> needsGeminiWake: true
+    const resAwaiting = executor.applyControl(cExec.id, 'continue');
+    assert.deepEqual(resAwaiting, {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'awaiting_review',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+
+    // 4. paused without pending fix (with rounds -> awaiting_review)
+    executor.applyControl(cExec.id, 'pause');
+    assert.equal(store.getCycle(cExec.id).status, 'paused');
+    const resPausedNoFix = executor.applyControl(cExec.id, 'continue');
+    assert.deepEqual(resPausedNoFix, {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'awaiting_review',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+    assert.equal(store.getCycle(cExec.id).status, 'awaiting_review');
+
+    // 5. paused without rounds -> planned (use repo2 so cExec is not superseded)
+    const cPlanned = store.createCycle({ title: 'Planned Continue', repo: repo2, plan: 'Plan only', maxIterations: 2 });
+    assert.equal(executor.applyControl(cPlanned.id, 'continue').status, 'planned');
+    executor.applyControl(cPlanned.id, 'pause');
+    const resPausedPlanned = executor.applyControl(cPlanned.id, 'continue');
+    assert.deepEqual(resPausedPlanned, {
+      ok: true,
+      action: 'continue',
+      cycleId: cPlanned.id,
+      status: 'planned',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+
+    // 6. paused with changes_requested review and iteration < maxIterations -> dispatches fix
+    store.recordReview(cExec.id, {
+      verdict: 'changes_requested',
+      summary: 'Coerce numbers',
+      feedback: 'Use Number()',
+    });
+    store.setCycleStatus(cExec.id, 'paused');
+    executor.pausedCycles.add(cExec.id);
+    const resPausedFix = executor.applyControl(cExec.id, 'continue');
+    assert.deepEqual(resPausedFix, {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'executing',
+      resumedExecution: true,
+      needsGeminiWake: false,
+    });
+    const afterFix = await executor.waitForCycle(cExec.id, 10);
+    assert.equal(afterFix.status, 'awaiting_review');
+    assert.equal(afterFix.iteration, 2);
+
+    // 7. changes_requested directly (not paused) -> dispatches fix
+    store.recordReview(cExec.id, {
+      verdict: 'changes_requested',
+      summary: 'One more check',
+      feedback: 'Verify again',
+    });
+    assert.equal(store.getCycle(cExec.id).status, 'changes_requested');
+    const resChangesFix = executor.applyControl(cExec.id, 'continue');
+    assert.deepEqual(resChangesFix, {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'executing',
+      resumedExecution: true,
+      needsGeminiWake: false,
+    });
+    const afterFix2 = await executor.waitForCycle(cExec.id, 10);
+    assert.equal(afterFix2.iteration, 3);
+
+    // 8. failed and stopped -> needsGeminiWake: true (never 409)
+    store.setCycleStatus(cExec.id, 'failed');
+    assert.deepEqual(executor.applyControl(cExec.id, 'continue'), {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'failed',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+
+    store.setCycleStatus(cExec.id, 'stopped');
+    assert.deepEqual(executor.applyControl(cExec.id, 'continue'), {
+      ok: true,
+      action: 'continue',
+      cycleId: cExec.id,
+      status: 'stopped',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+
+    // 9. stale executing (not in activeRuns) reconciles cleanly
+    const cStaleComp = store.createCycle({ title: 'Stale Completed', repo, plan: 'p', maxIterations: 2 });
+    store.beginRound(cStaleComp.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-neon-high' });
+    store.finishRound(cStaleComp.id, 1, { status: 'completed', response: 'Done' });
+    store.setCycleStatus(cStaleComp.id, 'executing');
+    assert.deepEqual(executor.applyControl(cStaleComp.id, 'continue'), {
+      ok: true,
+      action: 'continue',
+      cycleId: cStaleComp.id,
+      status: 'awaiting_review',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+
+    const cStaleRun = store.createCycle({ title: 'Stale Running', repo: repo2, plan: 'p', maxIterations: 2 });
+    store.beginRound(cStaleRun.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-neon-high' });
+    assert.equal(executor.activeRuns.has(cStaleRun.id), false);
+    assert.deepEqual(executor.applyControl(cStaleRun.id, 'continue'), {
+      ok: true,
+      action: 'continue',
+      cycleId: cStaleRun.id,
+      status: 'failed',
+      resumedExecution: false,
+      needsGeminiWake: true,
+    });
+
+    // 10. approved -> ok: false (409 on HTTP)
+    store.recordReview(cStaleComp.id, { verdict: 'approved', summary: 'Looks good' });
+    assert.deepEqual(executor.applyControl(cStaleComp.id, 'continue'), {
+      ok: false,
+      error: 'Cycle is already approved',
+      status: 'approved',
+    });
+
+    // 11. superseded -> ok: false
+    const cOlderIdle = store.createCycle({ title: 'Older Idle', repo: repo2, plan: 'Old' });
+    const cNewer = store.createCycle({ title: 'Newer Replaces Older', repo: repo2, plan: 'New' });
+    assert.equal(store.getCycle(cOlderIdle.id).status, 'superseded');
+    assert.equal(store.getCycle(cOlderIdle.id).supersededBy, cNewer.id);
+    const contSup = executor.applyControl(cOlderIdle.id, 'continue');
+    assert.equal(contSup.ok, false);
+    assert.equal(contSup.status, 'superseded');
+  } finally {
+    await executor.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('OrchestratorStore auto-supersedes idle repo cycles on createCycle and reconciles duplicate non-terminal cycles on load', () => {
+  const tmp = makeTempDir('orch-supersede-');
+  const repoA = path.join(tmp, 'Prisma');
+  const repoB = path.join(tmp, 'Corum');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  initGitRepo(repoA);
+  initGitRepo(repoB);
+
+  try {
+    const store = new OrchestratorStore(dataDir);
+    const p1 = store.createCycle({ title: 'Prisma Phase 1', repo: repoA, plan: 'P1' });
+    store.beginRound(p1.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-neon-high' });
+    store.finishRound(p1.id, 1, { status: 'completed', response: 'done' });
+    assert.equal(store.getCycle(p1.id).status, 'awaiting_review');
+
+    // Different repo is untouched
+    const c1 = store.createCycle({ title: 'Corum Phase 1', repo: repoB, plan: 'C1' });
+    assert.equal(store.getCycle(p1.id).status, 'awaiting_review');
+    assert.equal(store.getCycle(c1.id).status, 'planned');
+
+    // New cycle on repoA supersedes p1
+    const p2 = store.createCycle({ title: 'Prisma Phase 2', repo: repoA, plan: 'P2' });
+    const p1After = store.getCycle(p1.id);
+    assert.equal(p1After.status, 'superseded');
+    assert.equal(p1After.supersededBy, p2.id);
+    assert.ok(p1After.supersededAt);
+
+    // Executing cycle on repoA is NOT superseded when another cycle is created
+    store.beginRound(p2.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-neon-high' });
+    const p3 = store.createCycle({ title: 'Prisma Phase 3', repo: repoA, plan: 'P3' });
+    assert.equal(store.getCycle(p2.id).status, 'executing');
+    assert.equal(store.getCycle(p3.id).status, 'planned');
+
+    // Simulate pre-existing duplicate idle non-terminal cycles on disk (3 Prisma + 2 Corum)
+    const now = Date.now();
+    const rawState = JSON.parse(fs.readFileSync(store.statePath, 'utf8'));
+    rawState.cycles = [
+      {
+        id: 'cyc_prisma_3',
+        title: 'Prisma 3',
+        repo: repoA,
+        repoName: 'Prisma',
+        executorModel: 'gemini-4-neon-high',
+        status: 'awaiting_review',
+        iteration: 1,
+        maxIterations: 2,
+        plan: 'p',
+        rounds: [],
+        createdAt: new Date(now - 10_000).toISOString(),
+        updatedAt: new Date(now - 10_000).toISOString(),
+      },
+      {
+        id: 'cyc_prisma_2',
+        title: 'Prisma 2',
+        repo: repoA,
+        repoName: 'Prisma',
+        executorModel: 'gemini-4-neon-high',
+        status: 'paused',
+        iteration: 1,
+        maxIterations: 2,
+        plan: 'p',
+        rounds: [],
+        createdAt: new Date(now - 20_000).toISOString(),
+        updatedAt: new Date(now - 20_000).toISOString(),
+      },
+      {
+        id: 'cyc_prisma_1',
+        title: 'Prisma 1',
+        repo: repoA,
+        repoName: 'Prisma',
+        executorModel: 'gemini-4-neon-high',
+        status: 'awaiting_review',
+        iteration: 1,
+        maxIterations: 2,
+        plan: 'p',
+        rounds: [],
+        createdAt: new Date(now - 30_000).toISOString(),
+        updatedAt: new Date(now - 30_000).toISOString(),
+      },
+      {
+        id: 'cyc_corum_2',
+        title: 'Corum 2',
+        repo: repoB,
+        repoName: 'Corum',
+        executorModel: 'gemini-4-neon-high',
+        status: 'changes_requested',
+        iteration: 1,
+        maxIterations: 2,
+        plan: 'c',
+        rounds: [],
+        createdAt: new Date(now - 5_000).toISOString(),
+        updatedAt: new Date(now - 5_000).toISOString(),
+      },
+      {
+        id: 'cyc_corum_1',
+        title: 'Corum 1',
+        repo: repoB,
+        repoName: 'Corum',
+        executorModel: 'gemini-4-neon-high',
+        status: 'awaiting_review',
+        iteration: 1,
+        maxIterations: 2,
+        plan: 'c',
+        rounds: [],
+        createdAt: new Date(now - 15_000).toISOString(),
+        updatedAt: new Date(now - 15_000).toISOString(),
+      },
+    ];
+    writeJsonAtomic(store.statePath, rawState);
+
+    // Reloading store retroactively reconciles older idle duplicates to superseded
+    const reloaded = new OrchestratorStore(dataDir);
+    assert.equal(reloaded.getCycle('cyc_prisma_3').status, 'awaiting_review');
+    assert.equal(reloaded.getCycle('cyc_prisma_2').status, 'superseded');
+    assert.equal(reloaded.getCycle('cyc_prisma_2').supersededBy, 'cyc_prisma_3');
+    assert.equal(reloaded.getCycle('cyc_prisma_1').status, 'superseded');
+    assert.equal(reloaded.getCycle('cyc_prisma_1').supersededBy, 'cyc_prisma_3');
+    assert.equal(reloaded.getCycle('cyc_corum_2').status, 'changes_requested');
+    assert.equal(reloaded.getCycle('cyc_corum_1').status, 'superseded');
+    assert.equal(reloaded.getCycle('cyc_corum_1').supersededBy, 'cyc_corum_2');
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

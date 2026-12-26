@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { resolveLiveAllowedRepos } from './config.mjs';
-import { BridgeEventHub, handleBridgeRequest, isLoopbackRemote } from './browser_bridge.mjs';
+import { BridgeEventHub, detectDriveCandidatesAsync, handleBridgeRequest, isLoopbackRemote } from './browser_bridge.mjs';
+import { createDriveService } from './gdrive.mjs';
+import { Nb3QueueService } from './nb3_queue.mjs';
 import { OAuth2Server } from './oauth.mjs';
 import { createMcpDispatcher, SUPPORTED_PROTOCOL_VERSIONS } from './mcp.mjs';
 
@@ -72,9 +74,15 @@ function sendHtml(res, status, html) {
   res.end(html);
 }
 
-export function createOrchestratorHttpServer({ config, store, executor, onDiagnostic = null }) {
+export function createOrchestratorHttpServer({
+  config,
+  store,
+  executor,
+  driveService = null,
+  nb3Service = null,
+  onDiagnostic = null,
+}) {
   const instanceId = `orch_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
-  const mcp = createMcpDispatcher({ config, store, executor });
   const mcpSessions = new Map(); // sessionId -> expiresAt
   const activeSseResponses = new Map(); // ServerResponse -> cleanup fn
   const mcpState = {
@@ -82,6 +90,8 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     lastMcpMethod: null,
     lastMcpToolName: null,
     totalMcpCalls: 0,
+    lastMcpError: null,
+    lastPublishedWarm: false,
   };
   const configuredPublicUrl = String(config.publicUrl || '').trim();
   const publicTunnelState = {
@@ -98,29 +108,121 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     lastCheckedAt: publicTunnelState.lastCheckedAt,
     consecutiveFailures: publicTunnelState.consecutiveFailures,
   });
+  const pruneSessions = (now = Date.now()) => {
+    for (const [k, exp] of mcpSessions.entries()) {
+      if (exp < now) mcpSessions.delete(k);
+    }
+  };
   const getMcpTelemetry = () => {
+    pruneSessions();
     const lastMs = mcpState.lastMcpActivityAt ? Date.parse(mcpState.lastMcpActivityAt) : NaN;
     const activeSseStreams = activeSseResponses.size;
     const connectorWarm = Boolean(
       activeSseStreams > 0 || (Number.isFinite(lastMs) && Date.now() - lastMs < 42 * 60 * 1000),
     );
+    const warmAgeSecs = Number.isFinite(lastMs) ? Math.max(0, Math.round((Date.now() - lastMs) / 1000)) : null;
     return {
       lastMcpActivityAt: mcpState.lastMcpActivityAt,
       lastMcpMethod: mcpState.lastMcpMethod,
       lastMcpToolName: mcpState.lastMcpToolName,
       totalMcpCalls: mcpState.totalMcpCalls,
       activeSseStreams,
+      activeSessionCount: mcpSessions.size,
+      warmAgeSecs,
       connectorWarm,
+      lastMcpError: mcpState.lastMcpError,
     };
   };
+  let activeDriveService = null;
+  let activeNb3Service = null;
+  let nb3Stopped = false;
   const bridgeEvents = new BridgeEventHub({
     maxEvents: 120,
     heartbeatMs: Math.max(25, Number(config.bridgeHeartbeatMs) || 15_000),
-    getHeartbeatPayload: () => ({
-      activeCycles: executor.activeRuns.size,
-      mcpTelemetry: getMcpTelemetry(),
-      publicTunnel: getPublicTunnelTelemetry(),
-    }),
+    getHeartbeatPayload: () => {
+      const telemetry = getMcpTelemetry();
+      if (telemetry.connectorWarm !== mcpState.lastPublishedWarm) {
+        mcpState.lastPublishedWarm = telemetry.connectorWarm;
+        bridgeEvents.emit('mcp_health_changed', {
+          ...telemetry,
+          publicTunnel: getPublicTunnelTelemetry(),
+        });
+      }
+      return {
+        activeCycles: executor.activeRuns.size,
+        mcpTelemetry: telemetry,
+        publicTunnel: getPublicTunnelTelemetry(),
+        driveStatus: activeDriveService ? activeDriveService.getStatusSummary() : null,
+        nb3Status: activeNb3Service ? activeNb3Service.getStatus() : null,
+      };
+    },
+  });
+  const syncMcpHealthEvent = ({ forceEmit = false } = {}) => {
+    const telemetry = getMcpTelemetry();
+    if (forceEmit || telemetry.connectorWarm !== mcpState.lastPublishedWarm) {
+      mcpState.lastPublishedWarm = telemetry.connectorWarm;
+      bridgeEvents.emit('mcp_health_changed', {
+        ...telemetry,
+        publicTunnel: getPublicTunnelTelemetry(),
+      });
+    }
+    return telemetry;
+  };
+  const recordMcpError = ({
+    statusCode = null,
+    method = null,
+    rpcMethod = null,
+    toolName = null,
+    reason = 'error',
+    message = '',
+  }) => {
+    mcpState.lastMcpError = {
+      ts: new Date().toISOString(),
+      statusCode,
+      method,
+      rpcMethod,
+      toolName,
+      reason: String(reason || 'error'),
+      message: String(message || '').slice(0, 300),
+    };
+    syncMcpHealthEvent({ forceEmit: true });
+  };
+  activeDriveService =
+    driveService ||
+    createDriveService({
+      dataDir: store.dataDir,
+      config,
+      detectDriveCandidatesFn: detectDriveCandidatesAsync,
+      onEvent: (type, data) => bridgeEvents.emit(type, data),
+      ...(config.driveOptions && typeof config.driveOptions === 'object' ? config.driveOptions : {}),
+    });
+  if (driveService && !driveService.onEvent) {
+    driveService.onEvent = (type, data) => bridgeEvents.emit(type, data);
+  }
+  const publishNb3Event = (type, data) => {
+    bridgeEvents.publish(type, data);
+  };
+  activeNb3Service =
+    nb3Service ||
+    new Nb3QueueService({
+      dataDir: store.dataDir,
+      config,
+      getAllowedRepos: () => resolveLiveAllowedRepos(config),
+      onEvent: publishNb3Event,
+      ...(config.nb3Options && typeof config.nb3Options === 'object' ? config.nb3Options : {}),
+    });
+  if (nb3Service && !nb3Service.onEvent) {
+    nb3Service.onEvent = publishNb3Event;
+  }
+  if (typeof activeNb3Service?.start === 'function') {
+    activeNb3Service.start();
+  }
+  const mcp = createMcpDispatcher({
+    config,
+    store,
+    executor,
+    driveService: activeDriveService,
+    nb3Service: activeNb3Service,
   });
   let unsubscribeStoreEvents =
     typeof store?.addEventListener === 'function'
@@ -179,12 +281,6 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
       onDiagnostic?.(ev);
     } catch {
       // non-fatal diagnostic listener error
-    }
-  };
-
-  const pruneSessions = (now = Date.now()) => {
-    for (const [k, exp] of mcpSessions.entries()) {
-      if (exp < now) mcpSessions.delete(k);
     }
   };
 
@@ -345,6 +441,8 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           config,
           store,
           executor,
+          driveService: activeDriveService,
+          nb3Service: activeNb3Service,
           readBody,
           sendJson,
           bridgeEvents,
@@ -432,6 +530,12 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           const payload = oauth.verifyBearerToken(req.headers.authorization);
           if (!payload) {
             const base = getBaseUrl(req);
+            recordMcpError({
+              statusCode: 401,
+              method: req.method,
+              reason: 'unauthorized',
+              message: 'Valid Bearer token required.',
+            });
             return sendJson(
               res,
               401,
@@ -454,6 +558,12 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           const sess = validateOrRehydrateSession(reqSessionId, extraHeaders);
           if (!sess.ok) {
             diag.reason = sess.reason;
+            recordMcpError({
+              statusCode: 404,
+              method: req.method,
+              reason: sess.reason,
+              message: 'Unknown or expired Mcp-Session-Id; please re-initialize.',
+            });
             return sendJson(res, 404, {
               jsonrpc: '2.0',
               id: null,
@@ -491,11 +601,14 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
                 clearInterval(getSseTimer);
                 getSseTimer = null;
               }
-              activeSseResponses.delete(res);
+              const deleted = activeSseResponses.delete(res);
               req.off('aborted', cleanupGetSse);
               res.off('close', cleanupGetSse);
               res.off('finish', cleanupGetSse);
               res.off('error', cleanupGetSse);
+              if (deleted) {
+                syncMcpHealthEvent();
+              }
             };
 
             activeSseResponses.set(res, cleanupGetSse);
@@ -524,6 +637,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
               return;
             }
             mcpState.lastMcpActivityAt = new Date().toISOString();
+            syncMcpHealthEvent();
             getSseTimer = setInterval(() => {
               if (res.writableEnded || res.destroyed || !activeSseResponses.has(res)) {
                 cleanupGetSse();
@@ -575,6 +689,12 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         try {
           msg = JSON.parse(raw);
         } catch {
+          recordMcpError({
+            statusCode: 400,
+            method: 'POST',
+            reason: 'parse_error',
+            message: 'Parse error',
+          });
           return sendJson(res, 400, {
             jsonrpc: '2.0',
             id: null,
@@ -592,6 +712,14 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           const sess = validateOrRehydrateSession(reqSessionId, extraHeaders, now);
           if (!sess.ok) {
             diag.reason = sess.reason;
+            recordMcpError({
+              statusCode: 404,
+              method: 'POST',
+              rpcMethod: diag.rpcMethod,
+              toolName: diag.toolName,
+              reason: sess.reason,
+              message: 'Unknown or expired Mcp-Session-Id; please re-initialize.',
+            });
             return sendJson(res, 404, {
               jsonrpc: '2.0',
               id: msg?.id ?? null,
@@ -704,6 +832,7 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
             },
             { ts },
           );
+          syncMcpHealthEvent();
         }
 
         let reply;
@@ -712,6 +841,14 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         } catch (rpcErr) {
           stopSseTimers();
           res.off('close', onResClose);
+          recordMcpError({
+            statusCode: 500,
+            method: 'POST',
+            rpcMethod: diag.rpcMethod,
+            toolName: diag.toolName,
+            reason: 'rpc_exception',
+            message: rpcErr?.message || 'Internal error',
+          });
           if (sseStarted) {
             if (!res.writableEnded && !res.destroyed) {
               const errReply = {
@@ -728,6 +865,17 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         } finally {
           stopSseTimers();
           res.off('close', onResClose);
+        }
+
+        if (reply?.error) {
+          recordMcpError({
+            statusCode: 200,
+            method: 'POST',
+            rpcMethod: diag.rpcMethod,
+            toolName: diag.toolName,
+            reason: `jsonrpc_${reply.error.code ?? 'error'}`,
+            message: reply.error.message || 'JSON-RPC error',
+          });
         }
 
         if (sseStarted) {
@@ -752,6 +900,16 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
       return sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
       const code = err?.statusCode || 500;
+      if (reqPath === '/mcp') {
+        recordMcpError({
+          statusCode: code,
+          method: req.method,
+          rpcMethod: diag.rpcMethod,
+          toolName: diag.toolName,
+          reason: 'http_error',
+          message: err?.message || 'Unexpected error',
+        });
+      }
       if (!res.headersSent) {
         const extra = code === 408 || code === 413 ? { Connection: 'close' } : {};
         sendJson(
@@ -877,6 +1035,19 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     } catch {
       // non-fatal bridge SSE close error
     }
+    try {
+      activeDriveService?.shutdown?.();
+    } catch {
+      // non-fatal drive shutdown error
+    }
+    if (!nb3Stopped) {
+      nb3Stopped = true;
+      try {
+        activeNb3Service?.stop?.();
+      } catch {
+        // non-fatal nb3 shutdown error
+      }
+    }
   };
 
   const origClose = server.close.bind(server);
@@ -904,5 +1075,16 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     cleanupBridgeEvents();
   });
 
-  return { server, oauth, mcp, stopKeepalive, bridgeEvents, getMcpTelemetry, getPublicTunnelTelemetry, instanceId };
+  return {
+    server,
+    oauth,
+    mcp,
+    driveService: activeDriveService,
+    nb3Service: activeNb3Service,
+    stopKeepalive,
+    bridgeEvents,
+    getMcpTelemetry,
+    getPublicTunnelTelemetry,
+    instanceId,
+  };
 }

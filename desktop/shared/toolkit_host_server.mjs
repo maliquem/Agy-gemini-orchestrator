@@ -80,6 +80,41 @@ function buildWrapperHtml(csrfToken) {
   'use strict';
   var CSRF = ${tokenJson};
   var frame = document.getElementById('tk-frame');
+  function relayDesktopHotkey(e) {
+    try {
+      if (!e || e.repeat || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+      var code = String(e.code || '');
+      var key = String(e.key || '');
+      var action = null;
+      if (!e.shiftKey && (code === 'KeyK' || key.toLowerCase() === 'k')) {
+        action = 'command_palette';
+      } else if (!e.shiftKey && (code === 'Backslash' || code === 'IntlBackslash' || key === '\\\\')) {
+        action = 'toggle_split';
+      } else if (e.shiftKey && (code === 'Backslash' || code === 'IntlBackslash' || key === '|' || key === '\\\\')) {
+        action = 'swap_split';
+      }
+      if (!action) return;
+      var internals = window.__TAURI_INTERNALS__;
+      if (!internals || typeof internals.invoke !== 'function') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      Promise.resolve(internals.invoke('child_hotkey_event', { action: action })).catch(function () {});
+    } catch (_err) {}
+  }
+  function attachFrameHotkeys() {
+    try {
+      if (!frame || !frame.contentWindow) return;
+      var cw = frame.contentWindow;
+      if (cw.__AGY_HOTKEY_RELAY_INSTALLED__) return;
+      cw.__AGY_HOTKEY_RELAY_INSTALLED__ = true;
+      cw.addEventListener('keydown', relayDesktopHotkey, true);
+    } catch (_err) {}
+  }
+  if (frame) {
+    frame.addEventListener('load', attachFrameHotkeys);
+    attachFrameHotkeys();
+  }
   window.addEventListener('message', function(ev) {
     if (!frame || ev.source !== frame.contentWindow || ev.origin !== window.location.origin) return;
     var msg = ev.data;
@@ -108,6 +143,9 @@ function buildWrapperHtml(csrfToken) {
     })
       .then(function(r) { return r.json(); })
       .then(function(reply) {
+        if (reply && typeof reply === 'object' && reply.id == null && msg.id !== undefined) {
+          reply.id = msg.id;
+        }
         if (frame && frame.contentWindow) {
           frame.contentWindow.postMessage(reply, window.location.origin);
         }
@@ -128,38 +166,56 @@ function buildWrapperHtml(csrfToken) {
 </html>`;
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(arg);
+    };
+    const timer = setTimeout(() => {
+      req.pause();
+      finish(reject, Object.assign(new Error('Request body timeout'), { statusCode: 408 }));
+    }, timeoutMs);
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_RPC_BODY_BYTES) {
-        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
-        req.destroy();
+        req.pause();
+        finish(reject, Object.assign(new Error('Request body too large'), { statusCode: 413 }));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
       try {
         const text = Buffer.concat(chunks).toString('utf8');
-        resolve(text ? JSON.parse(text) : {});
+        finish(resolve, text ? JSON.parse(text) : {});
       } catch {
-        reject(Object.assign(new Error('Invalid JSON payload'), { statusCode: 400 }));
+        finish(reject, Object.assign(new Error('Invalid JSON payload'), { statusCode: 400 }));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => finish(reject, err));
   });
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, closeConnection = false) {
+  if (res.writableEnded || res.destroyed) return;
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(body.length),
     'Cache-Control': 'no-store',
-  });
+  };
+  if (closeConnection || status === 403 || status === 408 || status === 413) {
+    headers.Connection = 'close';
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -234,7 +290,13 @@ async function main() {
       const origin = String(req.headers.origin || '');
       const csrf = String(req.headers['x-agy-toolkit-csrf'] || '');
       if (csrf !== CSRF_TOKEN || origin !== expectedOrigin) {
-        sendJson(res, 403, { jsonrpc: '2.0', id: null, error: { code: -32003, message: 'Forbidden: invalid CSRF or Origin' } });
+        // Reject immediately without reading an unauthenticated body; the wrapper backfills reply.id = msg.id.
+        sendJson(
+          res,
+          403,
+          { jsonrpc: '2.0', id: null, error: { code: -32003, message: 'Forbidden: invalid CSRF or Origin' } },
+          true,
+        );
         return;
       }
 

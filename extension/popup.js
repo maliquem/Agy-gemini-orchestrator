@@ -372,6 +372,34 @@ function renderSnapshot() {
   const chatId = snap.activeChatId;
   $('active-chat-id').textContent = chatId || 'Abra gemini.google.com/app/...';
   const cfg = snap.activeChatConfig || Logic.DEFAULT_CHAT_CONFIG;
+  const mirrorInfo =
+    typeof Logic?.shouldExtensionEnterMirrorMode === 'function'
+      ? Logic.shouldExtensionEnterMirrorMode({
+          coordination: snap.bridgeStatus?.coordination || null,
+          chatId,
+          boundRepo: cfg.boundRepo || '',
+        })
+      : { mirror: false, reason: null };
+  let mirrorBadge = $('desktop-mirror-badge');
+  if (!mirrorBadge && alertBox?.parentElement) {
+    mirrorBadge = document.createElement('div');
+    mirrorBadge.id = 'desktop-mirror-badge';
+    mirrorBadge.style.cssText =
+      'margin: 6px 0 8px; padding: 6px 9px; border-radius: 7px; font-size: 11px; font-weight: 600; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.4); color: #38bdf8;';
+    alertBox.parentElement.insertBefore(mirrorBadge, alertBox.nextSibling);
+  }
+  if (mirrorBadge) {
+    if (snap.bridgeReachable && !snap.bridgeNeedsRestart && mirrorInfo.mirror) {
+      mirrorBadge.textContent = 'Desktop ativo · Modo espelho';
+      mirrorBadge.title = 'O Desktop lidera a injeção automática neste chat/repositório. HUD e botões manuais continuam ativos.';
+      mirrorBadge.classList.remove('hidden');
+      mirrorBadge.style.display = '';
+    } else {
+      mirrorBadge.textContent = '';
+      mirrorBadge.classList.add('hidden');
+      mirrorBadge.style.display = 'none';
+    }
+  }
   const hasChat = Boolean(chatId);
   $('toggle-continuous').checked = Boolean(cfg.continuousMode);
   $('toggle-continuous').disabled = !hasChat;
@@ -797,6 +825,8 @@ async function init() {
   uiState.snapshot = await sendBg({ type: 'POPUP_GET_STATE' });
   renderSnapshot();
 }
+
+globalThis.__AGY_POPUP_TEST__ = { uiState, renderSnapshot };
 
 init().catch(() => {});
 })();

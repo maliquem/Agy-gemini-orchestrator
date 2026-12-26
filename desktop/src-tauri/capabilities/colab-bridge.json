@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "colab-bridge",
+  "description": "Least-privilege capability enabling colab_dom_bridge.js and hotkey relay on Google Colab child WebViews.",
+  "local": false,
+  "webviews": ["colab-*"],
+  "remote": {
+    "urls": [
+      "https://colab.research.google.com/*",
+      "https://drive.google.com/*"
+    ]
+  },
+  "permissions": [
+    "core:default"
+  ]
+}

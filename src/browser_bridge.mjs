@@ -6,6 +6,8 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveLiveAllowedRepos } from './config.mjs';
+import { createDriveService } from './gdrive.mjs';
+import { formatRepoBrainCompactSnippet } from './repo_brain.mjs';
 import { TERMINAL_STATUSES, appendToolkitActivity, readJsonSafe, writeJsonAtomic } from './store.mjs';
 import {
   SECRET_FILE_RE,
@@ -53,8 +55,15 @@ const activeGitPipelines = new Set();
 const activeDriveBackups = new Set();
 const DRIVE_CANDIDATES_TTL_MS = 300_000;
 const REPOS_INFO_TTL_MS = 30_000;
+const MAX_TAB_STATE_DATA_DIRS = 32;
+const MAX_TABS_PER_SOURCE = 64;
+const CLIENT_COORDINATION_TTL_MS = 25_000;
+const MAX_DISPATCH_LEASES = 256;
 const driveCandidatesCache = { key: 'drive', ts: 0, value: [], inFlight: null, epoch: 0 };
 const reposInfoCache = { key: '', ts: 0, value: [], inFlight: null, epoch: 0 };
+const tabStateByDataDir = new Map(); // dataDirKey -> Map(source -> Map(tabKey -> tabEntry))
+const activeClientsByDataDir = new Map(); // dataDirKey -> Map(clientKey -> clientRecord)
+const dispatchLeasesByDataDir = new Map(); // dataDirKey -> Map(leaseKey -> leaseRecord)
 
 export class BridgeEventHub {
   constructor({ maxEvents = 120, maxSubscribers = 64, heartbeatMs = 15_000, getHeartbeatPayload = null } = {}) {
@@ -205,6 +214,10 @@ export class BridgeEventHub {
     return ev;
   }
 
+  publish(type, data = {}, opts = undefined) {
+    return this.emit(type, data, opts);
+  }
+
   getRecent(limit = 25) {
     if (this._count === 0) return [];
     const parsedLimit = Number(limit);
@@ -313,6 +326,19 @@ export function invalidateReposInfoCache() {
   reposInfoCache.epoch += 1;
 }
 
+export function resetBridgeTabState(dataDir = null) {
+  if (!dataDir) {
+    tabStateByDataDir.clear();
+    activeClientsByDataDir.clear();
+    dispatchLeasesByDataDir.clear();
+    return;
+  }
+  const key = normCompare(dataDir);
+  tabStateByDataDir.delete(key);
+  activeClientsByDataDir.delete(key);
+  dispatchLeasesByDataDir.delete(key);
+}
+
 export function resetBridgeStatusCaches() {
   driveCandidatesCache.ts = 0;
   driveCandidatesCache.value = [];
@@ -323,6 +349,373 @@ export function resetBridgeStatusCaches() {
   reposInfoCache.value = [];
   reposInfoCache.inFlight = null;
   reposInfoCache.epoch += 1;
+  tabStateByDataDir.clear();
+  activeClientsByDataDir.clear();
+  dispatchLeasesByDataDir.clear();
+}
+
+function getTabStateDataDirKey(dataDir) {
+  return dataDir ? normCompare(dataDir) : '__default__';
+}
+
+function extractGeminiChatIdFromUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (!/(?:^|\.)gemini\.google\.com$/i.test(u.hostname)) return '';
+    const mGem = u.pathname.match(/^\/(?:u\/\d+\/)?gem\/[^/]+\/([^/?#]+)/i);
+    if (mGem?.[1]) return mGem[1];
+    const mApp = u.pathname.match(/^\/(?:u\/\d+\/)?app\/([^/?#]+)/i);
+    if (mApp?.[1]) return mApp[1];
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+function normalizeRepoToken(rawRepo) {
+  const s = String(rawRepo || '').trim();
+  if (!s) return '';
+  if (/[\\/]/.test(s)) {
+    return path.basename(s).toLowerCase();
+  }
+  return s.toLowerCase();
+}
+
+function normalizePendingQuestionPayload(raw, fallbackIso) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const kind = String(raw.kind || 'direct_question').trim().slice(0, 48) || 'direct_question';
+  const questionText = redactSecrets(String(raw.questionText ?? raw.question_text ?? '').trim()).slice(0, 1000);
+  const turnHash = String(raw.turnHash ?? raw.turn_hash ?? '').trim().slice(0, 128);
+  const matchedRule = raw.matchedRule ?? raw.matched_rule;
+  const rawConf = raw.confidence;
+  let confidence = null;
+  if (typeof rawConf === 'string') {
+    const cleanConf = rawConf.trim().toLowerCase();
+    if (cleanConf === 'high' || cleanConf === 'medium' || cleanConf === 'low') {
+      confidence = cleanConf;
+    } else if (cleanConf && Number.isFinite(Number(cleanConf))) {
+      confidence = Number(cleanConf);
+    }
+  } else if (typeof rawConf === 'number' && Number.isFinite(rawConf)) {
+    confidence = rawConf;
+  }
+  const detectedAtRaw = raw.detectedAt ?? raw.detected_at;
+  return {
+    kind,
+    questionText,
+    confidence,
+    matchedRule: matchedRule ? String(matchedRule).trim().slice(0, 80) : null,
+    turnHash,
+    detectedAt: typeof detectedAtRaw === 'string' && detectedAtRaw.trim() ? detectedAtRaw.trim().slice(0, 64) : fallbackIso,
+  };
+}
+
+function normalizeBridgeTabEntry(raw, source, fallbackIso) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const label = String(raw.label ?? raw.tabId ?? raw.id ?? '').trim().slice(0, 128);
+  const title = redactSecrets(String(raw.title ?? '').trim()).slice(0, 256);
+  const url = String(raw.url ?? '').trim().slice(0, 512);
+  const chatId = String(raw.chatId ?? raw.chat_id ?? '').trim().slice(0, 128) || extractGeminiChatIdFromUrl(url);
+  if (!label && !url && !chatId) return null;
+  const status = String(raw.status ?? 'idle').trim().slice(0, 40) || 'idle';
+  const hibernated = Boolean(raw.hibernated);
+  const boundRepo = String(raw.boundRepo ?? raw.bound_repo ?? '').trim().slice(0, 512);
+  const pendingQuestion = normalizePendingQuestionPayload(raw.pendingQuestion ?? raw.pending_question, fallbackIso);
+  const rawMentioned = raw.mentionedCycleIds ?? raw.mentioned_cycle_ids;
+  const mentionedCycleIds = Array.isArray(rawMentioned)
+    ? [...new Set(rawMentioned.map((id) => String(id || '').trim()).filter(Boolean))].slice(0, 32)
+    : [];
+  const updatedAtRaw = raw.updatedAt ?? raw.updated_at;
+  const updatedAt = typeof updatedAtRaw === 'string' && updatedAtRaw.trim() ? updatedAtRaw.trim().slice(0, 64) : fallbackIso;
+  return {
+    source,
+    label,
+    chatId,
+    title,
+    url,
+    status,
+    hibernated,
+    boundRepo,
+    pendingQuestion,
+    mentionedCycleIds,
+    updatedAt,
+  };
+}
+
+function getBridgeCoordinationSnapshot(dataDir, nowMs = Date.now()) {
+  const dirKey = getTabStateDataDirKey(dataDir);
+  const clientMap = activeClientsByDataDir.get(dirKey);
+  const connectedClients = [];
+  let desktopOnline = false;
+  if (clientMap) {
+    for (const [k, rec] of [...clientMap.entries()]) {
+      if (!rec || nowMs - rec.lastSeenMs > CLIENT_COORDINATION_TTL_MS) {
+        clientMap.delete(k);
+        continue;
+      }
+      if (rec.source === 'desktop') desktopOnline = true;
+      connectedClients.push({
+        source: rec.source,
+        clientInstanceId: rec.clientInstanceId,
+        lastSeenAt: rec.lastSeenAt,
+        tabCount: rec.tabCount,
+      });
+    }
+  }
+
+  const desktopActiveChatIds = [];
+  const desktopActiveRepos = [];
+  if (desktopOnline) {
+    const sourceMap = tabStateByDataDir.get(dirKey);
+    const desktopTabs = sourceMap?.get('desktop');
+    if (desktopTabs) {
+      const seenChats = new Set();
+      const seenRepos = new Set();
+      for (const tab of desktopTabs.values()) {
+        if (!tab || tab.hibernated) continue;
+        if (tab.chatId && !seenChats.has(tab.chatId)) {
+          seenChats.add(tab.chatId);
+          desktopActiveChatIds.push(tab.chatId);
+        }
+        if (tab.boundRepo) {
+          const norm = normalizeRepoToken(tab.boundRepo);
+          if (norm && !seenRepos.has(norm)) {
+            seenRepos.add(norm);
+            desktopActiveRepos.push(tab.boundRepo);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    desktopOnline,
+    desktopActiveChatIds,
+    desktopActiveRepos,
+    connectedClients,
+  };
+}
+
+function recordActiveBridgeClient(dataDir, { source, clientInstanceId, tabCount, nowMs = Date.now() }) {
+  const dirKey = getTabStateDataDirKey(dataDir);
+  let clientMap = activeClientsByDataDir.get(dirKey);
+  if (!clientMap) {
+    while (activeClientsByDataDir.size >= MAX_TAB_STATE_DATA_DIRS) {
+      const oldest = activeClientsByDataDir.keys().next().value;
+      if (oldest === undefined) break;
+      activeClientsByDataDir.delete(oldest);
+    }
+    clientMap = new Map();
+    activeClientsByDataDir.set(dirKey, clientMap);
+  }
+  const instId = String(clientInstanceId || '').trim().slice(0, 128) || `${source}_default`;
+  const clientKey = `${source}:${instId}`;
+  clientMap.set(clientKey, {
+    source,
+    clientInstanceId: instId,
+    tabCount: Number(tabCount) || 0,
+    lastSeenMs: nowMs,
+    lastSeenAt: new Date(nowMs).toISOString(),
+  });
+}
+
+function acquireDispatchLease(
+  dataDir,
+  { key, source, clientInstanceId, chatId = '', cycleId = '', reason = '', ttlSec = 45, store = null },
+) {
+  const nowMs = Date.now();
+  const coordination = getBridgeCoordinationSnapshot(dataDir, nowMs);
+  const normSource = String(source || '').trim().toLowerCase();
+  const instId = String(clientInstanceId || '').trim().slice(0, 128) || `${normSource}_default`;
+
+  if (normSource === 'extension' && coordination.desktopOnline) {
+    const cleanChatId = String(chatId || '').trim();
+    if (cleanChatId && coordination.desktopActiveChatIds.includes(cleanChatId)) {
+      return { ok: true, granted: false, reason: 'desktop_is_leader', heldBy: 'desktop' };
+    }
+    const cleanCycleId = String(cycleId || '').trim();
+    if (cleanCycleId && store) {
+      const cycle = store.getCycle(cleanCycleId, { fresh: false });
+      const cycleRepoTok = normalizeRepoToken(cycle?.repo || cycle?.repoName || '');
+      if (
+        cycleRepoTok &&
+        coordination.desktopActiveRepos.some((r) => normalizeRepoToken(r) === cycleRepoTok)
+      ) {
+        return { ok: true, granted: false, reason: 'desktop_is_leader', heldBy: 'desktop' };
+      }
+    }
+  }
+
+  const dirKey = getTabStateDataDirKey(dataDir);
+  let leaseMap = dispatchLeasesByDataDir.get(dirKey);
+  if (!leaseMap) {
+    while (dispatchLeasesByDataDir.size >= MAX_TAB_STATE_DATA_DIRS) {
+      const oldestDir = dispatchLeasesByDataDir.keys().next().value;
+      if (oldestDir === undefined) break;
+      dispatchLeasesByDataDir.delete(oldestDir);
+    }
+    leaseMap = new Map();
+    dispatchLeasesByDataDir.set(dirKey, leaseMap);
+  }
+
+  for (const [k, rec] of [...leaseMap.entries()]) {
+    if (!rec || rec.expiresAtMs <= nowMs) {
+      leaseMap.delete(k);
+    }
+  }
+
+  const existing = leaseMap.get(key);
+  if (existing && existing.expiresAtMs > nowMs && existing.clientInstanceId !== instId) {
+    return {
+      ok: true,
+      granted: false,
+      reason: 'lease_held',
+      heldBy: existing.clientInstanceId,
+      heldBySource: existing.source,
+      expiresInMs: Math.max(0, existing.expiresAtMs - nowMs),
+    };
+  }
+
+  const parsedTtl = Number(ttlSec);
+  const clampedTtlSec = Number.isFinite(parsedTtl) ? Math.max(5, Math.min(300, parsedTtl)) : 45;
+  const leaseId = `lease_${crypto.randomBytes(6).toString('hex')}`;
+  const expiresAtMs = nowMs + clampedTtlSec * 1000;
+  const expiresAt = new Date(expiresAtMs).toISOString();
+
+  leaseMap.delete(key);
+  while (leaseMap.size >= MAX_DISPATCH_LEASES) {
+    const oldestKey = leaseMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    leaseMap.delete(oldestKey);
+  }
+  leaseMap.set(key, {
+    key,
+    leaseId,
+    source: normSource,
+    clientInstanceId: instId,
+    chatId: String(chatId || '').trim(),
+    cycleId: String(cycleId || '').trim(),
+    reason: String(reason || '').trim().slice(0, 120),
+    expiresAtMs,
+    expiresAt,
+  });
+
+  return {
+    ok: true,
+    granted: true,
+    leaseId,
+    key,
+    expiresAt,
+  };
+}
+
+export function getBridgeTabSnapshot(dataDir) {
+  const dirKey = getTabStateDataDirKey(dataDir);
+  const sourceMap = tabStateByDataDir.get(dirKey);
+  if (!sourceMap) {
+    return { geminiTabs: [], pendingQuestions: [] };
+  }
+  const geminiTabs = [];
+  for (const srcTabs of sourceMap.values()) {
+    for (const tab of srcTabs.values()) {
+      geminiTabs.push(tab);
+    }
+  }
+  const pendingQuestions = geminiTabs.filter(
+    (tab) => Boolean(tab.pendingQuestion) || tab.status === 'waiting_question',
+  );
+  return { geminiTabs, pendingQuestions };
+}
+
+function updateBridgeTabState(dataDir, { source, clientInstanceId = '', tabs }) {
+  const dirKey = getTabStateDataDirKey(dataDir);
+  let sourceMap = tabStateByDataDir.get(dirKey);
+  if (!sourceMap) {
+    while (tabStateByDataDir.size >= MAX_TAB_STATE_DATA_DIRS) {
+      const oldest = tabStateByDataDir.keys().next().value;
+      if (oldest === undefined) break;
+      tabStateByDataDir.delete(oldest);
+    }
+    sourceMap = new Map();
+    tabStateByDataDir.set(dirKey, sourceMap);
+  } else {
+    // Refresh LRU order
+    tabStateByDataDir.delete(dirKey);
+    tabStateByDataDir.set(dirKey, sourceMap);
+  }
+
+  const prevTabs = sourceMap.get(source) || new Map();
+  const nextTabs = new Map();
+  const nowIso = new Date().toISOString();
+  const boundedInput = Array.isArray(tabs) ? tabs.slice(0, MAX_TABS_PER_SOURCE) : [];
+
+  for (let i = 0; i < boundedInput.length; i++) {
+    const entry = normalizeBridgeTabEntry(boundedInput[i], source, nowIso);
+    if (!entry) continue;
+    const key = entry.label || entry.url || `idx:${i}`;
+    nextTabs.set(key, entry);
+  }
+
+  const changes = [];
+  for (const [key, next] of nextTabs.entries()) {
+    const prev = prevTabs.get(key) || null;
+    const prevHibernated = prev ? Boolean(prev.hibernated) : false;
+    const nextHibernated = Boolean(next.hibernated);
+    const hibernatedChanged = prevHibernated !== nextHibernated;
+
+    const prevTurnHash = prev?.pendingQuestion?.turnHash || null;
+    const nextTurnHash = next.pendingQuestion?.turnHash || null;
+    const prevHasQ = Boolean(prev?.pendingQuestion || prev?.status === 'waiting_question');
+    const nextHasQ = Boolean(next.pendingQuestion || next.status === 'waiting_question');
+    const prevQText = prev?.pendingQuestion?.questionText || '';
+    const nextQText = next.pendingQuestion?.questionText || '';
+    const questionChanged =
+      prevTurnHash !== nextTurnHash || prevHasQ !== nextHasQ || prevQText !== nextQText;
+
+    if (hibernatedChanged || questionChanged) {
+      changes.push({
+        key,
+        tab: next,
+        hibernatedChanged,
+        questionChanged,
+        removed: false,
+      });
+    }
+  }
+
+  for (const [key, prev] of prevTabs.entries()) {
+    if (nextTabs.has(key)) continue;
+    const hadHibernation = Boolean(prev.hibernated);
+    const hadQuestion = Boolean(prev.pendingQuestion || prev.status === 'waiting_question');
+    if (hadHibernation || hadQuestion) {
+      changes.push({
+        key,
+        tab: {
+          ...prev,
+          hibernated: false,
+          pendingQuestion: null,
+          status: 'closed',
+          updatedAt: nowIso,
+        },
+        hibernatedChanged: hadHibernation,
+        questionChanged: hadQuestion,
+        removed: true,
+      });
+    }
+  }
+
+  sourceMap.set(source, nextTabs);
+  recordActiveBridgeClient(dataDir, { source, clientInstanceId, tabCount: nextTabs.size });
+  const snapshot = getBridgeTabSnapshot(dataDir);
+  const coordination = getBridgeCoordinationSnapshot(dataDir);
+  return {
+    ...snapshot,
+    coordination,
+    tabCount: nextTabs.size,
+    changes,
+  };
 }
 
 function buildFallbackReposInfo(allowedRepos) {
@@ -518,6 +911,67 @@ export function summarizeDiffStat(diffStat) {
     return `${files} ${files === 1 ? 'file' : 'files'}, +${ins} / -${del}`;
   }
   return '';
+}
+
+export function computeCycleProgress(cycle, latestRound = null) {
+  const status = String(cycle?.status || '').trim();
+  const round =
+    latestRound ??
+    (Array.isArray(cycle?.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null);
+  const inferFromSteps = (steps) => {
+    const list = Array.isArray(steps) ? steps : [];
+    if (list.length === 0) return 20;
+    let pct = 25;
+    for (const rawStep of list) {
+      const step = String(rawStep || '');
+      if (/\/analise|\banalise\b|ponytail|review|verify|av_check|av_run/i.test(step)) {
+        pct = Math.max(pct, 82);
+      } else if (
+        /build_and_test|cargo\s+test|node\s+[^\n]*--test|npm\s+test|pytest|ctest|\btest\b|run_command/i.test(step)
+      ) {
+        pct = Math.max(pct, 70);
+      } else if (
+        /edit_file|write_file|write_to_file|multi_edit|replace_file_content|create_file|apply_patch|\bedit\b|\bwrite\b/i.test(
+          step,
+        )
+      ) {
+        pct = Math.max(pct, 50);
+      } else if (/read_file|view_file|grep|search|list_dir|started|init|calling/i.test(step)) {
+        pct = Math.max(pct, 25);
+      }
+    }
+    return Math.min(88, pct);
+  };
+
+  switch (status) {
+    case 'planned':
+      return { progressPct: 10, stageLabel: 'Planejado' };
+    case 'executing':
+      return { progressPct: inferFromSteps(round?.liveSteps), stageLabel: 'Executando' };
+    case 'awaiting_review':
+      return { progressPct: 90, stageLabel: 'Aguardando revisão' };
+    case 'changes_requested':
+      return { progressPct: 60, stageLabel: 'Ajustes solicitados' };
+    case 'paused': {
+      let pct = 10;
+      if (round) {
+        if (round.review?.verdict === 'changes_requested') pct = 60;
+        else if (round.status === 'completed') pct = 90;
+        else pct = Math.max(20, inferFromSteps(round.liveSteps));
+      }
+      return { progressPct: pct, stageLabel: 'Pausado' };
+    }
+    case 'approved':
+      return { progressPct: 100, stageLabel: 'Aprovado' };
+    case 'failed':
+      return { progressPct: null, stageLabel: 'Falhou' };
+    case 'stopped':
+      return { progressPct: null, stageLabel: 'Parado' };
+    case 'superseded':
+      return { progressPct: null, stageLabel: 'Substituído' };
+    default:
+      return { progressPct: null, stageLabel: status || 'Desconhecido' };
+  }
 }
 
 function extractRoundCombinedTokens(latestRound) {
@@ -2072,6 +2526,8 @@ export async function handleBridgeRequest(
     config,
     store,
     executor,
+    driveService = null,
+    nb3Service = null,
     readBody,
     sendJson,
     listReposFn,
@@ -2089,6 +2545,30 @@ export async function handleBridgeRequest(
   if (!access.ok) {
     return sendJson(res, access.status, { ok: false, code: access.code, message: access.message });
   }
+
+  let fallbackDriveService = null;
+  const getDrive = () => {
+    if (driveService) return driveService;
+    if (!fallbackDriveService) {
+      fallbackDriveService = createDriveService({
+        dataDir: store.dataDir,
+        config,
+        detectDriveCandidatesFn: detectDriveFn || detectDriveCandidatesAsync,
+        onEvent: bridgeEvents ? (type, data) => bridgeEvents.emit(type, data) : null,
+      });
+    }
+    return fallbackDriveService;
+  };
+  const cleanupFallbackDrive = () => {
+    if (fallbackDriveService) {
+      try {
+        fallbackDriveService.shutdown();
+      } catch {
+        // ignore
+      }
+      fallbackDriveService = null;
+    }
+  };
 
   if (access.isPreflight) {
     res.writeHead(204, {
@@ -2142,6 +2622,15 @@ export async function handleBridgeRequest(
       return raw && typeof raw === 'object' ? { ...fallback, ...raw } : fallback;
     } catch {
       return fallback;
+    }
+  };
+
+  const readNb3Status = () => {
+    if (!nb3Service || typeof nb3Service.getStatus !== 'function') return null;
+    try {
+      return nb3Service.getStatus();
+    } catch {
+      return null;
     }
   };
 
@@ -2209,6 +2698,7 @@ export async function handleBridgeRequest(
 
     store.reloadIfChanged();
     const activeCyclesCount = store.listCycles(30).filter((c) => !TERMINAL_STATUSES.has(c.status)).length;
+    const tabSnapshot = getBridgeTabSnapshot(store.dataDir);
     const helloPayload = {
       bridgeVersion: BRIDGE_VERSION,
       now: new Date().toISOString(),
@@ -2216,6 +2706,11 @@ export async function handleBridgeRequest(
       lsConnected: executor.hasConversationService(),
       mcpTelemetry: readMcpTelemetry(),
       publicTunnel: readPublicTunnelTelemetry(),
+      driveStatus: driveService ? driveService.getStatusSummary() : null,
+      nb3Status: readNb3Status(),
+      geminiTabs: tabSnapshot.geminiTabs,
+      pendingQuestions: tabSnapshot.pendingQuestions,
+      coordination: getBridgeCoordinationSnapshot(store.dataDir),
       latestEventSeq: bridgeEvents.latestSeq,
     };
 
@@ -2231,6 +2726,7 @@ export async function handleBridgeRequest(
 
   if (req.method === 'GET' && pathname === '/bridge/status') {
     store.reloadIfChanged();
+    store.reconcileSupersededCycles?.({ excludeCycleIds: executor?.activeRuns });
     const isLight =
       searchParams?.get('light') === '1' ||
       String(req.url || '').includes('light=1');
@@ -2259,6 +2755,7 @@ export async function handleBridgeRequest(
       .filter((c) => !TERMINAL_STATUSES.has(c.status))
       .map((c) => {
         const latestRound = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
+        const { progressPct, stageLabel } = computeCycleProgress(c, latestRound);
         return {
           id: c.id,
           title: c.title,
@@ -2274,6 +2771,8 @@ export async function handleBridgeRequest(
           conversationIds: Array.isArray(c.conversationIds) ? c.conversationIds.slice(-6) : [],
           antigravityRunning: Boolean(executor?.activeRuns?.has?.(c.id) || c.status === 'executing'),
           latestStep: latestRound?.liveSteps?.at(-1) || null,
+          progressPct,
+          stageLabel,
           verificationPassed: latestRound?.verification?.passed ?? null,
           testsAfterLastEdit: latestRound?.verification?.testsAfterLastEdit ?? null,
           diffStatShort: summarizeDiffStat(latestRound?.diffStat),
@@ -2290,6 +2789,7 @@ export async function handleBridgeRequest(
       seenIds.add(c.id);
       cycleById.set(c.id, c);
       const latestRound = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
+      const { progressPct, stageLabel } = computeCycleProgress(c, latestRound);
       merged.push({
         id: c.id,
         title: c.title,
@@ -2303,6 +2803,9 @@ export async function handleBridgeRequest(
         conversationId: c.conversationId || latestRound?.conversationId || null,
         conversationIds: Array.isArray(c.conversationIds) ? c.conversationIds.slice(-6) : [],
         verdict: latestRound?.review?.verdict || null,
+        progressPct,
+        stageLabel,
+        ...(c.supersededBy ? { supersededBy: c.supersededBy } : {}),
         verificationPassed: latestRound?.verification?.passed ?? null,
         diffStatShort: summarizeDiffStat(latestRound?.diffStat),
         durationMs: extractRoundDurationMs(latestRound),
@@ -2320,6 +2823,7 @@ export async function handleBridgeRequest(
       if (!e?.id || seenIds.has(e.id)) continue;
       if (e.status === 'failed' && e.reason === 'manual') continue;
       seenIds.add(e.id);
+      const { progressPct, stageLabel } = computeCycleProgress(e, null);
       merged.push({
         id: e.id,
         title: e.title,
@@ -2333,6 +2837,8 @@ export async function handleBridgeRequest(
         conversationId: e.conversationId || null,
         conversationIds: Array.isArray(e.conversationIds) ? e.conversationIds.slice(-6) : [],
         verdict: e.status === 'approved' ? 'approved' : null,
+        progressPct,
+        stageLabel,
         verificationPassed: e.status === 'approved' ? true : null,
         diffStatShort: '',
         durationMs: null,
@@ -2353,6 +2859,20 @@ export async function handleBridgeRequest(
     }
 
     const lsConnected = executor.hasConversationService();
+    let driveStatusSummary = null;
+    try {
+      const detectedRoot = Array.isArray(driveCandidates) && driveCandidates.length > 0 ? driveCandidates[0] : null;
+      if (driveService) {
+        driveStatusSummary = driveService.getStatusSummary({ detectedLocalDriveRoot: detectedRoot });
+      } else {
+        const tmpDrive = getDrive();
+        driveStatusSummary = tmpDrive.getStatusSummary({ detectedLocalDriveRoot: detectedRoot });
+        cleanupFallbackDrive();
+      }
+    } catch {
+      cleanupFallbackDrive();
+      driveStatusSummary = null;
+    }
     return respond(200, {
       ok: true,
       light: isLight,
@@ -2377,6 +2897,10 @@ export async function handleBridgeRequest(
       },
       mcpTelemetry: readMcpTelemetry(),
       publicTunnel: readPublicTunnelTelemetry(),
+      driveStatus: driveStatusSummary,
+      nb3Status: readNb3Status(),
+      ...getBridgeTabSnapshot(store.dataDir),
+      coordination: getBridgeCoordinationSnapshot(store.dataDir),
       latestEventSeq: bridgeEvents ? bridgeEvents.latestSeq : 0,
       recentEvents: isLight ? [] : bridgeEvents ? bridgeEvents.getRecent(25) : [],
       repos,
@@ -2505,16 +3029,252 @@ export async function handleBridgeRequest(
     return;
   }
 
-  if (req.method === 'GET' && pathname === '/bridge/config') {
-    return respond(200, { ok: true, config: sanitizeConfig(bridgeConfig) });
+  if (req.method === 'GET' && pathname === '/bridge/drive/status') {
+    try {
+      const status = await getDrive().getStatus();
+      return respond(200, { ok: true, ...status });
+    } catch (err) {
+      return respond(500, { ok: false, code: 'DRIVE_STATUS_FAILED', message: err?.message || String(err) });
+    } finally {
+      cleanupFallbackDrive();
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/drive/list') {
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+    const drivePath = String(queryParams.get('path') ?? queryParams.get('drive_path') ?? '').trim();
+    const query = String(queryParams.get('query') ?? '').trim();
+    const pageSize = queryParams.get('pageSize') ?? queryParams.get('page_size');
+    try {
+      const listed = await getDrive().listDriveFiles({ drivePath, query, pageSize });
+      return respond(200, listed);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      const status = /not connected|not authenticated/i.test(msg) ? 409 : /invalid/i.test(msg) ? 400 : 500;
+      return respond(status, { ok: false, code: 'DRIVE_LIST_FAILED', message: msg });
+    } finally {
+      cleanupFallbackDrive();
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/colab/jobs') {
+    try {
+      const jobs = getDrive().listColabJobs();
+      return respond(200, { ok: true, count: jobs.length, jobs });
+    } finally {
+      cleanupFallbackDrive();
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/mcp-health') {
+    const mcp = readMcpTelemetry();
+    const lastMs = mcp.lastMcpActivityAt ? Date.parse(mcp.lastMcpActivityAt) : NaN;
+    const warmAgeSecs =
+      mcp.warmAgeSecs !== undefined
+        ? mcp.warmAgeSecs
+        : Number.isFinite(lastMs)
+          ? Math.max(0, Math.round((Date.now() - lastMs) / 1000))
+          : null;
+    return respond(200, {
+      ok: true,
+      connectorWarm: Boolean(mcp.connectorWarm),
+      lastMcpActivityAt: mcp.lastMcpActivityAt || null,
+      warmAgeSecs,
+      activeSseStreams: Number(mcp.activeSseStreams) || 0,
+      activeSessionCount: Number(mcp.activeSessionCount) || 0,
+      lastMcpToolName: mcp.lastMcpToolName || null,
+      lastMcpError: mcp.lastMcpError || null,
+      publicTunnel: readPublicTunnelTelemetry(),
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/context-snippet') {
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+    const rawRepo = String(queryParams.get('repo') ?? '').trim();
+    if (!rawRepo) {
+      return respond(400, { ok: false, code: 'INVALID_REPO', message: 'repo query parameter is required.' });
+    }
+    let allowedRepo;
+    try {
+      allowedRepo = resolveAllowedRepo(rawRepo, resolveLiveAllowedRepos(config));
+    } catch (err) {
+      const msg = err?.message || String(err);
+      const status = /not in allowedRepos/i.test(msg) ? 403 : 400;
+      return respond(status, { ok: false, code: 'REPO_NOT_ALLOWED', message: msg });
+    }
+
+    const rawMax = Number(queryParams.get('maxChars') ?? queryParams.get('max_chars') ?? 2500);
+    const maxChars = Number.isFinite(rawMax) ? Math.max(400, Math.min(6000, Math.floor(rawMax))) : 2500;
+    const repoName = path.basename(allowedRepo);
+    const brainSnippet = formatRepoBrainCompactSnippet(allowedRepo, {
+      dataDir: store.dataDir,
+      maxChars: Math.min(1200, Math.floor(maxChars * 0.5)),
+    });
+    const gitSnap = await getGitSnapshot(allowedRepo).catch(() => ({ isGit: false, branch: null, status: '', diffStat: '' }));
+    let recentCommits = [];
+    if (gitSnap?.isGit) {
+      try {
+        const { stdout } = await execFileAsync('git', ['log', '--oneline', '-n', '6'], {
+          cwd: allowedRepo,
+          windowsHide: true,
+          timeout: 5000,
+        });
+        recentCommits = String(stdout || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(0, 6);
+      } catch {
+        recentCommits = [];
+      }
+    }
+    store.reloadIfChanged();
+    const repoKey = normCompare(allowedRepo);
+    const repoCycles = store
+      .listCycles(20)
+      .filter((c) => c?.repo && normCompare(c.repo) === repoKey && c.status !== 'superseded')
+      .slice(0, 3);
+
+    const sections = [`Repository: ${repoName} (${allowedRepo})`];
+    if (gitSnap?.isGit) {
+      const dirtyLines = String(gitSnap.status || '').split(/\r?\n/).filter(Boolean).length;
+      sections.push(`Git: branch=${gitSnap.branch || 'detached'}, dirtyFiles=${dirtyLines}${gitSnap.diffStat ? ` (${summarizeDiffStat(gitSnap.diffStat) || 'changes present'})` : ''}`);
+    }
+    if (recentCommits.length > 0) {
+      sections.push(`Recent Commits:\n${recentCommits.map((c) => `- ${c}`).join('\n')}`);
+    }
+    if (repoCycles.length > 0) {
+      sections.push(
+        `Recent Cycles:\n${repoCycles.map((c) => `- ${c.id} [${c.status}] R${c.iteration}/${c.maxIterations}: ${c.title}`).join('\n')}`,
+      );
+    }
+    if (brainSnippet) {
+      sections.push(`Repo Brain:\n${brainSnippet}`);
+    }
+    const snippet = redactSecrets(sections.join('\n\n')).slice(0, maxChars);
+    return respond(200, {
+      ok: true,
+      repoName,
+      repoPath: allowedRepo,
+      branch: gitSnap?.branch || null,
+      dirtyCount: String(gitSnap?.status || '').split(/\r?\n/).filter(Boolean).length,
+      snippet,
+      stats: {
+        chars: snippet.length,
+        maxChars,
+        cyclesIncluded: repoCycles.length,
+        commitsIncluded: recentCommits.length,
+      },
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/nb3/status') {
+    if (!nb3Service) {
+      return respond(503, { ok: false, code: 'NB3_SERVICE_UNAVAILABLE', message: 'NB3 queue service is unavailable.' });
+    }
+    try {
+      const status = await nb3Service.getStatus();
+      return respond(200, status && typeof status === 'object' ? { ok: true, ...status } : { ok: true, status });
+    } catch (err) {
+      return respond(500, { ok: false, code: 'NB3_STATUS_FAILED', message: err?.message || String(err) });
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/nb3/items') {
+    if (!nb3Service) {
+      return respond(503, { ok: false, code: 'NB3_SERVICE_UNAVAILABLE', message: 'NB3 queue service is unavailable.' });
+    }
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+    const batchId = String(queryParams.get('batchId') ?? queryParams.get('batch_id') ?? '').trim() || undefined;
+    const statusFilter = String(queryParams.get('status') ?? '').trim() || undefined;
+    const repo = String(queryParams.get('repo') ?? '').trim() || undefined;
+    const rawLimit = queryParams.get('limit');
+    const limit = rawLimit !== null && rawLimit !== '' && Number.isFinite(Number(rawLimit)) ? Number(rawLimit) : undefined;
+    try {
+      const result = await nb3Service.listItems({ batchId, status: statusFilter, repo, limit });
+      if (Array.isArray(result)) {
+        return respond(200, { ok: true, count: result.length, items: result });
+      }
+      if (result && typeof result === 'object') {
+        return respond(200, { ok: true, ...result });
+      }
+      return respond(200, { ok: true, count: 0, items: [] });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      const status = /invalid|must be/i.test(msg) ? 400 : 500;
+      return respond(status, { ok: false, code: 'NB3_ITEMS_FAILED', message: msg });
+    }
+  }
+
+  if (req.method === 'POST' && (pathname === '/bridge/nb3/enqueue' || pathname === '/bridge/nb3/control')) {
+    if (!nb3Service) {
+      return respond(503, { ok: false, code: 'NB3_SERVICE_UNAVAILABLE', message: 'NB3 queue service is unavailable.' });
+    }
+    const raw = await readBody(req);
+    let body = {};
+    if (raw && raw.trim()) {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return respond(400, { ok: false, code: 'INVALID_JSON', message: 'Invalid JSON request body.' });
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return respond(400, { ok: false, code: 'INVALID_JSON', message: 'Request body must be a JSON object.' });
+      }
+    }
+    try {
+      const result =
+        pathname === '/bridge/nb3/enqueue' ? await nb3Service.enqueue(body) : await nb3Service.control(body);
+      if (result && typeof result === 'object') {
+        if (result.ok === false) {
+          const msg = String(result.error || result.message || 'NB3 operation rejected.');
+          const status = result.statusCode || (/not found/i.test(msg) ? 404 : /confirm|lock|busy|cannot/i.test(msg) ? 409 : 400);
+          return respond(status, { code: result.code || 'NB3_OPERATION_FAILED', ...result, ok: false });
+        }
+        return respond(200, 'ok' in result ? result : { ok: true, ...result });
+      }
+      return respond(200, { ok: true, result });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      const code = err?.code || 'NB3_OPERATION_FAILED';
+      const status =
+        err?.statusCode ||
+        (/not found/i.test(msg)
+          ? 404
+          : /forbidden|blocked|traversal|symlink|sensitive|unc|outside|not in allowedRepos/i.test(msg)
+            ? 403
+            : /busy|lock|confirm|already|cannot|conflict|paused/i.test(msg)
+              ? 409
+              : /invalid|required|must be/i.test(msg)
+                ? 400
+                : 500);
+      return respond(status, { ok: false, code, message: msg });
+    }
   }
 
   if (
     req.method === 'POST' &&
-    (pathname === '/bridge/config' ||
-      pathname === '/bridge/git-pipeline' ||
-      pathname === '/bridge/drive-backup' ||
-      pathname === '/bridge/cycle-control')
+    (pathname === '/bridge/drive/config' ||
+      pathname === '/bridge/drive/auth-start' ||
+      pathname === '/bridge/drive/disconnect' ||
+      pathname === '/bridge/drive/upload' ||
+      pathname === '/bridge/drive/download' ||
+      pathname === '/bridge/colab/jobs')
   ) {
     const raw = await readBody(req);
     let body = {};
@@ -2527,6 +3287,360 @@ export async function handleBridgeRequest(
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return respond(400, { ok: false, code: 'INVALID_JSON', message: 'Request body must be a JSON object.' });
       }
+    }
+
+    const drive = getDrive();
+    try {
+      if (pathname === '/bridge/drive/config') {
+        const status = drive.configureDrive({
+          clientId: body.clientId ?? body.client_id,
+          clientSecret: body.clientSecret ?? body.client_secret,
+          clientJson: body.clientJson ?? body.client_json,
+          defaultFolder: body.defaultFolder ?? body.default_folder,
+          localDriveRoot: body.localDriveRoot ?? body.local_drive_root,
+          rcloneRemote: body.rcloneRemote ?? body.rclone_remote,
+          backend: body.backend,
+        });
+        return respond(200, { ok: true, driveStatus: status });
+      }
+
+      if (pathname === '/bridge/drive/auth-start') {
+        const flow = await drive.startDriveOAuthFlow({
+          timeoutMs: body.timeoutMs,
+        });
+        // Complete asynchronously; drive_auth SSE event notifies desktop/UI when connected or failed
+        flow.completionPromise.catch(() => {});
+        // Do NOT tear down fallbackDriveService here because callback server is active in background
+        fallbackDriveService = null;
+        return respond(200, {
+          ok: true,
+          authUrl: flow.authUrl,
+          expiresInSec: flow.expiresInSec,
+        });
+      }
+
+      if (pathname === '/bridge/drive/disconnect') {
+        const status = drive.disconnectDrive();
+        return respond(200, { ok: true, driveStatus: status });
+      }
+
+      if (pathname === '/bridge/drive/upload') {
+        const uploaded = await drive.uploadToDrive({
+          repo: body.repo,
+          localPath: body.localPath ?? body.local_path,
+          drivePath: body.drivePath ?? body.drive_path ?? '',
+          overwrite: body.overwrite !== false,
+        });
+        return respond(200, uploaded);
+      }
+
+      if (pathname === '/bridge/drive/download') {
+        const downloaded = await drive.downloadFromDrive({
+          repo: body.repo,
+          localPath: body.localPath ?? body.local_path,
+          fileId: body.fileId ?? body.file_id ?? '',
+          drivePath: body.drivePath ?? body.drive_path ?? '',
+        });
+        return respond(200, downloaded);
+      }
+
+      if (pathname === '/bridge/colab/jobs') {
+        const action = String(
+          body.action || (body.drivePath || body.drive_path || body.fileId || body.file_id ? 'watch' : 'list'),
+        )
+          .trim()
+          .toLowerCase();
+        if (action === 'list') {
+          const jobs = drive.listColabJobs();
+          return respond(200, { ok: true, count: jobs.length, jobs });
+        }
+        if (action === 'watch') {
+          const job = drive.watchColabJob({
+            repo: body.repo,
+            drivePath: body.drivePath ?? body.drive_path ?? '',
+            fileId: body.fileId ?? body.file_id ?? '',
+            localPath: body.localPath ?? body.local_path,
+            notebookUrl: body.notebookUrl ?? body.notebook_url ?? '',
+            cycleId: body.cycleId ?? body.cycle_id ?? '',
+            minModifiedAfter: body.minModifiedAfter ?? body.min_modified_after ?? null,
+            onlyNewer: Boolean(body.onlyNewer ?? body.only_newer),
+            autoDownload: body.autoDownload !== false,
+          });
+          // Keep watcher alive if fallback instance was used
+          fallbackDriveService = null;
+          return respond(200, { ok: true, job, jobs: drive.listColabJobs() });
+        }
+        if (action === 'cancel') {
+          const jobId = String(body.jobId ?? body.job_id ?? '').trim();
+          if (!jobId) {
+            return respond(400, { ok: false, code: 'INVALID_JOB_ID', message: 'jobId is required.' });
+          }
+          const job = drive.cancelColabJob(jobId);
+          return respond(200, { ok: true, job, jobs: drive.listColabJobs() });
+        }
+        if (action === 'poll') {
+          const polled = await drive.pollColabJobsOnce();
+          return respond(200, { ok: true, polled, jobs: drive.listColabJobs() });
+        }
+        return respond(400, {
+          ok: false,
+          code: 'INVALID_ACTION',
+          message: `Unknown colab jobs action: ${action}. Use watch, list, cancel, or poll.`,
+        });
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      const status = /not found/i.test(msg)
+        ? 404
+        : /forbidden|blocked|traversal|symlink|sensitive|unc|not in allowedRepos/i.test(msg)
+          ? 403
+          : /not connected|not authenticated|not configured/i.test(msg)
+            ? 409
+            : /invalid|required|must be/i.test(msg)
+              ? 400
+              : 500;
+      return respond(status, { ok: false, code: 'DRIVE_OPERATION_FAILED', message: msg });
+    } finally {
+      cleanupFallbackDrive();
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/config') {
+    return respond(200, { ok: true, config: sanitizeConfig(bridgeConfig) });
+  }
+
+  if (
+    req.method === 'POST' &&
+    (pathname === '/bridge/config' ||
+      pathname === '/bridge/git-pipeline' ||
+      pathname === '/bridge/drive-backup' ||
+      pathname === '/bridge/cycle-control' ||
+      pathname === '/bridge/tab-state' ||
+      pathname === '/bridge/dispatch-lease' ||
+      pathname === '/bridge/handoff-pack')
+  ) {
+    const raw = await readBody(req);
+    let body = {};
+    if (raw && raw.trim()) {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return respond(400, { ok: false, code: 'INVALID_JSON', message: 'Invalid JSON request body.' });
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return respond(400, { ok: false, code: 'INVALID_JSON', message: 'Request body must be a JSON object.' });
+      }
+    }
+
+    if (pathname === '/bridge/dispatch-lease') {
+      const key = String(body.key || '').trim().slice(0, 200);
+      if (!key) {
+        return respond(400, { ok: false, code: 'INVALID_LEASE_KEY', message: 'key is required.' });
+      }
+      const rawSource = String(
+        body.source || (access.client === 'agy-chrome-ext' ? 'extension' : access.client === 'agy-tauri-app' ? 'desktop' : ''),
+      )
+        .trim()
+        .toLowerCase();
+      if (rawSource !== 'desktop' && rawSource !== 'extension') {
+        return respond(400, {
+          ok: false,
+          code: 'INVALID_LEASE_SOURCE',
+          message: 'source must be "desktop" or "extension".',
+        });
+      }
+      const leaseRes = acquireDispatchLease(store.dataDir, {
+        key,
+        source: rawSource,
+        clientInstanceId: body.clientInstanceId ?? body.client_instance_id ?? '',
+        chatId: body.chatId ?? body.chat_id ?? '',
+        cycleId: body.cycleId ?? body.cycle_id ?? '',
+        reason: body.reason ?? '',
+        ttlSec: body.ttlSec ?? body.ttl_sec ?? 45,
+        store,
+      });
+      return respond(200, leaseRes);
+    }
+
+    if (pathname === '/bridge/handoff-pack') {
+      store.reloadIfChanged();
+      const targetCycleId = String(body.cycleId ?? body.cycle_id ?? '').trim();
+      const linkedCycle = targetCycleId ? store.getCycle(targetCycleId, { fresh: false }) : null;
+      const rawRepo = String(body.repo || linkedCycle?.repo || linkedCycle?.repoName || '').trim();
+      if (!rawRepo) {
+        return respond(400, { ok: false, code: 'INVALID_REPO', message: 'repo (or valid cycleId) is required.' });
+      }
+      let allowedRepo;
+      try {
+        allowedRepo = resolveAllowedRepo(rawRepo, resolveLiveAllowedRepos(config));
+      } catch (err) {
+        const msg = err?.message || String(err);
+        const status = /not in allowedRepos/i.test(msg) ? 403 : 400;
+        return respond(status, { ok: false, code: 'REPO_NOT_ALLOWED', message: msg });
+      }
+
+      const rawMax = Number(body.maxChars ?? body.max_chars ?? 4200);
+      const maxChars = Number.isFinite(rawMax) ? Math.max(800, Math.min(12000, Math.floor(rawMax))) : 4200;
+      const repoName = path.basename(allowedRepo);
+      const repoKey = normCompare(allowedRepo);
+      const gitSnap = await getGitSnapshot(allowedRepo).catch(() => ({ isGit: false, branch: null, status: '', diffStat: '' }));
+      let recentCommits = [];
+      if (gitSnap?.isGit) {
+        try {
+          const { stdout } = await execFileAsync('git', ['log', '--oneline', '-n', '6'], {
+            cwd: allowedRepo,
+            windowsHide: true,
+            timeout: 5000,
+          });
+          recentCommits = String(stdout || '')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(0, 6);
+        } catch {
+          recentCommits = [];
+        }
+      }
+
+      const repoCycles = store
+        .listCycles(20)
+        .filter((c) => c?.repo && normCompare(c.repo) === repoKey && c.status !== 'superseded')
+        .slice(0, 3);
+      if (linkedCycle && !repoCycles.some((c) => c.id === linkedCycle.id)) {
+        repoCycles.unshift(linkedCycle);
+        if (repoCycles.length > 3) repoCycles.length = 3;
+      }
+
+      const brainSnippet = formatRepoBrainCompactSnippet(allowedRepo, {
+        dataDir: store.dataDir,
+        maxChars: Math.min(1400, Math.floor(maxChars * 0.35)),
+      });
+
+      const compressTurnText = (text) => {
+        const cleaned = String(text || '').replace(/```[\s\S]*?```/g, (block) => {
+          const lineCount = block.split(/\r?\n/).length;
+          return lineCount > 20 ? '[code block omitted]' : block;
+        });
+        return redactSecrets(cleaned.replace(/\s+/g, ' ').trim()).slice(0, 600);
+      };
+      const rawTurns = Array.isArray(body.recentTurns ?? body.recent_turns)
+        ? (body.recentTurns ?? body.recent_turns)
+        : [];
+      const compactTurns = rawTurns
+        .slice(-4)
+        .map((t) => {
+          if (!t || typeof t !== 'object') return null;
+          const role = String(t.role || 'assistant').trim().toLowerCase() === 'user' ? 'User' : 'Gemini';
+          const text = compressTurnText(t.text ?? t.content ?? '');
+          return text ? `- ${role}: ${text}` : null;
+        })
+        .filter(Boolean);
+
+      const parts = [
+        `@Agy Gemini Orchestrator Continuidade em novo chat para o repositório "${repoName}" (${allowedRepo}).`,
+      ];
+      if (gitSnap?.isGit) {
+        const dirtyCount = String(gitSnap.status || '').split(/\r?\n/).filter(Boolean).length;
+        parts.push(
+          `Git atual: branch=${gitSnap.branch || 'detached'}, arquivos alterados=${dirtyCount}${gitSnap.diffStat ? ` (${summarizeDiffStat(gitSnap.diffStat) || 'diff ativo'})` : ''}.`,
+        );
+      }
+      if (recentCommits.length > 0) {
+        parts.push(`Commits recentes:\n${recentCommits.map((c) => `- ${c}`).join('\n')}`);
+      }
+      if (repoCycles.length > 0) {
+        parts.push(
+          `Ciclos recentes/ativos:\n${repoCycles
+            .map((c) => `- ${c.id} [${c.status}] R${c.iteration}/${c.maxIterations} · ${c.title}`)
+            .join('\n')}`,
+        );
+      }
+      if (brainSnippet) {
+        parts.push(`Repo Brain:\n${brainSnippet}`);
+      }
+      if (compactTurns.length > 0) {
+        parts.push(`Resumo da conversa anterior:\n${compactTurns.join('\n')}`);
+      }
+      parts.push(
+        `Próximo passo: use list_cycles / poll_cycle(cycle_id="...", wait_seconds=0) se houver ciclo ativo e continue o trabalho mantendo todas as invariantes acima.`,
+      );
+
+      let prompt = redactSecrets(parts.join('\n\n'));
+      if (prompt.length > maxChars) {
+        prompt = prompt.slice(0, Math.max(0, maxChars - 18)).trimEnd() + '\n... [truncated]';
+      }
+
+      return respond(200, {
+        ok: true,
+        prompt,
+        stats: {
+          chars: prompt.length,
+          includedCycles: repoCycles.length,
+          includedTurns: compactTurns.length,
+          repoName,
+          branch: gitSnap?.branch || null,
+        },
+      });
+    }
+
+    if (pathname === '/bridge/tab-state') {
+      const rawSource = String(
+        body.source || (access.client === 'agy-chrome-ext' ? 'extension' : access.client === 'agy-tauri-app' ? 'desktop' : ''),
+      )
+        .trim()
+        .toLowerCase();
+      if (rawSource !== 'desktop' && rawSource !== 'extension') {
+        return respond(400, {
+          ok: false,
+          code: 'INVALID_TAB_SOURCE',
+          message: 'source must be "desktop" or "extension".',
+        });
+      }
+      if (!Array.isArray(body.tabs)) {
+        return respond(400, {
+          ok: false,
+          code: 'INVALID_TABS_PAYLOAD',
+          message: 'tabs must be an array.',
+        });
+      }
+      const clientInstanceId = String(body.clientInstanceId ?? body.client_instance_id ?? '').trim();
+      const updated = updateBridgeTabState(store.dataDir, {
+        source: rawSource,
+        clientInstanceId,
+        tabs: body.tabs,
+      });
+      if (bridgeEvents && updated.changes.length > 0) {
+        for (const ch of updated.changes) {
+          bridgeEvents.emit('gemini_tab_updated', {
+            source: rawSource,
+            label: ch.tab.label,
+            chatId: ch.tab.chatId,
+            title: ch.tab.title,
+            url: ch.tab.url,
+            status: ch.tab.status,
+            hibernated: ch.tab.hibernated,
+            boundRepo: ch.tab.boundRepo,
+            pendingQuestion: ch.tab.pendingQuestion,
+            mentionedCycleIds: ch.tab.mentionedCycleIds,
+            hibernatedChanged: ch.hibernatedChanged,
+            questionChanged: ch.questionChanged,
+            removed: ch.removed,
+            tab: ch.tab,
+            geminiTabsCount: updated.geminiTabs.length,
+            pendingQuestionsCount: updated.pendingQuestions.length,
+            updatedAt: ch.tab.updatedAt,
+          });
+        }
+      }
+      return respond(200, {
+        ok: true,
+        source: rawSource,
+        tabCount: updated.tabCount,
+        emittedCount: updated.changes.length,
+        geminiTabs: updated.geminiTabs,
+        pendingQuestions: updated.pendingQuestions,
+        coordination: updated.coordination,
+      });
     }
 
     if (pathname === '/bridge/config') {
@@ -2550,11 +3664,11 @@ export async function handleBridgeRequest(
       if (!cycleId) {
         return respond(400, { ok: false, code: 'INVALID_CYCLE_ID', message: 'cycleId is required.' });
       }
-      if (!['pause', 'resume', 'stop'].includes(action)) {
+      if (!['pause', 'resume', 'stop', 'continue'].includes(action)) {
         return respond(400, {
           ok: false,
           code: 'INVALID_ACTION',
-          message: 'action must be one of: pause, resume, stop.',
+          message: 'action must be one of: pause, resume, stop, continue.',
         });
       }
       const ctrl = executor.applyControl(cycleId, action);
@@ -2564,6 +3678,7 @@ export async function handleBridgeRequest(
           ok: false,
           code: 'CYCLE_CONTROL_FAILED',
           message: ctrl?.error || 'Control action failed.',
+          ...(ctrl?.status ? { status: ctrl.status } : {}),
         });
       }
       const cycle = store.getCycle(cycleId);
@@ -2643,6 +3758,23 @@ export async function handleBridgeRequest(
       '/bridge/cycle-control',
       '/bridge/cycle-diff',
       '/bridge/cycle-artifact',
+      '/bridge/tab-state',
+      '/bridge/drive/status',
+      '/bridge/drive/config',
+      '/bridge/drive/auth-start',
+      '/bridge/drive/disconnect',
+      '/bridge/drive/list',
+      '/bridge/drive/upload',
+      '/bridge/drive/download',
+      '/bridge/colab/jobs',
+      '/bridge/nb3/status',
+      '/bridge/nb3/items',
+      '/bridge/nb3/enqueue',
+      '/bridge/nb3/control',
+      '/bridge/mcp-health',
+      '/bridge/dispatch-lease',
+      '/bridge/context-snippet',
+      '/bridge/handoff-pack',
     ]);
     if (knownRoutes.has(pathname)) {
       return respond(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed for ${pathname}.` });

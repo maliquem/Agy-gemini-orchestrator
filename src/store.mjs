@@ -8,7 +8,8 @@ const MAX_CYCLES = 30;
 const MAX_CLEANED_HISTORY = 25;
 const MAX_LIVE_STEPS = 14;
 const LIVE_STEP_FLUSH_MS = 400;
-export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed']);
+export const TERMINAL_STATUSES = new Set(['approved', 'stopped', 'failed', 'superseded']);
+const IDLE_SUPERSEDABLE_STATUSES = new Set(['awaiting_review', 'planned', 'paused', 'changes_requested']);
 
 function normalizeRepoKey(repoPath) {
   const raw = String(repoPath || '').trim();
@@ -160,6 +161,7 @@ export class OrchestratorStore {
     ensureDir(this.cyclesDir);
     ensureDir(this.controlsDir);
     this.state = this._loadState();
+    this.reconcileSupersededCycles({ persist: true });
   }
 
   addEventListener(fn) {
@@ -198,6 +200,7 @@ export class OrchestratorStore {
       executorModel: cycle.executorModel,
       conversationId: cycle.conversationId || latestRound?.conversationId || null,
       action,
+      ...(cycle?.supersededBy ? { supersededBy: cycle.supersededBy } : {}),
       verificationPassed: latestRound?.verification?.passed ?? null,
       analiseVerdict: latestRound?.analise?.verdict || null,
       updatedAt: cycle.updatedAt,
@@ -735,7 +738,7 @@ export class OrchestratorStore {
       if (normPolicy === 'immediate') {
         if (c.status === 'approved' || (Boolean(approvedCycleId) && c.id === approvedCycleId)) {
           shouldRemove = true;
-        } else if (c.status === 'failed' || c.status === 'stopped') {
+        } else if (c.status === 'failed' || c.status === 'stopped' || c.status === 'superseded') {
           const ts = Date.parse(c.updatedAt || c.createdAt || '');
           const repoKey = normalizeRepoKey(c.repo);
           const nameKey = String(c.repoName || (c.repo ? path.basename(path.resolve(c.repo)) : '')).trim().toLowerCase();
@@ -857,6 +860,7 @@ export class OrchestratorStore {
       updatedAt: now,
     };
     this.state.cycles.unshift(cycle);
+    this.supersedeIdleRepoCycles(cycle, { nowIso: now, persist: false });
     this._persist();
     this._writeCycleMarkdown(cycle);
     appendToolkitActivity({
@@ -965,7 +969,97 @@ export class OrchestratorStore {
     this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'conversation_bound'));
   }
 
-  reconcileOrphanedCycles(reason = 'Server restarted while round was executing.') {
+  supersedeIdleRepoCycles(targetCycle, { excludeCycleIds = null, nowIso = new Date().toISOString(), persist = true } = {}) {
+    const repoKey = normalizeRepoKey(targetCycle?.repo);
+    if (!repoKey || !Array.isArray(this.state?.cycles)) return [];
+    const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
+    const superseded = [];
+    for (const c of this.state.cycles) {
+      if (!c || c.id === targetCycle.id) continue;
+      if (normalizeRepoKey(c.repo) !== repoKey) continue;
+      if (!IDLE_SUPERSEDABLE_STATUSES.has(c.status)) continue;
+      if (excluded && excluded.has(c.id)) continue;
+      c.status = 'superseded';
+      c.supersededBy = targetCycle.id;
+      c.supersededAt = nowIso;
+      c.updatedAt = nowIso;
+      this._writeCycleMarkdown(c);
+      superseded.push(c);
+    }
+    if (superseded.length > 0) {
+      if (persist) this._persist();
+      appendToolkitActivity({
+        action: 'carbon_superseded',
+        status: 'info',
+        title: `Superseded ${superseded.length} idle cycle(s) · ${targetCycle.repoName || path.basename(repoKey)}`,
+        detail: `${superseded.map((x) => x.id).join(', ')} -> ${targetCycle.id}`,
+        meta: { supersededBy: targetCycle.id, cycleIds: superseded.map((x) => x.id) },
+      });
+      for (const c of superseded) {
+        this._emitEvent('cycle_updated', this._buildCycleEventPayload(c, 'superseded'));
+      }
+    }
+    return superseded;
+  }
+
+  reconcileSupersededCycles({ excludeCycleIds = null, persist = true } = {}) {
+    if (!Array.isArray(this.state?.cycles) || this.state.cycles.length < 2) return [];
+    const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
+    const byRepo = new Map();
+    for (let idx = 0; idx < this.state.cycles.length; idx++) {
+      const c = this.state.cycles[idx];
+      if (!c || TERMINAL_STATUSES.has(c.status)) continue;
+      const repoKey = normalizeRepoKey(c.repo);
+      if (!repoKey) continue;
+      let list = byRepo.get(repoKey);
+      if (!list) {
+        list = [];
+        byRepo.set(repoKey, list);
+      }
+      list.push({ cycle: c, idx });
+    }
+
+    const nowIso = new Date().toISOString();
+    const superseded = [];
+    for (const entries of byRepo.values()) {
+      if (entries.length < 2) continue;
+      entries.sort((a, b) => {
+        const ta = Date.parse(a.cycle.createdAt || a.cycle.updatedAt || '') || 0;
+        const tb = Date.parse(b.cycle.createdAt || b.cycle.updatedAt || '') || 0;
+        if (tb !== ta) return tb - ta;
+        return a.idx - b.idx;
+      });
+      const newest = entries[0].cycle;
+      for (let i = 1; i < entries.length; i++) {
+        const older = entries[i].cycle;
+        if (!IDLE_SUPERSEDABLE_STATUSES.has(older.status)) continue;
+        if (excluded && excluded.has(older.id)) continue;
+        older.status = 'superseded';
+        older.supersededBy = newest.id;
+        older.supersededAt = nowIso;
+        older.updatedAt = nowIso;
+        this._writeCycleMarkdown(older);
+        superseded.push(older);
+      }
+    }
+
+    if (superseded.length > 0) {
+      if (persist) this._persist();
+      appendToolkitActivity({
+        action: 'carbon_superseded',
+        status: 'info',
+        title: `Reconciled ${superseded.length} duplicate idle cycle(s)`,
+        detail: superseded.map((x) => `${x.id}->${x.supersededBy}`).join(', '),
+        meta: { count: superseded.length, cycleIds: superseded.map((x) => x.id) },
+      });
+      for (const c of superseded) {
+        this._emitEvent('cycle_updated', this._buildCycleEventPayload(c, 'superseded'));
+      }
+    }
+    return superseded;
+  }
+
+  reconcileOrphanedCycles(reason = 'Server restarted while round was executing.', { excludeCycleIds = null } = {}) {
     const now = new Date().toISOString();
     const cleanReason = redactSecrets(String(reason || 'Server restarted while round was executing.'));
     const reconciled = [];
@@ -1016,7 +1110,12 @@ export class OrchestratorStore {
         this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'reconciled'));
       }
     }
+    this.reconcileSupersededCycles({ excludeCycleIds, persist: true });
     return reconciled;
+  }
+
+  reconcileOrphans(reason = 'Server restarted while round was executing.', opts = {}) {
+    return this.reconcileOrphanedCycles(reason, opts);
   }
 
   reconcileInterruptedCycles(reason = 'Server restarted while round was executing.') {

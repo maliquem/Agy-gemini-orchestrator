@@ -1230,6 +1230,37 @@ export function loadConfig(overrides = {}) {
       ? Math.floor(parsedBridgeHeartbeat)
       : 15_000,
   );
+  const rawNb3Concurrency =
+    overrides.nb3Concurrency ??
+    process.env.AGY_NB3_CONCURRENCY ??
+    fileCfg.nb3Concurrency ??
+    4;
+  const parsedNb3Concurrency = Number(rawNb3Concurrency);
+  const nb3Concurrency = Math.max(
+    1,
+    Math.min(8, Number.isFinite(parsedNb3Concurrency) ? Math.trunc(parsedNb3Concurrency) : 4),
+  );
+  const rawNb3Reserve =
+    overrides.nb3WeeklyReservePct ??
+    process.env.AGY_NB3_WEEKLY_RESERVE_PCT ??
+    fileCfg.nb3WeeklyReservePct ??
+    10;
+  const parsedNb3Reserve = Number(rawNb3Reserve);
+  const nb3WeeklyReservePct = Math.max(
+    0,
+    Math.min(50, Number.isFinite(parsedNb3Reserve) ? Math.trunc(parsedNb3Reserve) : 10),
+  );
+  const nb3LegacyDir = String(
+    overrides.nb3LegacyDir ??
+      process.env.AGY_NB3_LEGACY_DIR ??
+      fileCfg.nb3LegacyDir ??
+      'C:\\src\\Arte 2D para upscale\\_gemini',
+  ).trim();
+  const nb3AutoWake =
+    parseBoolOption(overrides.nb3AutoWake) ??
+    parseBoolOption(process.env.AGY_NB3_AUTO_WAKE) ??
+    parseBoolOption(fileCfg.nb3AutoWake) ??
+    true;
   const projectMap = overrides.projectMap || null;
 
   if (noAuth && (publicUrl || (host !== '127.0.0.1' && host !== 'localhost'))) {
@@ -1293,6 +1324,10 @@ export function loadConfig(overrides = {}) {
     allowRemoteBridge,
     remoteBridgeToken,
     bridgeHeartbeatMs,
+    nb3Concurrency,
+    nb3WeeklyReservePct,
+    nb3LegacyDir,
+    nb3AutoWake,
     projectMap,
   };
 }

@@ -31,12 +31,14 @@
     mutationTimer: null,
     quiescenceTimer: null,
     lastObservedText: '',
+    lastObservedBaseText: '',
     lastObservedRawTextContent: '',
     lastObservedChangedAt: 0,
     lastSettledHash: '',
     pendingForceRecheck: false,
     pendingMentionBody: '',
     lastDisconnectSignature: '',
+    lastPendingQuestion: null,
     toastText: '',
     toastTimer: null,
   };
@@ -120,7 +122,9 @@
     shadowRoot = null;
     state.pendingForceRecheck = false;
     state.pendingMentionBody = '';
+    state.lastObservedBaseText = '';
     state.lastObservedRawTextContent = '';
+    state.lastPendingQuestion = null;
     if (globalThis.__AGY_CARBON_BRIDGE_TEARDOWN__ === teardown) {
       delete globalThis.__AGY_CARBON_BRIDGE_TEARDOWN__;
     }
@@ -143,9 +147,11 @@
     state.pendingForceRecheck = false;
     state.pendingMentionBody = '';
     state.lastObservedText = '';
+    state.lastObservedBaseText = '';
     state.lastObservedRawTextContent = '';
     state.lastObservedChangedAt = 0;
     state.lastDisconnectSignature = '';
+    state.lastPendingQuestion = null;
     state.tabRuntime = null;
     return true;
   }
@@ -305,12 +311,28 @@
         // ignore invalid custom selector
       }
     }
-    return Logic.detectDisconnectSignal({
+    const baseSignal = Logic.detectDisconnectSignal({
       snackbarText,
       alertText: snackbarText,
       retryButtonLabel,
       lastTurnErrorText: '',
     });
+    if (typeof Logic.classifyErrorBanner === 'function') {
+      const classified = Logic.classifyErrorBanner({
+        bannerText: snackbarText,
+        alertText: snackbarText,
+        retryButtonLabel,
+        lastTurnText: '',
+      });
+      return {
+        ...baseSignal,
+        category: classified.category,
+        retryable: classified.retryable,
+        retryButtonAvailable: classified.retryButtonAvailable,
+        suggestedBackoffMs: classified.suggestedBackoffMs,
+      };
+    }
+    return baseSignal;
   }
 
   function isLatestTurnFromAssistant(assistantEl) {
@@ -834,7 +856,7 @@
   function extractLatestAssistantText({ skipIfIdleUnchanged = false, cachedChips = null } = {}) {
     const msgMatch = queryLastMatching(state.customSelectors.assistantMessage);
     if (!msgMatch.el || !isLatestTurnFromAssistant(msgMatch.el)) {
-      return { text: '', rawTextContent: '', skipped: false };
+      return { text: '', baseText: '', rawTextContent: '', skipped: false };
     }
 
     const rawTextContent = String(msgMatch.el.textContent || '');
@@ -844,12 +866,17 @@
       state.lastObservedText &&
       rawTextContent === state.lastObservedRawTextContent
     ) {
-      return { text: state.lastObservedText, rawTextContent, skipped: true };
+      return {
+        text: state.lastObservedText,
+        baseText: state.lastObservedBaseText || state.lastObservedText,
+        rawTextContent,
+        skipped: true,
+      };
     }
 
     const structured = extractStructuredDomText(msgMatch.el);
     const baseText = (structured || String(msgMatch.el.innerText || rawTextContent)).replace(/\u200B/g, '').trim();
-    if (!baseText) return { text: '', rawTextContent, skipped: false };
+    if (!baseText) return { text: '', baseText: '', rawTextContent, skipped: false };
 
     const normBase = Logic.normalizeTextForMatch(baseText);
     const chips = Array.isArray(cachedChips)
@@ -858,7 +885,40 @@
     const chipLabels = chips.map((c) => c.label);
 
     const text = chipLabels.length > 0 ? `${baseText}\n\n${chipLabels.join('\n')}` : baseText;
-    return { text, rawTextContent, skipped: false };
+    return { text, baseText, rawTextContent, skipped: false };
+  }
+
+  function computePendingQuestion({ streaming, domMeta, baseText = '', turnHash = '', classification = null } = {}) {
+    if (streaming || !domMeta || domMeta.latestTurnRole !== 'assistant' || typeof Logic.detectAssistantQuestion !== 'function') {
+      return null;
+    }
+    const detected = Logic.detectAssistantQuestion(baseText, {
+      classification,
+      hasDecisionCard: Boolean(domMeta.awaitingUserDecisionCard),
+      decisionCard: domMeta.decisionCard || null,
+      latestTurnRole: domMeta.latestTurnRole,
+    });
+    if (!detected) return null;
+    const effectiveTurnHash =
+      turnHash ||
+      (domMeta.decisionCard?.questionText
+        ? Logic.fnv1aHash(`${state.chatId || ''}:card:${domMeta.decisionCard.questionText}`)
+        : '');
+    const prev = state.lastPendingQuestion;
+    const sameQuestion =
+      prev &&
+      prev.kind === detected.kind &&
+      prev.questionText === detected.questionText &&
+      prev.matchedRule === detected.matchedRule &&
+      prev.turnHash === effectiveTurnHash;
+    return {
+      kind: detected.kind,
+      questionText: detected.questionText,
+      confidence: detected.confidence,
+      matchedRule: detected.matchedRule,
+      turnHash: effectiveTurnHash,
+      detectedAt: sameQuestion && prev.detectedAt ? prev.detectedAt : new Date().toISOString(),
+    };
   }
 
   function checkTurnQuiescence({ forceRecheck = false, audit: providedAudit = null, fromHeartbeat = false } = {}) {
@@ -866,6 +926,7 @@
       state.pendingForceRecheck = true;
     }
     clearTimeout(state.quiescenceTimer);
+    state.quiescenceTimer = null;
     if (cleanupIfContextInvalidated()) return;
     if (syncChatUrl()) {
       initAndHeartbeat();
@@ -874,6 +935,7 @@
     const effectiveForceRecheck = state.pendingForceRecheck;
     const audit = providedAudit || auditSelectors();
     if (isStreamingNow(audit)) {
+      state.lastPendingQuestion = null;
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), 1000);
       return;
     }
@@ -881,8 +943,17 @@
       skipIfIdleUnchanged: Boolean(fromHeartbeat && !effectiveForceRecheck),
     });
     const text = extracted.text;
+    const baseText = extracted.baseText || '';
     if (!text) {
       state.pendingForceRecheck = false;
+      const domMeta = inspectConversationDomMeta();
+      state.lastPendingQuestion = computePendingQuestion({
+        streaming: false,
+        domMeta,
+        baseText: '',
+        turnHash: '',
+        classification: null,
+      });
       return;
     }
     if (extracted.skipped) return;
@@ -890,11 +961,13 @@
     const now = Date.now();
     if (text !== state.lastObservedText) {
       state.lastObservedText = text;
+      state.lastObservedBaseText = baseText;
       state.lastObservedRawTextContent = extracted.rawTextContent;
       state.lastObservedChangedAt = now;
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), QUIESCENCE_MS);
       return;
     }
+    state.lastObservedBaseText = baseText;
     state.lastObservedRawTextContent = extracted.rawTextContent;
 
     if (now - state.lastObservedChangedAt < QUIESCENCE_MS - 120) {
@@ -908,6 +981,18 @@
     state.lastSettledHash = turnHash;
     state.pendingForceRecheck = false;
     const domMeta = inspectConversationDomMeta();
+    const classification = Logic.classifyAssistantTurn(text, {
+      hasDecisionCard: domMeta.awaitingUserDecisionCard,
+      decisionCardReason: domMeta.decisionCardReason,
+    });
+    const pendingQuestion = computePendingQuestion({
+      streaming: false,
+      domMeta,
+      baseText,
+      turnHash,
+      classification,
+    });
+    state.lastPendingQuestion = pendingQuestion;
 
     chrome.runtime
       .sendMessage({
@@ -921,6 +1006,7 @@
         awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
         decisionCardReason: domMeta.decisionCardReason,
         decisionCard: domMeta.decisionCard,
+        pendingQuestion,
       })
       .then((res) => {
         if (isTornDown) return;
@@ -945,13 +1031,25 @@
         if (key !== state.lastDisconnectSignature) {
           state.lastDisconnectSignature = key;
           const audit = auditSelectors();
+          const streaming = isStreamingNow(audit);
           const domMeta = inspectConversationDomMeta();
+          if (streaming || domMeta.latestTurnRole !== 'assistant') {
+            state.lastPendingQuestion = null;
+          } else if (domMeta.awaitingUserDecisionCard) {
+            state.lastPendingQuestion = computePendingQuestion({
+              streaming: false,
+              domMeta,
+              baseText: '',
+              turnHash: '',
+              classification: null,
+            });
+          }
           chrome.runtime
             .sendMessage({
               type: 'DISCONNECT_DETECTED',
               chatId: state.chatId,
               url: location.href,
-              isStreaming: isStreamingNow(audit),
+              isStreaming: streaming,
               userTypingActive: isUserTypingActive(),
               disconnectSignal: sig,
               selectorAudit: audit,
@@ -962,6 +1060,7 @@
               awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
               decisionCardReason: domMeta.decisionCardReason,
               decisionCard: domMeta.decisionCard,
+              pendingQuestion: state.lastPendingQuestion,
             })
             .catch(() => {});
         }
@@ -1021,7 +1120,7 @@
   }
 
   const MENTION_OPTION_SELECTOR =
-    '.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, [role="listbox"] mat-option';
+    '.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, [role="listbox"] [role="option"], [role="listbox"] mat-option, extension-mention-menu button';
   const MENTION_OPTION_TEXT_RE = /^@?agy gemini orchestrator(?:\b|$)/;
   const INLINE_MENTION_NODE_SELECTOR = '[data-mention], .mention, mat-chip, [contenteditable="false"]';
 
@@ -1064,10 +1163,108 @@
     }
   }
 
+  function moveSelectionForInsert(composer, { append = false } = {}) {
+    try {
+      const sel = globalThis.getSelection?.();
+      if (sel && typeof document.createRange === 'function') {
+        const range = document.createRange();
+        range.selectNodeContents(composer);
+        if (append && typeof range.collapse === 'function') {
+          range.collapse(false);
+        }
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {
+      // ignore selection errors on hidden/mock DOMs
+    }
+  }
+
+  function insertChunkIntoComposer(composer, chunk, { append = false, mentionEl = null } = {}) {
+    const textChunk = String(chunk || '');
+    if (!composer || !textChunk) {
+      return { ok: false, tier: 'none' };
+    }
+
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      const curVal = String(composer.value || '');
+      const nextVal = append
+        ? curVal.replace(/\s+$/, '')
+          ? `${curVal.replace(/\s+$/, '')} ${textChunk}`
+          : textChunk
+        : textChunk;
+      setNativeInputValue(composer, nextVal);
+      dispatchInputEvents(composer, textChunk);
+      return { ok: !isComposerEmpty(composer), tier: 'native_value' };
+    }
+
+    const beforeText = String(composer.textContent || '');
+    const execChunk = append ? (/\s$/.test(beforeText) ? textChunk : ` ${textChunk}`) : textChunk;
+
+    // Tier 1: Unconditional execCommand('insertText') — do not skip when document.hidden or unfocused.
+    if (typeof document.execCommand === 'function') {
+      try {
+        composer.focus?.();
+        moveSelectionForInsert(composer, { append });
+        const cmdOk = Boolean(document.execCommand('insertText', false, execChunk));
+        const afterText = String(composer.textContent || '');
+        const changed = append ? afterText !== beforeText && afterText.length > beforeText.length : !isComposerEmpty(composer);
+        if (cmdOk && changed) {
+          return { ok: true, tier: 'execCommand' };
+        }
+      } catch {
+        // fall through to Tier 2
+      }
+    }
+
+    // Tier 2: Synthetic ClipboardEvent('paste') via DataTransfer
+    const Dt = globalThis.DataTransfer;
+    const ClipEv = globalThis.ClipboardEvent;
+    if (typeof Dt === 'function' && typeof ClipEv === 'function' && typeof composer.dispatchEvent === 'function') {
+      try {
+        composer.focus?.();
+        moveSelectionForInsert(composer, { append });
+        const dt = new Dt();
+        dt.setData('text/plain', execChunk);
+        const pasteEv = new ClipEv('paste', {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+        });
+        composer.dispatchEvent(pasteEv);
+        const afterPasteText = String(composer.textContent || '');
+        const pasted = append
+          ? afterPasteText !== beforeText && afterPasteText.length > beforeText.length
+          : !isComposerEmpty(composer);
+        if (pasted) {
+          dispatchInputEvents(composer, execChunk);
+          return { ok: true, tier: 'clipboard_paste' };
+        }
+      } catch {
+        // fall through to Tier 3
+      }
+    }
+
+    // Tier 3: Direct DOM <p> / mention-preserving append + InputEvent dispatch
+    composer.classList?.remove?.('ql-blank');
+    if (append) {
+      if (!mentionEl && isComposerEmpty(composer)) {
+        populateContentEditableLines(composer, textChunk);
+      } else {
+        appendTextPreservingMention(composer, mentionEl, textChunk);
+      }
+    } else {
+      populateContentEditableLines(composer, textChunk);
+    }
+    dispatchInputEvents(composer, textChunk);
+    return { ok: !isComposerEmpty(composer), tier: 'dom_direct' };
+  }
+
   function stepInsertPrompt(promptText, { force = false, ensureMention = true } = {}) {
     const rawTrimmed = String(promptText || '').trim();
     if (!rawTrimmed) return { ok: false, inserted: false, reason: 'empty_prompt' };
     const shouldEnsureMention = ensureMention !== false;
+    const mentionName = Logic?.ORCHESTRATOR_MENTION || '@Agy Gemini Orchestrator';
     const mentionPrefix = Logic?.ORCHESTRATOR_MENTION_PREFIX || '@Agy Gemini Orchestrator ';
     const text = shouldEnsureMention
       ? typeof Logic?.ensureOrchestratorMention === 'function'
@@ -1094,77 +1291,130 @@
     }
 
     composer.focus?.();
-    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-      setNativeInputValue(composer, text);
-      dispatchInputEvents(composer, text);
-    } else {
-      let inserted = false;
-      if (!document.hidden && document.hasFocus?.()) {
-        try {
-          const sel = globalThis.getSelection?.();
-          if (sel && typeof document.createRange === 'function') {
-            const range = document.createRange();
-            range.selectNodeContents(composer);
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          if (text.startsWith(mentionPrefix) && bodyAfterMention) {
-            const prefixOk = Boolean(document.execCommand?.('insertText', false, mentionPrefix));
-            inserted = prefixOk && Boolean(document.execCommand?.('insertText', false, bodyAfterMention));
-          } else {
-            inserted = Boolean(document.execCommand?.('insertText', false, text));
-          }
-        } catch {
-          inserted = false;
-        }
-      }
-      if (!inserted || isComposerEmpty(composer)) {
-        composer.classList?.remove?.('ql-blank');
-        populateContentEditableLines(composer, text);
-        dispatchInputEvents(composer, text);
-      }
-    }
+    const isNativeInput = composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT';
+    const twoPhaseMention = Boolean(!isNativeInput && shouldEnsureMention && bodyAfterMention);
+    const initialChunk = twoPhaseMention ? mentionName : text;
+    const insertRes = insertChunkIntoComposer(composer, initialChunk, { append: false });
 
-    const ok = !isComposerEmpty(composer);
+    const ok = Boolean(insertRes.ok && !isComposerEmpty(composer));
     if (ok) {
-      state.pendingMentionBody = shouldEnsureMention ? bodyAfterMention : '';
+      state.pendingMentionBody = twoPhaseMention ? bodyAfterMention : '';
+      state.lastInsertionTier = insertRes.tier;
     }
-    return { ok, inserted: ok, ...(ok ? {} : { reason: 'insert_failed' }) };
+    return {
+      ok,
+      inserted: ok,
+      insertionTier: insertRes.tier,
+      twoPhaseMention,
+      ...(ok ? {} : { reason: 'insert_failed' }),
+    };
   }
 
-  function stepResolveMention() {
+  function findMatchedMentionOption() {
     let options = [];
     try {
       options = document.querySelectorAll(MENTION_OPTION_SELECTOR);
     } catch {
       options = [];
     }
-    let matchedOption = null;
     for (const opt of options) {
       if (!opt || opt.closest?.(`#${HOST_ID}`)) continue;
       if (!isElementEffectivelyVisible(opt)) continue;
       const normalized = Logic.normalizeTextForMatch(extractStructuredDomText(opt) || opt.textContent || '');
       if (MENTION_OPTION_TEXT_RE.test(normalized)) {
-        matchedOption = opt;
-        break;
+        return opt;
       }
     }
-    if (!matchedOption) {
-      return { ok: true, resolvedChip: false };
+    return null;
+  }
+
+  function waitForMentionOption(timeoutMs = 900) {
+    const immediate = findMatchedMentionOption();
+    if (immediate) return Promise.resolve(immediate);
+    if (!timeoutMs || timeoutMs <= 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let pollTimer = null;
+      let mo = null;
+      const finish = (opt) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(pollTimer);
+        try {
+          mo?.disconnect?.();
+        } catch {
+          // ignore
+        }
+        resolve(opt || null);
+      };
+      const check = () => {
+        const hit = findMatchedMentionOption();
+        if (hit) finish(hit);
+      };
+      if (typeof globalThis.MutationObserver === 'function' && document.documentElement) {
+        try {
+          mo = new globalThis.MutationObserver(check);
+          mo.observe(document.documentElement, { childList: true, subtree: true });
+        } catch {
+          mo = null;
+        }
+      }
+      pollTimer = setInterval(check, 60);
+      pollTimer?.unref?.();
+      timer = setTimeout(() => finish(findMatchedMentionOption()), timeoutMs);
+      timer?.unref?.();
+    });
+  }
+
+  function waitForEnabledSendButton(timeoutMs = 400) {
+    const immediate = queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true }).el;
+    if (immediate) return Promise.resolve(immediate);
+    if (!timeoutMs || timeoutMs <= 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let pollTimer = null;
+      const finish = (el) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(pollTimer);
+        resolve(el || null);
+      };
+      pollTimer = setInterval(() => {
+        const hit = queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true }).el;
+        if (hit) finish(hit);
+      }, 50);
+      pollTimer?.unref?.();
+      timer = setTimeout(
+        () => finish(queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true }).el || null),
+        timeoutMs,
+      );
+      timer?.unref?.();
+    });
+  }
+
+  function stepResolveMention() {
+    const matchedOption = findMatchedMentionOption();
+    let resolvedChip = false;
+    if (matchedOption) {
+      matchedOption.click?.();
+      resolvedChip = true;
     }
 
-    matchedOption.click?.();
     const composer = queryFirstMatching(state.customSelectors.composer).el;
     const body = state.pendingMentionBody || '';
+    let bodyTier = '';
     if (composer && body) {
       const normBody = Logic.normalizeTextForMatch(body);
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
         const curVal = String(composer.value || '');
         const normStrippedVal = Logic.normalizeTextForMatch(curVal).replace(/^@?agy gemini orchestrator[\s,.:;]*/, '');
         if (!curVal.includes(body) && (!normBody || !normStrippedVal.includes(normBody))) {
-          const trimmedVal = curVal.replace(/\s+$/, '');
-          setNativeInputValue(composer, trimmedVal ? `${trimmedVal} ${body}` : body);
-          dispatchInputEvents(composer, body);
+          const ins = insertChunkIntoComposer(composer, body, { append: true });
+          bodyTier = ins.tier;
         }
       } else {
         const curText = String(composer.textContent || '');
@@ -1174,53 +1424,92 @@
         );
         if (!curText.includes(body) && (!normBody || !normStrippedCur.includes(normBody))) {
           const mentionEl = composer.querySelector?.(INLINE_MENTION_NODE_SELECTOR);
-          if (!mentionEl && isComposerEmpty(composer)) {
-            composer.classList?.remove?.('ql-blank');
-            populateContentEditableLines(composer, body);
-          } else {
-            appendTextPreservingMention(composer, mentionEl, body);
-          }
-          dispatchInputEvents(composer, body);
+          const ins = insertChunkIntoComposer(composer, body, { append: true, mentionEl });
+          bodyTier = ins.tier;
         }
       }
     }
     state.pendingMentionBody = '';
-    return { ok: true, resolvedChip: true };
+    return {
+      ok: true,
+      resolvedChip,
+      ...(bodyTier ? { insertionTier: bodyTier } : {}),
+    };
   }
 
-  function stepSubmitPrompt() {
+  function countUserTurnsInDom() {
+    try {
+      return Array.from(
+        document.querySelectorAll('user-query, [data-message-author-role="user"]'),
+      ).filter((el) => el && !el.closest?.(`#${HOST_ID}`)).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  function dispatchEnterToComposer(composer) {
+    if (!composer || typeof composer.dispatchEvent !== 'function') return false;
+    const KbEvent = globalThis.KeyboardEvent || globalThis.Event;
+    if (!KbEvent) return false;
+    for (const evType of ['keydown', 'keypress', 'keyup']) {
+      composer.dispatchEvent(
+        new KbEvent(evType, {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }
+    return true;
+  }
+
+  function stepSubmitPrompt({ preferEnter = false } = {}) {
+    if (state.pendingMentionBody) {
+      stepResolveMention();
+    }
     state.pendingMentionBody = '';
     const compMatch = queryFirstMatching(state.customSelectors.composer);
     const composer = compMatch.el;
-    const sendMatch = queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true });
+    const sendMatch = preferEnter
+      ? { el: null }
+      : queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true });
+    let clickedButton = false;
     if (sendMatch.el) {
       sendMatch.el.click?.();
-    } else if (composer && typeof composer.dispatchEvent === 'function') {
-      const KbEvent = globalThis.KeyboardEvent || globalThis.Event;
-      if (KbEvent) {
-        for (const evType of ['keydown', 'keypress', 'keyup']) {
-          composer.dispatchEvent(
-            new KbEvent(evType, {
-              key: 'Enter',
-              code: 'Enter',
-              keyCode: 13,
-              which: 13,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-        }
-      }
+      clickedButton = true;
+    } else {
+      dispatchEnterToComposer(composer);
     }
     const immediateVerified = (Boolean(composer) && isComposerEmpty(composer)) || isStreamingNow(auditSelectors());
-    return { ok: true, clickedButton: Boolean(sendMatch.el), immediateVerified };
+    return { ok: true, clickedButton, immediateVerified };
+  }
+
+  function verifyPromptSubmission({ preUserTurnCount = null } = {}) {
+    const comp = queryFirstMatching(state.customSelectors.composer).el;
+    const postAudit = auditSelectors();
+    if (isStreamingNow(postAudit)) {
+      return { ok: true, sent: true, verified: true, signal: 'streaming_started' };
+    }
+    const currentUserTurns = countUserTurnsInDom();
+    if (preUserTurnCount != null && currentUserTurns > preUserTurnCount) {
+      return { ok: true, sent: true, verified: true, signal: 'user_turn_added' };
+    }
+    if (Boolean(comp) && isComposerEmpty(comp)) {
+      return {
+        ok: true,
+        sent: true,
+        verified: true,
+        signal: preUserTurnCount != null && currentUserTurns > preUserTurnCount ? 'composer_cleared_user_turn' : 'composer_cleared',
+      };
+    }
+    return { ok: false, sent: false, verified: false, reason: 'send_unverified' };
   }
 
   function stepVerifyPrompt() {
-    const comp = queryFirstMatching(state.customSelectors.composer).el;
-    const postAudit = auditSelectors();
-    const verified = (Boolean(comp) && isComposerEmpty(comp)) || isStreamingNow(postAudit);
-    return { ok: verified, sent: verified, verified, ...(verified ? {} : { reason: 'send_unverified' }) };
+    return verifyPromptSubmission();
   }
 
   function inspectConversationDomMeta() {
@@ -1315,9 +1604,22 @@
     const disconnectSignal = collectDisconnectSignal();
     const domMeta = inspectConversationDomMeta();
     const extracted = streaming
-      ? { text: '' }
+      ? { text: '', baseText: '' }
       : extractLatestAssistantText({ skipIfIdleUnchanged: false, cachedChips: domMeta.chips });
     const assistantText = extracted.text || '';
+    const baseText = extracted.baseText || '';
+    const turnHash = assistantText ? Logic.fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '';
+    const classification = Logic.classifyAssistantTurn(assistantText, {
+      hasDecisionCard: domMeta.awaitingUserDecisionCard,
+      decisionCardReason: domMeta.decisionCardReason,
+    });
+    const pendingQuestion = computePendingQuestion({
+      streaming,
+      domMeta,
+      baseText,
+      turnHash,
+      classification,
+    });
     return {
       ok: true,
       chatId: state.chatId,
@@ -1335,23 +1637,51 @@
       decisionCardReason: domMeta.decisionCardReason,
       decisionCard: domMeta.decisionCard,
       assistantText,
-      turnHash: assistantText ? Logic.fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '',
+      turnHash,
+      pendingQuestion,
     };
   }
 
-  async function injectAndSendPrompt(promptText, { force = false, ensureMention = true } = {}) {
+  async function injectAndSendPrompt(
+    promptText,
+    { force = false, ensureMention = true, mentionWaitMs = 900, sendButtonWaitMs = 400, verifyWaitMs = 900 } = {},
+  ) {
+    const preUserTurnCount = countUserTurnsInDom();
     const ins = stepInsertPrompt(promptText, { force, ensureMention });
     if (!ins.ok) {
       return { ok: false, sent: false, reason: ins.reason || 'insert_failed' };
     }
+    let resolvedChip = false;
     if (ensureMention !== false) {
-      await new Promise((r) => setTimeout(r, 100));
-      stepResolveMention();
+      if (ins.twoPhaseMention) {
+        await waitForMentionOption(mentionWaitMs);
+      } else {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const resMention = stepResolveMention();
+      resolvedChip = Boolean(resMention.resolvedChip);
     }
-    await new Promise((r) => setTimeout(r, 100));
-    stepSubmitPrompt();
-    await new Promise((r) => setTimeout(r, 900));
-    return stepVerifyPrompt();
+    await waitForEnabledSendButton(sendButtonWaitMs);
+    const submitRes = stepSubmitPrompt();
+    if (submitRes.immediateVerified) {
+      const fastCheck = verifyPromptSubmission({ preUserTurnCount });
+      if (fastCheck.verified) {
+        return { ...fastCheck, insertionTier: ins.insertionTier, resolvedChip };
+      }
+    }
+    await new Promise((r) => setTimeout(r, verifyWaitMs));
+    let verifiedRes = verifyPromptSubmission({ preUserTurnCount });
+    if (!verifiedRes.verified) {
+      // Alternate submit retry (Enter if button was clicked, or button click if Enter was attempted)
+      stepSubmitPrompt({ preferEnter: Boolean(submitRes.clickedButton) });
+      await new Promise((r) => setTimeout(r, Math.min(verifyWaitMs, 600)));
+      verifiedRes = verifyPromptSubmission({ preUserTurnCount });
+    }
+    return {
+      ...verifiedRes,
+      insertionTier: ins.insertionTier,
+      resolvedChip,
+    };
   }
 
   function clickControlElement(el) {
@@ -1654,14 +1984,25 @@
     const online = Boolean(state.bridgeSummary?.ok);
     const continuous = Boolean(state.chatConfig?.continuousMode);
     const hasErr = Boolean(state.tabRuntime?.lastPipelineErrorCode);
-    const pillDot = !online ? '#64748b' : hasErr ? '#ef4444' : continuous ? '#3b82f6' : '#22c55e';
+    const mirrorInfo =
+      typeof Logic?.shouldExtensionEnterMirrorMode === 'function'
+        ? Logic.shouldExtensionEnterMirrorMode({
+            coordination: state.bridgeSummary?.coordination || null,
+            chatId: state.chatId,
+            boundRepo: state.chatConfig?.boundRepo || '',
+          })
+        : { mirror: false, reason: null };
+    const isMirrorMode = Boolean(mirrorInfo.mirror);
+    const pillDot = !online ? '#64748b' : hasErr ? '#ef4444' : isMirrorMode ? '#38bdf8' : continuous ? '#3b82f6' : '#22c55e';
     const pillLabel = !online
       ? 'AGY · Offline'
       : hasErr
         ? `AGY · ${state.tabRuntime.lastPipelineErrorCode}`
-        : continuous
-          ? 'AGY · Contínuo ON'
-          : 'AGY · Online';
+        : isMirrorMode
+          ? 'AGY · Espelho'
+          : continuous
+            ? 'AGY · Contínuo ON'
+            : 'AGY · Online';
     const repoLabel = state.chatConfig?.boundRepo ? state.chatConfig.boundRepo.split(/[\\/]/).pop() : 'Sem repo';
     const activeCount = Array.isArray(state.bridgeSummary?.activeCycles) ? state.bridgeSummary.activeCycles.length : 0;
     const waitingUserDecision = Boolean(state.tabRuntime?.waitingUserDecision);
@@ -1674,6 +2015,7 @@
       isLight,
       online,
       continuous,
+      isMirrorMode,
       hasErr ? state.tabRuntime.lastPipelineErrorCode : '',
       hasErr ? (state.tabRuntime.lastPipelineSummary || '') : '',
       state.chatId || 'draft',
@@ -1721,6 +2063,13 @@
         .meta-wait {
           margin-top: 3px; color: ${isLight ? '#2563eb' : '#60a5fa'}; font-weight: 500;
         }
+        .meta-mirror {
+          margin-top: 4px; padding: 2px 6px; border-radius: 5px; display: inline-block;
+          background: ${isLight ? 'rgba(2,132,199,0.12)' : 'rgba(56,189,248,0.14)'};
+          border: 1px solid ${isLight ? '#7dd3fc' : 'rgba(56,189,248,0.35)'};
+          color: ${isLight ? '#0369a1' : '#7dd3fc'};
+          font-size: 10px; font-weight: 600;
+        }
         .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
         .btn {
           padding: 6px 8px; border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 500;
@@ -1763,7 +2112,7 @@
                   <div class="title"><span class="dot"></span><span>AGY Carbon Bridge</span></div>
                   <button class="close" data-action="toggleExpand">Minimizar</button>
                 </div>
-                <div class="meta"><div>Chat: ${escapeHtml(state.chatId || 'draft')} · ${escapeHtml(repoLabel)} · ${activeCount} ativo(s)</div>${waitingUserDecision ? '<div class="meta-wait" title="Aguardando sua decisão no chat">Aguardando sua decisão no chat</div>' : waitingCycleId ? `<div class="meta-wait" title="Aguardando Antigravity (${escapeHtml(waitingCycleId)})">Aguardando Antigravity (${escapeHtml(waitingCycleId)})</div>` : ''}</div>
+                <div class="meta"><div>Chat: ${escapeHtml(state.chatId || 'draft')} · ${escapeHtml(repoLabel)} · ${activeCount} ativo(s)</div>${isMirrorMode ? '<div class="meta-mirror" title="Desktop está no controle da injeção automática; ações manuais seguem ativas">Desktop ativo · Modo espelho</div>' : ''}${waitingUserDecision ? '<div class="meta-wait" title="Aguardando sua decisão no chat">Aguardando sua decisão no chat</div>' : waitingCycleId ? `<div class="meta-wait" title="Aguardando Antigravity (${escapeHtml(waitingCycleId)})">Aguardando Antigravity (${escapeHtml(waitingCycleId)})</div>` : ''}</div>
                 ${
                   hasErr
                     ? `<div class="err-box"><strong>${escapeHtml(state.tabRuntime.lastPipelineErrorCode)}</strong>${
@@ -1879,6 +2228,40 @@
     }
     const disconnectSignal = collectDisconnectSignal();
     const domMeta = inspectConversationDomMeta();
+    let pendingQuestion = null;
+    if (!streaming && domMeta.latestTurnRole === 'assistant') {
+      if (domMeta.awaitingUserDecisionCard) {
+        pendingQuestion = computePendingQuestion({
+          streaming: false,
+          domMeta,
+          baseText: '',
+          turnHash: '',
+          classification: null,
+        });
+      } else if (state.quiescenceTimer) {
+        pendingQuestion = state.lastPendingQuestion || null;
+      } else {
+        const extracted = extractLatestAssistantText({
+          skipIfIdleUnchanged: true,
+          cachedChips: domMeta.chips,
+        });
+        const assistantText = extracted.text || '';
+        const baseText = extracted.baseText || '';
+        const turnHash = assistantText ? Logic.fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '';
+        const classification = Logic.classifyAssistantTurn(assistantText, {
+          hasDecisionCard: domMeta.awaitingUserDecisionCard,
+          decisionCardReason: domMeta.decisionCardReason,
+        });
+        pendingQuestion = computePendingQuestion({
+          streaming: false,
+          domMeta,
+          baseText,
+          turnHash,
+          classification,
+        });
+      }
+    }
+    state.lastPendingQuestion = pendingQuestion;
     chrome.runtime
       .sendMessage({
         type: 'CONTENT_HEARTBEAT',
@@ -1896,6 +2279,7 @@
         awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
         decisionCardReason: domMeta.decisionCardReason,
         decisionCard: domMeta.decisionCard,
+        pendingQuestion,
       })
       .then((res) => {
         if (isTornDown || !res?.ok) return;

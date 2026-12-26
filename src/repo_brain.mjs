@@ -926,3 +926,12 @@ export function buildRepoBrainPromptBlock({ repo, dataDir = null, maxChars = 180
   }
   return kept.join('\n');
 }
+
+/**
+ * Formats a compact, secret-redacted Repo Brain summary suitable for Gemini Web
+ * quick context injection and handoff packs.
+ */
+export function formatRepoBrainCompactSnippet(repoRoot, { dataDir = null, maxChars = 1400 } = {}) {
+  const cap = Math.max(160, Math.min(4000, Number(maxChars) || 1400));
+  return buildRepoBrainPromptBlock({ repo: repoRoot, dataDir, maxChars: cap, persist: Boolean(dataDir) });
+}

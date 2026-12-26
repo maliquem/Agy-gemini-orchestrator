@@ -165,21 +165,47 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
         fn GetExitCodeProcess(handle: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut exit_code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut exit_code);
         CloseHandle(handle);
         ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+/// Quick synchronous loopback TCP reachability probe (used only from sync/blocking contexts
+/// when daemon PID metadata is absent, so ephemeral hook PIDs in `ls-bridge.json` never cause false dead checks).
+pub(crate) fn is_loopback_port_open_sync(host: &str, port: u16, timeout: Duration) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let lower = host.trim().to_ascii_lowercase();
+    let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let v6 = std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    match lower.as_str() {
+        "127.0.0.1" => std::net::TcpStream::connect_timeout(&v4, timeout).is_ok(),
+        "::1" | "[::1]" => std::net::TcpStream::connect_timeout(&v6, timeout).is_ok(),
+        "localhost" => {
+            std::net::TcpStream::connect_timeout(&v4, timeout).is_ok()
+                || std::net::TcpStream::connect_timeout(
+                    &v6,
+                    timeout.min(Duration::from_millis(40)),
+                )
+                .is_ok()
+        }
+        _ => false,
     }
 }
 
@@ -227,8 +253,9 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.start_kill();
 }
 
-/// Isolated data directory passed as `AGY_ORCHESTRATOR_DATA_DIR` to every spawned `agy --hub` process
-/// so its SessionStart hook can NEVER overwrite the live primary `carbon-loop/ls-bridge.json`.
+/// Isolated data directory passed as `AGY_ORCHESTRATOR_DATA_DIR` ONLY to throwaway/secondary
+/// static-UI `agy --hub` processes (Tier 2 without `--app_data_dir=antigravity`) so they can
+/// NEVER overwrite the live primary `carbon-loop/ls-bridge.json`.
 pub fn isolated_cli_bridge_dir() -> PathBuf {
     local_app_data_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -236,11 +263,45 @@ pub fn isolated_cli_bridge_dir() -> PathBuf {
         .join("isolated-cli-bridge")
 }
 
-fn configure_agy_hub_env(cmd: &mut Command) {
+pub(crate) fn paths_match_platform(a: &Path, b: &Path) -> bool {
+    let a_str = a.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    let b_str = b.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    #[cfg(target_os = "windows")]
+    {
+        a_str.replace('/', "\\").eq_ignore_ascii_case(&b_str.replace('/', "\\"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a_str == b_str
+    }
+}
+
+pub(crate) fn is_isolated_cli_bridge_path(path: &Path) -> bool {
+    paths_match_platform(path, &isolated_cli_bridge_dir())
+}
+
+/// Isolate a throwaway Tier-2 static-UI `agy --hub` process so it never clobbers primary `carbon-loop/ls-bridge.json`.
+fn configure_isolated_cli_hub_env(cmd: &mut Command) {
     let isolated = isolated_cli_bridge_dir();
     let _ = std::fs::create_dir_all(&isolated);
     cmd.env("AGY_TOOLKIT_DISABLE_LS_BRIDGE", "1")
         .env("AGY_ORCHESTRATOR_DATA_DIR", isolated);
+}
+
+/// Configure a primary Tier-3 `agy --hub --app_data_dir=antigravity` process so it uses the real
+/// `carbon-loop` directory and publishes `ls-bridge.json` cleanly, stripping any inherited isolation env vars.
+fn configure_primary_hub_env_with(cmd: &mut Command, inherited_data_dir: Option<&Path>) {
+    cmd.env_remove("AGY_TOOLKIT_DISABLE_LS_BRIDGE");
+    if inherited_data_dir.is_some_and(is_isolated_cli_bridge_path) {
+        cmd.env_remove("AGY_ORCHESTRATOR_DATA_DIR");
+    }
+}
+
+fn configure_primary_hub_env(cmd: &mut Command) {
+    let inherited = std::env::var_os("AGY_ORCHESTRATOR_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    configure_primary_hub_env_with(cmd, inherited.as_deref());
 }
 
 fn locate_agy_cli_in(
@@ -629,7 +690,10 @@ fn discover_primary_candidates_in(home: &Path) -> Vec<PrimaryHubCandidate> {
         }
     }
 
-    // Also include live ls-bridge.json (`lsAddress` + `csrfToken`) if pointing at a primary port
+    // Also include live ls-bridge.json (`lsAddress` + `csrfToken`) if pointing at a primary port.
+    // NOTE: `ls-bridge.json`'s `pid` is written by an ephemeral hook process (which exits immediately),
+    // so NEVER treat that `pid` as LS liveness — always check `daemon/hub_<port>.json` PID when present,
+    // or a quick loopback TCP probe when daemon metadata is absent.
     let bridge_path = primary_ls_bridge_path(home);
     if let Ok(raw) = std::fs::read_to_string(&bridge_path) {
         let trimmed = raw.trim_start_matches('\u{feff}');
@@ -645,25 +709,25 @@ fn discover_primary_candidates_in(home: &Path) -> Vec<PrimaryHubCandidate> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let pid = val
-                .get("pid")
-                .and_then(|v| v.as_u64())
-                .and_then(|p| u32::try_from(p).ok())
-                .filter(|&p| p > 0);
-            let parsed_port = if ls_addr.starts_with("http://") || ls_addr.starts_with("https://") {
-                parse_host_port(ls_addr, 0).map(|(_, p, _)| p)
+            let parsed_target = if ls_addr.starts_with("http://") || ls_addr.starts_with("https://")
+            {
+                parse_host_port(ls_addr, 0)
             } else if !ls_addr.is_empty() {
-                parse_host_port(&format!("http://{ls_addr}"), 0).map(|(_, p, _)| p)
+                parse_host_port(&format!("http://{ls_addr}"), 0)
             } else {
                 None
             };
-            if let Some(port) = parsed_port.filter(|&p| p > 0) {
-                let bridge_pid_dead = pid.is_some_and(|p| !is_pid_alive(p));
-                let daemon_pid_dead = pid.is_none()
-                    && read_hub_discovery_in_dir(&daemon_dir, port)
-                        .and_then(|d| d.pid)
-                        .is_some_and(|p| !is_pid_alive(p));
-                if !bridge_pid_dead && !daemon_pid_dead {
+            if let Some((host, port, _is_loopback)) =
+                parsed_target.filter(|(_, p, lb)| *p > 0 && *lb)
+            {
+                let daemon_pid = read_hub_discovery_in_dir(&daemon_dir, port)
+                    .and_then(|d| d.pid)
+                    .filter(|&p| p > 0);
+                let alive = match daemon_pid {
+                    Some(dpid) => is_pid_alive(dpid),
+                    None => is_loopback_port_open_sync(&host, port, Duration::from_millis(80)),
+                };
+                if alive {
                     if let Some(existing) = out.iter_mut().find(|c| c.port == port) {
                         if existing.csrf_token.is_none() {
                             existing.csrf_token = csrf;
@@ -674,7 +738,7 @@ fn discover_primary_candidates_in(home: &Path) -> Vec<PrimaryHubCandidate> {
                             .unwrap_or(SystemTime::UNIX_EPOCH);
                         out.push(PrimaryHubCandidate {
                             port,
-                            pid,
+                            pid: daemon_pid,
                             csrf_token: csrf,
                             bootstrap_url: None,
                             mtime,
@@ -1416,6 +1480,25 @@ async fn is_toolkit_host_healthy(client: &reqwest::Client, base_url: &str) -> bo
         && val.get("service").and_then(|v| v.as_str()) == Some("agy-toolkit-host")
 }
 
+async fn is_usage_panel_healthy(client: &reqwest::Client, base_url: &str) -> bool {
+    let trimmed = base_url.trim_end_matches('/');
+    let Ok(resp) = client
+        .get(format!("{trimmed}/api/telemetry"))
+        .timeout(Duration::from_millis(900))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    val.get("quotas").is_some()
+}
+
 /// Locate the repository root containing `src/cli.mjs` relative to the desktop binary or dev cwd.
 pub fn locate_orchestrator_cli() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("AGY_ORCHESTRATOR_CLI") {
@@ -1454,7 +1537,7 @@ fn normalize_loopback_probe_url(base_url: &str) -> String {
     base_url.trim().trim_end_matches('/').to_string()
 }
 
-async fn is_local_orchestrator_healthy(client: &reqwest::Client, base_url: &str) -> bool {
+pub(crate) async fn is_local_orchestrator_healthy(client: &reqwest::Client, base_url: &str) -> bool {
     let trimmed = normalize_loopback_probe_url(base_url);
     let Ok(resp) = client
         .get(format!("{trimmed}/health"))
@@ -1529,6 +1612,18 @@ impl ServiceManager {
 
     /// Ensure the local `Agy-gemini-orchestrator` (`node src/cli.mjs serve`) is healthy via `GET /health` when in Local Mode.
     pub async fn ensure_local_orchestrator(&self, base_url: &str) -> Result<bool, String> {
+        self.ensure_local_orchestrator_with_carbon_dir(
+            base_url,
+            crate::telemetry::carbon_loop_dir().as_deref(),
+        )
+        .await
+    }
+
+    async fn ensure_local_orchestrator_with_carbon_dir(
+        &self,
+        base_url: &str,
+        carbon_dir: Option<&Path>,
+    ) -> Result<bool, String> {
         let _single_flight = self.orchestrator_launch_lock.lock().await;
         let Some((host, port, is_loopback)) = parse_host_port(base_url, 4877) else {
             return Err(format!("Invalid orchestrator URL: {base_url}"));
@@ -1542,6 +1637,11 @@ impl ServiceManager {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         if is_local_orchestrator_healthy(&http, base_url).await {
+            return Ok(false);
+        }
+
+        // Respect manual user stop sentinel written by AGY Toolkit ("Desligar") before spawning.
+        if !crate::telemetry::should_auto_spawn_local_orchestrator(true, carbon_dir) {
             return Ok(false);
         }
 
@@ -1565,8 +1665,13 @@ impl ServiceManager {
                 None => false,
             };
             if !already_alive {
+                // Re-check sentinel right before spawn to close any stop-vs-respawn race window.
+                if !crate::telemetry::should_auto_spawn_local_orchestrator(true, carbon_dir) {
+                    return Ok(false);
+                }
                 let node_bin = locate_node_cli();
                 let mut cmd = build_cli_command(&node_bin);
+                configure_primary_hub_env(&mut cmd);
                 cmd.arg(&cli_path)
                     .arg("serve")
                     .arg("--host")
@@ -1683,7 +1788,7 @@ impl ServiceManager {
         };
         let ui_port = allocate_free_loopback_port(preferred_ui).await?;
         let mut cmd = build_cli_command(&agy_bin);
-        configure_agy_hub_env(&mut cmd);
+        configure_isolated_cli_hub_env(&mut cmd);
         cmd.arg("--hub")
             .arg("--hub-port")
             .arg(ui_port.to_string())
@@ -1822,7 +1927,7 @@ impl ServiceManager {
     }
 
     /// Spawn a standalone primary-store Hub daemon (`agy --hub --hub-port <port> --app_data_dir=antigravity`)
-    /// with isolated bridge environment and tight 50ms readiness polling.
+    /// with primary `carbon-loop` LS-bridge environment (NOT isolated) and tight 50ms readiness polling.
     async fn spawn_standalone_primary_hub(
         &self,
         host: &str,
@@ -1837,7 +1942,7 @@ impl ServiceManager {
 
         let spawn_time = SystemTime::now();
         let mut cmd = build_cli_command(&agy_bin);
-        configure_agy_hub_env(&mut cmd);
+        configure_primary_hub_env(&mut cmd);
         cmd.arg("--hub")
             .arg("--hub-port")
             .arg(target_port.to_string())
@@ -2185,6 +2290,7 @@ impl ServiceManager {
         let script_path = materialize_toolkit_host_script()?;
         let node_bin = locate_node_cli();
         let mut cmd = build_cli_command(&node_bin);
+        configure_primary_hub_env(&mut cmd);
         cmd.arg(&script_path)
             .arg("--port")
             .arg(preferred_port.to_string())
@@ -2283,6 +2389,129 @@ impl ServiceManager {
         Ok(url)
     }
 
+    /// Stop the managed AGY Toolkit loopback host child process and clear its cached URL so
+    /// the next open/reload spawns a fresh process loading updated `monitor.mjs`.
+    pub async fn stop_toolkit_dashboard_server(&self) {
+        let _single_flight = self.toolkit_launch_lock.lock().await;
+        let child = {
+            let mut guard = self.inner.lock().await;
+            guard.toolkit_host_url = None;
+            guard.toolkit_host.take()
+        };
+        if let Some(mut old) = child {
+            kill_process_tree(&mut old);
+        }
+    }
+
+    async fn spawn_usage_monitor_panel_on_port(
+        &self,
+        http: &reqwest::Client,
+        node_bin: &Path,
+        standalone: &Path,
+        plugin_dir: &Path,
+        port: u16,
+    ) -> Result<String, String> {
+        let mut cmd = build_cli_command(node_bin);
+        cmd.arg(standalone)
+            .arg("--port")
+            .arg(port.to_string())
+            .current_dir(plugin_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to start Usage Monitor web panel ({}): {e}",
+                node_bin.display()
+            )
+        })?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(8)));
+
+        if let Some(out) = stdout {
+            let tx_out = tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(url) = extract_usage_panel_url(&line) {
+                        let _ = tx_out.try_send(url);
+                    }
+                }
+            });
+        }
+        if let Some(err) = stderr {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let cleaned = strip_ansi_codes(&line).trim().to_string();
+                    if !cleaned.is_empty() {
+                        let mut buf = tail.lock().await;
+                        if buf.len() >= 8 {
+                            buf.pop_front();
+                        }
+                        buf.push_back(cleaned.chars().take(240).collect());
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(mut old) = guard.usage_panel.take() {
+                kill_process_tree(&mut old);
+            }
+            guard.usage_panel = Some(child);
+        }
+
+        let probe_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
+        let mut url = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(Some(found)) => {
+                    url = Some(found);
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    if let Some(ref candidate) = probe_url {
+                        if is_usage_panel_healthy(http, candidate).await {
+                            url = Some(candidate.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(resolved) = url {
+            if !is_usage_panel_healthy(http, &resolved).await {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            return Ok(resolved);
+        }
+
+        // Wait briefly for stderr reader to flush if child exited right as stdout closed
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let tail = stderr_tail.lock().await;
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", tail.iter().cloned().collect::<Vec<_>>().join(" | "))
+        };
+        Err(format!(
+            "Usage Monitor standalone web server did not bind port {port}{detail}"
+        ))
+    }
+
     /// Ensure the `antigravity-usage-monitor` 4-tab standalone web panel is listening locally.
     pub async fn ensure_usage_monitor_panel(
         &self,
@@ -2290,18 +2519,22 @@ impl ServiceManager {
         port: u16,
     ) -> Result<String, String> {
         let _single_flight = self.usage_launch_lock.lock().await;
-        {
-            let guard = self.inner.lock().await;
-            if let Some(cached) = &guard.usage_panel_url {
-                if is_port_open("127.0.0.1", port).await {
-                    return Ok(cached.clone());
-                }
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let cached_url = self.inner.lock().await.usage_panel_url.clone();
+        if let Some(cached) = cached_url {
+            if is_usage_panel_healthy(&http, &cached).await {
+                return Ok(cached);
             }
         }
-        if is_port_open("127.0.0.1", port).await {
-            let url = format!("http://127.0.0.1:{port}");
-            self.inner.lock().await.usage_panel_url = Some(url.clone());
-            return Ok(url);
+
+        let preferred_url = format!("http://127.0.0.1:{port}");
+        if port > 0 && is_usage_panel_healthy(&http, &preferred_url).await {
+            self.inner.lock().await.usage_panel_url = Some(preferred_url.clone());
+            return Ok(preferred_url);
         }
 
         let standalone = plugin_dir
@@ -2316,74 +2549,39 @@ impl ServiceManager {
         }
 
         let node_bin = locate_node_cli();
-        let mut cmd = build_cli_command(&node_bin);
-        cmd.arg(&standalone)
-            .arg("--port")
-            .arg(port.to_string())
-            .current_dir(plugin_dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        let initial_port = if port > 0 && is_port_open("127.0.0.1", port).await {
+            0
+        } else {
+            port
+        };
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start Usage Monitor web panel ({}): {e}", node_bin.display()))?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
-
-        if let Some(out) = stdout {
-            let tx_out = tx.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(url) = extract_usage_panel_url(&line) {
-                        let _ = tx_out.try_send(url);
-                    }
-                }
-            });
-        }
-        if let Some(err) = stderr {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(_)) = lines.next_line().await {}
-            });
-        }
-        drop(tx);
-
+        let resolved = match self
+            .spawn_usage_monitor_panel_on_port(&http, &node_bin, &standalone, plugin_dir, initial_port)
+            .await
         {
-            let mut guard = self.inner.lock().await;
-            if let Some(mut old) = guard.usage_panel.take() {
-                let _ = old.start_kill();
-            }
-            guard.usage_panel = Some(child);
-        }
+            Ok(u) => u,
+            Err(first_err) if initial_port != 0 => self
+                .spawn_usage_monitor_panel_on_port(&http, &node_bin, &standalone, plugin_dir, 0)
+                .await
+                .map_err(|fb_err| format!("{first_err} (fallback port 0: {fb_err})"))?,
+            Err(err) => return Err(err),
+        };
 
-        let mut url = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                Ok(Some(found)) => {
-                    url = Some(found);
-                    break;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    if is_port_open("127.0.0.1", port).await {
-                        url = Some(format!("http://127.0.0.1:{port}"));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let resolved = url.ok_or_else(|| {
-            format!("Usage Monitor standalone web server did not bind port {port}")
-        })?;
         self.inner.lock().await.usage_panel_url = Some(resolved.clone());
         Ok(resolved)
+    }
+
+    /// Stop the managed `usage-monitor` standalone panel child process and clear its cached URL.
+    pub async fn stop_usage_monitor_panel(&self) {
+        let _single_flight = self.usage_launch_lock.lock().await;
+        let child = {
+            let mut guard = self.inner.lock().await;
+            guard.usage_panel_url = None;
+            guard.usage_panel.take()
+        };
+        if let Some(mut old) = child {
+            kill_process_tree(&mut old);
+        }
     }
 
     pub async fn shutdown_all(&self) {
@@ -2444,6 +2642,38 @@ mod tests {
             extract_usage_panel_url(line).as_deref(),
             Some("http://127.0.0.1:8787")
         );
+    }
+
+    #[tokio::test]
+    async fn verifies_usage_panel_health_only_when_telemetry_contains_quotas() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_http(status_line: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://127.0.0.1:{port}")
+        }
+
+        let client = reqwest::Client::new();
+        let ok_url = spawn_mock_http("200 OK", r#"{"quotas":{"pools":[]}}"#).await;
+        assert!(is_usage_panel_healthy(&client, &ok_url).await);
+
+        let wrong_app_url = spawn_mock_http("200 OK", r#"{"ok":true,"service":"other"}"#).await;
+        assert!(!is_usage_panel_healthy(&client, &wrong_app_url).await);
+
+        let err_url = spawn_mock_http("404 Not Found", r#"{"error":"nope"}"#).await;
+        assert!(!is_usage_panel_healthy(&client, &err_url).await);
     }
 
     #[test]
@@ -2670,6 +2900,9 @@ mod tests {
 
         let wrapper_html = client.get(&tk_url).send().await.unwrap().text().await.unwrap();
         assert!(wrapper_html.contains("src=\"/monitor.html\""));
+        assert!(wrapper_html.contains("attachFrameHotkeys"));
+        assert!(wrapper_html.contains("child_hotkey_event"));
+        assert!(wrapper_html.contains("IntlBackslash"));
         let csrf_marker = "var CSRF = \"";
         let start = wrapper_html
             .find(csrf_marker)
@@ -2680,7 +2913,8 @@ mod tests {
         assert_eq!(csrf.len(), 32);
 
         let origin = tk_url.trim_end_matches('/');
-        // Missing CSRF must be rejected with 403
+        // Missing CSRF must be rejected immediately with 403 and id: null (no unauthenticated body read;
+        // the wrapper iframe bridge backfills reply.id = msg.id on its side).
         let bad_resp = client
             .post(format!("{origin}/api/rpc"))
             .header("Origin", origin)
@@ -2694,6 +2928,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status().as_u16(), 403);
+        let bad_json: serde_json::Value = bad_resp.json().await.unwrap();
+        assert_eq!(bad_json.get("id"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            bad_json.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32003)
+        );
 
         // Valid CSRF + Origin returns live snapshot without ShadowHeartsRecomp demo data
         let rpc_resp = client
@@ -3032,11 +3272,13 @@ mod tests {
 
     #[tokio::test]
     async fn service_manager_failover_channel_and_dead_ls_bridge_filtering() {
-        // 1) Dead PID in ls-bridge.json is filtered out by discover_primary_candidates_in
+        // 1) Dead unreachable ls-bridge.json (no daemon hub, closed port) is filtered out
         let tmp = std::env::temp_dir().join(format!("agy-disc-dead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let bridge_path = primary_ls_bridge_path(&tmp);
+        let daemon_dir = primary_hub_daemon_dir(&tmp);
         std::fs::create_dir_all(bridge_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&daemon_dir).unwrap();
         std::fs::write(
             &bridge_path,
             r#"{"lsAddress":"127.0.0.1:59991","csrfToken":"dead_tok","pid":9999999}"#,
@@ -3045,8 +3287,36 @@ mod tests {
         let cands = discover_primary_candidates_in(&tmp);
         assert!(
             cands.is_empty(),
-            "dead-PID ls-bridge.json candidate must be excluded"
+            "unreachable ls-bridge.json candidate must be excluded"
         );
+
+        // 1b) Ephemeral dead hook PID in ls-bridge.json pointing at a LIVE loopback listener MUST be kept
+        let live_bridge_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let live_bridge_port = live_bridge_listener.local_addr().unwrap().port();
+        std::fs::write(
+            &bridge_path,
+            format!(
+                r#"{{"lsAddress":"127.0.0.1:{live_bridge_port}","csrfToken":"hook_tok","pid":9999999}}"#
+            ),
+        )
+        .unwrap();
+        let cands_live_tcp = discover_primary_candidates_in(&tmp);
+        assert_eq!(cands_live_tcp.len(), 1);
+        assert_eq!(cands_live_tcp[0].port, live_bridge_port);
+        assert_eq!(cands_live_tcp[0].csrf_token.as_deref(), Some("hook_tok"));
+        assert_eq!(cands_live_tcp[0].pid, None);
+
+        // 1c) Dead daemon/hub_<port>.json PID overrides ls-bridge.json and excludes it
+        std::fs::write(
+            daemon_dir.join(format!("hub_{live_bridge_port}.json")),
+            format!(r#"{{"pid":9999999,"httpPort":{live_bridge_port},"csrfToken":"dead_hub"}}"#),
+        )
+        .unwrap();
+        assert!(
+            discover_primary_candidates_in(&tmp).is_empty(),
+            "dead daemon/hub_<port>.json PID must exclude ls-bridge.json candidate"
+        );
+        drop(live_bridge_listener);
         let _ = std::fs::remove_dir_all(&tmp);
 
         // 2) ServiceManager subscribe_hub_failover + check_and_heal_hub_if_needed healthy fast-path
@@ -3085,6 +3355,90 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
 
+        // 3) ensure_local_orchestrator_with_carbon_dir respects user-stopped.json sentinel before spawning
+        let stop_dir = std::env::temp_dir().join(format!("agy-orch-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stop_dir);
+        std::fs::create_dir_all(&stop_dir).unwrap();
+        std::fs::write(
+            crate::telemetry::carbon_user_stopped_sentinel_path(&stop_dir),
+            r#"{"stoppedAt":"2026-12-26T14:00:00Z","by":"toolkit"}"#,
+        )
+        .unwrap();
+        let spawned = mgr
+            .ensure_local_orchestrator_with_carbon_dir("http://127.0.0.1:59997", Some(&stop_dir))
+            .await
+            .expect("user-stopped sentinel must return Ok(false) without error");
+        assert!(!spawned, "must not spawn local orchestrator while user-stopped.json exists");
+        let _ = std::fs::remove_dir_all(&stop_dir);
+
+        // 4) Windows is_pid_alive checks current PID, zero, dead PID, and elevated System PID (4)
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(9999999));
+        #[cfg(target_os = "windows")]
+        assert!(
+            is_pid_alive(4),
+            "elevated/protected System PID (ERROR_ACCESS_DENIED) must be treated as alive"
+        );
+
         mgr.shutdown_all().await;
+    }
+
+    #[test]
+    fn isolated_cli_hub_env_isolates_while_primary_hub_env_clears_isolation() {
+        // 1) Tier-2 throwaway static-UI hub gets isolation env vars
+        let mut iso_cmd = Command::new("agy");
+        configure_isolated_cli_hub_env(&mut iso_cmd);
+        let iso_envs: std::collections::HashMap<_, _> = iso_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            iso_envs.get("AGY_TOOLKIT_DISABLE_LS_BRIDGE"),
+            Some(&Some("1".to_string()))
+        );
+        assert_eq!(
+            iso_envs.get("AGY_ORCHESTRATOR_DATA_DIR"),
+            Some(&Some(isolated_cli_bridge_dir().to_string_lossy().into_owned()))
+        );
+
+        // 2) Tier-3 primary hub strips AGY_TOOLKIT_DISABLE_LS_BRIDGE and strips inherited isolated-cli-bridge
+        let isolated_dir = isolated_cli_bridge_dir();
+        let mut primary_cmd = Command::new("agy");
+        configure_primary_hub_env_with(&mut primary_cmd, Some(&isolated_dir));
+        let primary_envs: std::collections::HashMap<_, _> = primary_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            primary_envs.get("AGY_TOOLKIT_DISABLE_LS_BRIDGE"),
+            Some(&None),
+            "primary hub must explicitly remove AGY_TOOLKIT_DISABLE_LS_BRIDGE"
+        );
+        assert_eq!(
+            primary_envs.get("AGY_ORCHESTRATOR_DATA_DIR"),
+            Some(&None),
+            "primary hub must strip inherited isolated-cli-bridge AGY_ORCHESTRATOR_DATA_DIR"
+        );
+
+        // 3) Tier-3 primary hub preserves an explicit non-isolated custom data dir
+        let custom_dir = PathBuf::from(r"C:\custom\carbon-loop");
+        let mut custom_cmd = Command::new("agy");
+        configure_primary_hub_env_with(&mut custom_cmd, Some(&custom_dir));
+        let custom_envs: std::collections::HashMap<_, _> = custom_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            custom_envs.get("AGY_TOOLKIT_DISABLE_LS_BRIDGE"),
+            Some(&None)
+        );
+        assert!(
+            !custom_envs.contains_key("AGY_ORCHESTRATOR_DATA_DIR"),
+            "non-isolated AGY_ORCHESTRATOR_DATA_DIR should be inherited undisturbed"
+        );
     }
 }

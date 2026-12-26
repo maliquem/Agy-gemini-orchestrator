@@ -1,13 +1,20 @@
 pub mod bridge_client;
+pub mod delivery_queue;
 pub mod plugins;
 pub mod services;
 pub mod telemetry;
 pub mod webview_manager;
 
 use bridge_client::{
-    apply_bridge_headers, encode_base64_into, parse_bridge_status_payload,
-    parse_public_tunnel_fields, BridgeConnectionState, CycleSummary, HostConfig, McpTelemetry,
-    NoticeItem, RepoSummary, SseParser, WatchdogEngine, COLD_MCP_THRESHOLD_SECS,
+    apply_bridge_headers, build_continue_cycle_prompt, detect_mcp_tool_failure_in_prose,
+    encode_base64_into, enrich_cycles_with_tabs, infer_tab_repo_binding,
+    parse_bridge_status_payload, parse_drive_status_snapshot, parse_public_tunnel_fields,
+    should_auto_continue_tab, BridgeConnectionState, ColabWatchJobItem, CycleSummary,
+    DriveStatusSnapshot, DriveTransferItem, HostConfig, McpTelemetry, NoticeItem, RepoSummary,
+    SseParser, WatchdogEngine, COLD_MCP_THRESHOLD_SECS,
+};
+use delivery_queue::{
+    DeadLetterItem, DeliveryManager, DeliveryResult, QueuedDelivery, DEFAULT_WAIT_TIMEOUT_MS,
 };
 use plugins::{
     default_plugins_dir, find_usage_monitor_dir, install_plugin_in_dir, now_unix_secs,
@@ -16,7 +23,7 @@ use plugins::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use services::{parse_host_port, ServiceManager};
+use services::{is_local_orchestrator_healthy, parse_host_port, ServiceManager};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -29,17 +36,20 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Webview, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use telemetry::{
-    collect_toolkit_telemetry, fila_build_dir, is_noteworthy_activity, local_app_data_dir,
-    now_iso_utc, parse_iso_utc_to_unix_secs, toolkit_data_dir, user_home_dir, ActivityTailer,
-    QueueDiffTracker, ToolkitTelemetry,
+    carbon_loop_dir, clear_carbon_user_stopped, collect_toolkit_telemetry, fila_build_dir,
+    is_noteworthy_activity, local_app_data_dir, now_iso_utc, now_unix_ms,
+    parse_iso_utc_to_unix_secs, should_auto_spawn_local_orchestrator, toolkit_data_dir,
+    user_home_dir, ActivityTailer, QueueDiffTracker, ToolkitTelemetry,
 };
-use tokio::sync::{watch, Mutex, Notify, RwLock};
+use tokio::sync::{oneshot, watch, Mutex, Notify, RwLock};
 use webview_manager::{
-    clamp_dock_width, clamp_split_ratio, close_child_webview, eval_actuate_decision,
-    eval_actuate_decision_with_wait, open_or_focus_child_webview_in_bounds, relayout_all_children,
-    resolve_pane_bounds, sync_hub_webview_after_failover, validate_child_url,
-    DecisionActuationRequest, DecisionCardPayload, TabEntry, TabKind, TabStatus,
-    DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
+    build_click_continue_generating_script, build_export_recent_turns_script,
+    build_retry_last_turn_script, clamp_dock_width, clamp_split_ratio, close_child_webview,
+    eval_actuate_decision_with_wait, eval_script_in_webview,
+    open_or_focus_child_webview_in_bounds, relayout_all_children, resolve_pane_bounds,
+    sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
+    DecisionActuationRequest, DecisionCardPayload, GeminiLiveTelemetry, ImageAttachmentPayload,
+    PendingQuestionPayload, TabEntry, TabKind, TabStatus, DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
 };
 
 const MAX_NOTICES: usize = 200;
@@ -57,6 +67,9 @@ const ACTUATE_WAKE_TIMEOUT_MS: u64 = 6_000;
 const ACTUATE_WAKE_POLL_MS: u64 = 250;
 const MAX_VISUAL_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_VISUAL_ARTIFACT_INDEX: usize = 4;
+const MAX_AUTO_CONTINUE_STREAK: u8 = 3;
+const MAX_AUTO_RETRY_ERRORS: u8 = 2;
+const DELIVERY_SWEEP_TICK_SECS: u64 = 2;
 
 #[derive(Default)]
 struct TunnelWatchdogState {
@@ -171,7 +184,15 @@ pub struct PersistedTabRecord {
     #[serde(default)]
     pub bound_repo: Option<String>,
     #[serde(default)]
+    pub repo_binding_source: Option<String>,
+    #[serde(default)]
+    pub auto_continue: bool,
+    #[serde(default)]
     pub plugin_slug: Option<String>,
+    #[serde(default)]
+    pub mentioned_cycle_ids: Vec<String>,
+    #[serde(default)]
+    pub mentioned_conversation_ids: Vec<String>,
     #[serde(default)]
     pub hibernated: bool,
     #[serde(default)]
@@ -232,6 +253,10 @@ pub struct AppSnapshot {
     pub ram_guard_minutes: u32,
     pub host_config: HostConfig,
     pub bridge_status: BridgeConnectionState,
+    #[serde(default)]
+    pub drive_status: DriveStatusSnapshot,
+    #[serde(default)]
+    pub nb3_status: Option<Value>,
     pub cycles: Vec<CycleSummary>,
     pub repos: Vec<RepoSummary>,
     pub notices: Vec<NoticeItem>,
@@ -253,6 +278,8 @@ struct CoreState {
     bridge_ready_counts: HashMap<String, u64>,
     host_config: HostConfig,
     bridge_status: BridgeConnectionState,
+    drive_status: DriveStatusSnapshot,
+    nb3_status: Option<Value>,
     mcp_telemetry: McpTelemetry,
     cycles: Vec<CycleSummary>,
     repos: Vec<RepoSummary>,
@@ -263,14 +290,27 @@ struct CoreState {
     watchdog: WatchdogEngine,
     tunnel_watchdog: TunnelWatchdogState,
     last_poll_cycle_notice_at: Option<u64>,
+    last_question_notice_keys: HashMap<String, String>,
+    last_pushed_tab_state_sig: String,
+    client_instance_id: String,
+    delivery: DeliveryManager,
+    export_turn_waiters: HashMap<String, oneshot::Sender<Vec<Value>>>,
+    auto_continue_streaks: HashMap<String, u8>,
+    auto_retry_streaks: HashMap<String, (u8, u64)>,
+    mcp_self_heal_attempted: HashSet<String>,
+    last_selector_health_overall: HashMap<String, String>,
 }
 
-fn parse_gemini_label_num(label: &str) -> Option<u64> {
-    label.strip_prefix("gemini-")?.parse::<u64>().ok()
+fn parse_numbered_tab_label(label: &str) -> Option<u64> {
+    label
+        .strip_prefix("gemini-")
+        .or_else(|| label.strip_prefix("colab-"))?
+        .parse::<u64>()
+        .ok()
 }
 
 fn bump_tab_counter_from_labels<'a>(labels: impl Iterator<Item = &'a str>) {
-    let max_num = labels.filter_map(parse_gemini_label_num).max();
+    let max_num = labels.filter_map(parse_numbered_tab_label).max();
     if let Some(n) = max_num {
         TAB_COUNTER.fetch_max(n.saturating_add(1), Ordering::AcqRel);
     }
@@ -285,9 +325,17 @@ fn sanitize_persisted_workspace(mut raw: PersistedWorkspaceState) -> PersistedWo
             continue;
         }
         rec.label = trimmed_label;
-        let allow_file = matches!(rec.kind, TabKind::AgyToolkit | TabKind::PluginPanel);
-        let Ok(validated_url) = validate_child_url(&rec.url, allow_file) else {
-            continue;
+        let validated_url = if rec.kind == TabKind::Colab {
+            let Ok(u) = validate_colab_url(&rec.url) else {
+                continue;
+            };
+            u
+        } else {
+            let allow_file = matches!(rec.kind, TabKind::AgyToolkit | TabKind::PluginPanel);
+            let Ok(u) = validate_child_url(&rec.url, allow_file) else {
+                continue;
+            };
+            u
         };
         rec.url = validated_url.to_string();
         if rec.title.trim().is_empty() {
@@ -421,12 +469,32 @@ impl CoreState {
                         url: rec.url,
                         chat_id: rec.chat_id,
                         bound_repo: rec.bound_repo,
+                        repo_binding_source: rec.repo_binding_source,
+                        auto_continue: rec.auto_continue,
                         status,
                         hibernated: rec.hibernated,
                         user_typing_active: false,
                         active_decision_card: None,
-                        mentioned_cycle_ids: Vec::new(),
-                        mentioned_conversation_ids: Vec::new(),
+                        pending_question: None,
+                        live_telemetry: None,
+                        mentioned_cycle_ids: rec
+                            .mentioned_cycle_ids
+                            .into_iter()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect(),
+                        mentioned_conversation_ids: rec
+                            .mentioned_conversation_ids
+                            .into_iter()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect(),
                         updated_at,
                         last_active_unix_secs: last_active,
                         plugin_slug: rec.plugin_slug,
@@ -469,22 +537,36 @@ impl CoreState {
             bridge_ready_counts: HashMap::new(),
             host_config,
             bridge_status,
+            drive_status: DriveStatusSnapshot::default(),
+            nb3_status: None,
             mcp_telemetry: McpTelemetry::default(),
             cycles: Vec::new(),
             repos: Vec::new(),
             notices: initial_notices,
             plugins,
-            usage_monitor: UsageMonitorTelemetry {
-                installed: false,
-                source: "initializing".into(),
-                raw_summary: "Verificando Usage Monitor...".into(),
-                updated_at: now_iso_utc(),
-                ..Default::default()
+            usage_monitor: match (default_plugins_dir(), user_home_dir()) {
+                (Some(pd), Some(hd)) => plugins::read_initial_usage_monitor_telemetry(&pd, &hd),
+                _ => UsageMonitorTelemetry {
+                    installed: false,
+                    source: "initializing".into(),
+                    raw_summary: "Verificando Usage Monitor...".into(),
+                    updated_at: now_iso_utc(),
+                    ..Default::default()
+                },
             },
             toolkit,
             watchdog: WatchdogEngine::default(),
             tunnel_watchdog: TunnelWatchdogState::default(),
             last_poll_cycle_notice_at: None,
+            last_question_notice_keys: HashMap::new(),
+            last_pushed_tab_state_sig: String::new(),
+            client_instance_id: format!("desktop_{}_{}", std::process::id(), now_secs),
+            delivery: DeliveryManager::default(),
+            export_turn_waiters: HashMap::new(),
+            auto_continue_streaks: HashMap::new(),
+            auto_retry_streaks: HashMap::new(),
+            mcp_self_heal_attempted: HashSet::new(),
+            last_selector_health_overall: HashMap::new(),
         }
     }
 
@@ -503,7 +585,29 @@ impl CoreState {
                     url: t.url.clone(),
                     chat_id: t.chat_id.clone(),
                     bound_repo: t.bound_repo.clone(),
+                    repo_binding_source: t.repo_binding_source.clone(),
+                    auto_continue: t.auto_continue,
                     plugin_slug: t.plugin_slug.clone(),
+                    mentioned_cycle_ids: t
+                        .mentioned_cycle_ids
+                        .iter()
+                        .rev()
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect(),
+                    mentioned_conversation_ids: t
+                        .mentioned_conversation_ids
+                        .iter()
+                        .rev()
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect(),
                     hibernated: t.hibernated,
                     last_active_unix_secs: t.last_active_unix_secs,
                     updated_at: t.updated_at.clone(),
@@ -519,7 +623,13 @@ impl CoreState {
         }
     }
 
+    fn refresh_cycle_links(&mut self) {
+        enrich_cycles_with_tabs(&mut self.cycles, &self.tabs);
+    }
+
     fn snapshot(&self) -> AppSnapshot {
+        let mut cycles = self.cycles.clone();
+        enrich_cycles_with_tabs(&mut cycles, &self.tabs);
         AppSnapshot {
             tabs: self.tabs.clone(),
             active_tab_label: self.active_tab_label.clone(),
@@ -531,7 +641,9 @@ impl CoreState {
             ram_guard_minutes: self.ram_guard_minutes,
             host_config: self.host_config.clone(),
             bridge_status: self.bridge_status.clone(),
-            cycles: self.cycles.clone(),
+            drive_status: self.drive_status.clone(),
+            nb3_status: self.nb3_status.clone(),
+            cycles,
             repos: self.repos.clone(),
             notices: self.notices.clone(),
             plugins: self.plugins.clone(),
@@ -830,7 +942,7 @@ async fn resolve_live_tab_target_with(
             }
             Ok((validated.to_string(), None))
         }
-        TabKind::Gemini | TabKind::AgyRemote => Ok((tab.url.clone(), None)),
+        TabKind::Gemini | TabKind::Colab | TabKind::AgyRemote => Ok((tab.url.clone(), None)),
     }
 }
 
@@ -870,9 +982,123 @@ fn ensure_shell_webview(webview: &Webview) -> Result<(), String> {
 
 fn is_allowed_child_hotkey_webview(label: &str) -> bool {
     label.starts_with("gemini-")
+        || label.starts_with("colab-")
         || label.starts_with("agy-")
         || label.starts_with("toolkit-")
         || label.starts_with("usage-")
+}
+
+/// Strictly validate an outbound Google OAuth authorization URL before launching the OS browser.
+fn validate_google_oauth_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '$' | '|' | ';' | '<' | '>'))
+    {
+        return Err("Invalid OAuth URL characters.".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid OAuth URL: {e}"))?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("accounts.google.com") {
+        return Err("OAuth URL must target https://accounts.google.com/.".into());
+    }
+    let serialized = parsed.to_string();
+    if !serialized.starts_with("https://accounts.google.com/") {
+        return Err("OAuth URL must start with https://accounts.google.com/.".into());
+    }
+    Ok(serialized)
+}
+
+fn open_oauth_url_in_system_browser(validated_url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(validated_url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed opening OAuth browser via rundll32: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(validated_url)
+            .spawn()
+            .map_err(|e| format!("Failed opening OAuth browser: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(validated_url)
+            .spawn()
+            .map_err(|e| format!("Failed opening OAuth browser: {e}"))?;
+        return Ok(());
+    }
+}
+
+fn extract_colab_notebook_id(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let idx = if segments.first() == Some(&"u")
+        && segments
+            .get(1)
+            .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    {
+        2
+    } else {
+        0
+    };
+    if host == "colab.research.google.com" && segments.get(idx) == Some(&"drive") {
+        return segments
+            .get(idx + 1)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if host == "drive.google.com"
+        && segments.get(idx) == Some(&"file")
+        && segments.get(idx + 1) == Some(&"d")
+    {
+        return segments
+            .get(idx + 2)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    None
+}
+
+fn is_non_root_colab_url(parsed: &url::Url) -> bool {
+    let p = parsed.path().trim_matches('/');
+    !p.is_empty()
+}
+
+fn find_matching_colab_tab<'a>(tabs: &'a [TabEntry], parsed: &url::Url) -> Option<&'a TabEntry> {
+    if !is_non_root_colab_url(parsed) {
+        return None;
+    }
+    let normalized_target = parsed.as_str().trim_end_matches('/');
+    let target_id = extract_colab_notebook_id(normalized_target);
+    tabs.iter().find(|t| {
+        if t.kind != TabKind::Colab {
+            return false;
+        }
+        if t.url.trim().trim_end_matches('/').eq_ignore_ascii_case(normalized_target) {
+            return true;
+        }
+        if let (Some(want), Some(have)) = (target_id.as_deref(), extract_colab_notebook_id(&t.url)) {
+            return want == have;
+        }
+        false
+    })
 }
 
 fn is_allowed_child_hotkey_action(action: &str) -> bool {
@@ -1020,6 +1246,988 @@ fn emit_tabs_event(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_tabs_and_cycles_event(
+    app: &AppHandle,
+    tabs: &[TabEntry],
+    cycles: &[CycleSummary],
+    active_tab_label: &Option<String>,
+    split_enabled: bool,
+    secondary_tab_label: &Option<String>,
+    split_ratio: f64,
+) {
+    let _ = app.emit(
+        "agy:tabs-updated",
+        json!({
+            "tabs": tabs,
+            "cycles": cycles,
+            "activeTabLabel": active_tab_label,
+            "splitEnabled": split_enabled,
+            "secondaryTabLabel": secondary_tab_label,
+            "splitRatio": split_ratio,
+        }),
+    );
+}
+
+fn parse_pending_question(val: Option<&Value>) -> Option<PendingQuestionPayload> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    let mut parsed = serde_json::from_value::<PendingQuestionPayload>(v.clone()).ok()?;
+    let trimmed: String = parsed.question_text.trim().chars().take(360).collect();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parsed.question_text = trimmed;
+    if parsed.kind.trim().is_empty() {
+        parsed.kind = "direct_question".into();
+    }
+    if parsed.confidence.trim().is_empty() {
+        parsed.confidence = "medium".into();
+    }
+    if parsed.detected_at.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        parsed.detected_at = Some(now_iso_utc());
+    }
+    Some(parsed)
+}
+
+fn extract_tail_excerpt(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    chars[chars.len() - max_chars..].iter().collect()
+}
+
+fn build_desktop_tab_state_payload(client_instance_id: &str, tabs: &[TabEntry]) -> (String, Value) {
+    let items: Vec<Value> = tabs
+        .iter()
+        .filter(|t| t.kind == TabKind::Gemini)
+        .map(|t| {
+            json!({
+                "label": t.label,
+                "title": t.title,
+                "url": t.url,
+                "chatId": t.chat_id,
+                "status": t.status,
+                "hibernated": t.hibernated,
+                "boundRepo": t.bound_repo,
+                "repoBindingSource": t.repo_binding_source,
+                "autoContinue": t.auto_continue,
+                "pendingQuestion": t.pending_question,
+                "activeDecisionCard": t.active_decision_card,
+                "liveTelemetry": t.live_telemetry,
+                "mentionedCycleIds": t.mentioned_cycle_ids,
+                "mentionedConversationIds": t.mentioned_conversation_ids,
+                "updatedAt": t.updated_at,
+            })
+        })
+        .collect();
+    let sig_items: Vec<Value> = tabs
+        .iter()
+        .filter(|t| t.kind == TabKind::Gemini)
+        .map(|t| {
+            json!({
+                "l": t.label,
+                "t": t.title,
+                "s": t.status,
+                "h": t.hibernated,
+                "r": t.bound_repo,
+                "a": t.auto_continue,
+                "q": t.pending_question.as_ref().map(|q| (&q.turn_hash, &q.question_text)),
+                "c": t.mentioned_cycle_ids,
+                "cid": t.chat_id,
+            })
+        })
+        .collect();
+    let sig = serde_json::to_string(&sig_items).unwrap_or_default();
+    let body = json!({
+        "source": "desktop",
+        "clientInstanceId": client_instance_id,
+        "tabs": items,
+    });
+    (sig, body)
+}
+
+fn spawn_push_desktop_tab_state(
+    core: Arc<RwLock<CoreState>>,
+    http: reqwest::Client,
+    force: bool,
+) {
+    tauri::async_runtime::spawn(async move {
+        let maybe_req = {
+            let mut guard = core.write().await;
+            let (sig, body) =
+                build_desktop_tab_state_payload(&guard.client_instance_id, &guard.tabs);
+            if !force && sig == guard.last_pushed_tab_state_sig {
+                None
+            } else {
+                guard.last_pushed_tab_state_sig = sig;
+                Some((guard.host_config.clone(), body))
+            }
+        };
+        let Some((cfg, body)) = maybe_req else {
+            return;
+        };
+        let url = format!("{}/bridge/tab-state", cfg.base_url);
+        let _ = apply_bridge_headers(http.post(&url).json(&body), &cfg)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+    });
+}
+
+fn is_telemetry_actively_streaming(tab: &TabEntry) -> bool {
+    tab.live_telemetry
+        .as_ref()
+        .map(|lt| {
+            matches!(
+                lt.activity.as_str(),
+                "thinking" | "calling_tool" | "generating"
+            )
+        })
+        .unwrap_or(false)
+}
+
+async fn try_acquire_dispatch_lease(
+    core: &Arc<RwLock<CoreState>>,
+    http: &reqwest::Client,
+    key: &str,
+    chat_id: Option<&str>,
+    cycle_id: Option<&str>,
+    reason: &str,
+) -> bool {
+    let (cfg, client_id) = {
+        let guard = core.read().await;
+        (guard.host_config.clone(), guard.client_instance_id.clone())
+    };
+    let url = format!("{}/bridge/dispatch-lease", cfg.base_url);
+    let mut body = json!({
+        "key": key,
+        "source": "desktop",
+        "clientInstanceId": client_id,
+        "reason": reason,
+        "ttlSec": 45,
+    });
+    if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["chatId"] = json!(cid);
+    }
+    if let Some(cyc) = cycle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["cycleId"] = json!(cyc);
+    }
+    let Ok(resp) = apply_bridge_headers(http.post(&url).json(&body), &cfg)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return true;
+    };
+    if !resp.status().is_success() {
+        return true;
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return true;
+    };
+    val.get("granted").and_then(Value::as_bool).unwrap_or(true)
+}
+
+async fn emit_dead_letter_notice(
+    app: &AppHandle,
+    core: &Arc<RwLock<CoreState>>,
+    dl: DeadLetterItem,
+) {
+    let (notice, muted) = {
+        let mut guard = core.write().await;
+        let tab_title = guard
+            .tabs
+            .iter()
+            .find(|t| t.label == dl.tab_label)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| dl.tab_label.clone());
+        let mut n = NoticeItem::simple(
+            "gemini",
+            "error",
+            format!("Falha ao entregar prompt · {tab_title}"),
+            format!(
+                "{} (erro: {}, {} tentativa(s)). Clique em Reenviar para tentar novamente.",
+                dl.context_label, dl.last_error, dl.attempts
+            ),
+        );
+        n.tab_label = Some(dl.tab_label.clone());
+        n.retry_delivery = Some(json!({
+            "cmd": "actuate_gemini_decision",
+            "args": {
+                "label": dl.tab_label,
+                "request": dl.request,
+            }
+        }));
+        (guard.push_notice(n), guard.muted)
+    };
+    emit_notice_and_maybe_toast(app, &notice, muted, true);
+}
+
+enum DeliveryOutcome {
+    Delivered(DeliveryResult),
+    Queued {
+        delivery_id: String,
+        reason: String,
+    },
+    Failed(DeliveryResult),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_prompt_with_core(
+    app: &AppHandle,
+    core: &Arc<RwLock<CoreState>>,
+    persister: &WorkspacePersister,
+    http: &reqwest::Client,
+    label: &str,
+    mut request: DecisionActuationRequest,
+    focus: bool,
+    dedupe_key: Option<String>,
+    context_label: &str,
+    queue_on_busy_or_transient: bool,
+) -> Result<DeliveryOutcome, String> {
+    let max_retries = request
+        .max_retries
+        .unwrap_or(if queue_on_busy_or_transient { 3 } else { 0 });
+    request.max_retries = Some(max_retries);
+
+    let (is_gemini, busy_reason) = {
+        let guard = core.read().await;
+        match guard.tabs.iter().find(|t| t.label == label) {
+            Some(tab) => {
+                let is_g = tab.kind == TabKind::Gemini;
+                let reason = if !is_g {
+                    None
+                } else if tab.user_typing_active {
+                    Some("user_typing")
+                } else if tab.status == TabStatus::Streaming || is_telemetry_actively_streaming(tab) {
+                    Some("streaming_active")
+                } else {
+                    None
+                };
+                (is_g, reason)
+            }
+            None => return Err(format!("Tab '{label}' not found.")),
+        }
+    };
+
+    if is_gemini {
+        if let Some(reason) = busy_reason {
+            if queue_on_busy_or_transient && max_retries > 0 {
+                let delivery_id = request
+                    .delivery_id
+                    .clone()
+                    .unwrap_or_else(DeliveryManager::next_delivery_id);
+                request.delivery_id = Some(delivery_id.clone());
+                let queued = QueuedDelivery {
+                    delivery_id: delivery_id.clone(),
+                    tab_label: label.to_string(),
+                    request,
+                    dedupe_key,
+                    attempts: 0,
+                    max_retries,
+                    next_attempt_at_ms: now_unix_ms().saturating_add(1_500),
+                    last_error: Some(reason.to_string()),
+                    context_label: context_label.to_string(),
+                };
+                core.write().await.delivery.enqueue(queued);
+                return Ok(DeliveryOutcome::Queued {
+                    delivery_id,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    }
+
+    let js_wait_ms = if is_gemini {
+        wake_gemini_tab_with_core(app, core, persister, http, label, focus)
+            .await?
+            .0
+    } else {
+        0
+    };
+
+    let delivery_id = request
+        .delivery_id
+        .clone()
+        .unwrap_or_else(DeliveryManager::next_delivery_id);
+    request.delivery_id = Some(delivery_id.clone());
+
+    let rx = {
+        let mut guard = core.write().await;
+        guard.delivery.register_waiter(delivery_id.clone())
+    };
+
+    if let Err(eval_err) = eval_actuate_decision_with_wait(app, label, &request, js_wait_ms) {
+        core.write().await.delivery.cancel_waiter(&delivery_id);
+        return Err(eval_err);
+    }
+
+    let timeout_ms = DEFAULT_WAIT_TIMEOUT_MS.saturating_add(js_wait_ms);
+    let result = match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => DeliveryResult {
+            delivery_id: delivery_id.clone(),
+            ok: false,
+            error_reason: Some("waiter_cancelled".into()),
+            ..Default::default()
+        },
+        Err(_) => {
+            core.write().await.delivery.cancel_waiter(&delivery_id);
+            DeliveryResult {
+                delivery_id: delivery_id.clone(),
+                ok: false,
+                error_reason: Some("bridge_timeout".into()),
+                ..Default::default()
+            }
+        }
+    };
+
+    if result.ok {
+        return Ok(DeliveryOutcome::Delivered(result));
+    }
+
+    let err_reason = result
+        .error_reason
+        .clone()
+        .unwrap_or_else(|| "delivery_failed".into());
+
+    if queue_on_busy_or_transient
+        && max_retries > 0
+        && DeliveryManager::is_transient_reason(Some(&err_reason))
+    {
+        let backoff = DeliveryManager::compute_backoff_ms(0, result.suggested_backoff_ms);
+        let queued = QueuedDelivery {
+            delivery_id: delivery_id.clone(),
+            tab_label: label.to_string(),
+            request,
+            dedupe_key,
+            attempts: 1,
+            max_retries,
+            next_attempt_at_ms: now_unix_ms().saturating_add(backoff),
+            last_error: Some(err_reason.clone()),
+            context_label: context_label.to_string(),
+        };
+        core.write().await.delivery.enqueue(queued);
+        return Ok(DeliveryOutcome::Queued {
+            delivery_id,
+            reason: err_reason,
+        });
+    }
+
+    Ok(DeliveryOutcome::Failed(result))
+}
+
+async fn attempt_queued_delivery(
+    app: &AppHandle,
+    core: &Arc<RwLock<CoreState>>,
+    persister: &WorkspacePersister,
+    http: &reqwest::Client,
+    mut item: QueuedDelivery,
+) {
+    let tab_exists = {
+        let guard = core.read().await;
+        guard
+            .tabs
+            .iter()
+            .any(|t| t.label == item.tab_label && t.kind == TabKind::Gemini)
+    };
+    if !tab_exists {
+        return;
+    }
+
+    let js_wait_ms = match wake_gemini_tab_with_core(
+        app,
+        core,
+        persister,
+        http,
+        &item.tab_label,
+        false,
+    )
+    .await
+    {
+        Ok((wait_ms, _)) => wait_ms,
+        Err(err) => {
+            let dead = {
+                let mut guard = core.write().await;
+                guard
+                    .delivery
+                    .record_attempt_failure(item, &err, None, now_unix_ms())
+            };
+            if let Some(dl) = dead {
+                emit_dead_letter_notice(app, core, dl).await;
+            }
+            return;
+        }
+    };
+
+    let attempt_dlv_id = DeliveryManager::next_delivery_id();
+    item.delivery_id = attempt_dlv_id.clone();
+    item.request.delivery_id = Some(attempt_dlv_id.clone());
+
+    let rx = {
+        let mut guard = core.write().await;
+        guard.delivery.register_waiter(attempt_dlv_id.clone())
+    };
+
+    if let Err(err) =
+        eval_actuate_decision_with_wait(app, &item.tab_label, &item.request, js_wait_ms)
+    {
+        core.write().await.delivery.cancel_waiter(&attempt_dlv_id);
+        let dead = {
+            let mut guard = core.write().await;
+            guard
+                .delivery
+                .record_attempt_failure(item, &err, None, now_unix_ms())
+        };
+        if let Some(dl) = dead {
+            emit_dead_letter_notice(app, core, dl).await;
+        }
+        return;
+    }
+
+    let timeout_ms = DEFAULT_WAIT_TIMEOUT_MS.saturating_add(js_wait_ms);
+    let result = match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(res)) => res,
+        _ => {
+            core.write().await.delivery.cancel_waiter(&attempt_dlv_id);
+            DeliveryResult {
+                delivery_id: attempt_dlv_id,
+                ok: false,
+                error_reason: Some("bridge_timeout".into()),
+                ..Default::default()
+            }
+        }
+    };
+
+    if result.ok {
+        let now_secs = now_unix_secs();
+        let (tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, notices_snap) = {
+            let mut guard = core.write().await;
+            if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == item.tab_label) {
+                if item.request.mode == "card_option" {
+                    t.active_decision_card = None;
+                    if t.status == TabStatus::WaitingDecision {
+                        t.status = TabStatus::Idle;
+                    }
+                }
+                if t.pending_question.is_some() || t.status == TabStatus::WaitingQuestion {
+                    t.pending_question = None;
+                    if t.status == TabStatus::WaitingQuestion {
+                        t.status = TabStatus::Idle;
+                    }
+                }
+                t.last_active_unix_secs = now_secs;
+                t.updated_at = now_iso_utc();
+            }
+            guard.last_question_notice_keys.remove(&item.tab_label);
+            let mut resolved_any = false;
+            for n in &mut guard.notices {
+                if n.tab_label.as_deref() == Some(item.tab_label.as_str())
+                    && (n.decision_card.is_some() || n.category == "decision")
+                    && !n.resolved
+                {
+                    n.resolved = true;
+                    resolved_any = true;
+                }
+            }
+            guard.refresh_cycle_links();
+            (
+                guard.tabs.clone(),
+                guard.cycles.clone(),
+                guard.active_tab_label.clone(),
+                guard.split_enabled,
+                guard.secondary_tab_label.clone(),
+                guard.split_ratio,
+                if resolved_any {
+                    Some(guard.notices.clone())
+                } else {
+                    None
+                },
+            )
+        };
+        if let Some(notices) = notices_snap {
+            let _ = app.emit("agy:state-sync", json!({ "notices": notices }));
+        }
+        emit_tabs_and_cycles_event(
+            app,
+            &tabs_snap,
+            &cycles_snap,
+            &active_snap,
+            split_en,
+            &sec_snap,
+            split_r,
+        );
+        spawn_push_desktop_tab_state(core.clone(), http.clone(), false);
+        return;
+    }
+
+    let err_reason = result
+        .error_reason
+        .unwrap_or_else(|| "delivery_failed".into());
+    let dead = {
+        let mut guard = core.write().await;
+        guard.delivery.record_attempt_failure(
+            item,
+            &err_reason,
+            result.suggested_backoff_ms,
+            now_unix_ms(),
+        )
+    };
+    if let Some(dl) = dead {
+        emit_dead_letter_notice(app, core, dl).await;
+    }
+}
+
+fn spawn_flush_tab_delivery_queue(
+    app: AppHandle,
+    core: Arc<RwLock<CoreState>>,
+    persister: WorkspacePersister,
+    http: reqwest::Client,
+    label: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        let next_item = {
+            let mut guard = core.write().await;
+            let is_busy = guard
+                .tabs
+                .iter()
+                .find(|t| t.label == label)
+                .map(|t| {
+                    t.hibernated
+                        || t.user_typing_active
+                        || t.status == TabStatus::Streaming
+                        || is_telemetry_actively_streaming(t)
+                })
+                .unwrap_or(true);
+            if is_busy {
+                None
+            } else {
+                guard.delivery.take_due_for_tab(&label, now_unix_ms())
+            }
+        };
+        if let Some(item) = next_item {
+            attempt_queued_delivery(&app, &core, &persister, &http, item).await;
+        }
+    });
+}
+
+fn spawn_delivery_sweep_loop(
+    app: AppHandle,
+    core: Arc<RwLock<CoreState>>,
+    persister: WorkspacePersister,
+    http: reqwest::Client,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(DELIVERY_SWEEP_TICK_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let due_items = {
+                let mut guard = core.write().await;
+                let busy_tabs: HashSet<String> = guard
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.hibernated
+                            || t.user_typing_active
+                            || t.status == TabStatus::Streaming
+                            || is_telemetry_actively_streaming(t)
+                    })
+                    .map(|t| t.label.clone())
+                    .collect();
+                guard.delivery.take_all_due(now_unix_ms(), &busy_tabs)
+            };
+            for item in due_items {
+                let app_c = app.clone();
+                let core_c = core.clone();
+                let pers_c = persister.clone();
+                let http_c = http.clone();
+                tauri::async_runtime::spawn(async move {
+                    attempt_queued_delivery(&app_c, &core_c, &pers_c, &http_c, item).await;
+                });
+            }
+        }
+    });
+}
+
+async fn run_correlated_helper_script(
+    app: &AppHandle,
+    core: &Arc<RwLock<CoreState>>,
+    label: &str,
+    build_script: impl FnOnce(&str) -> String,
+    timeout_ms: u64,
+) -> Result<DeliveryResult, String> {
+    let dlv_id = DeliveryManager::next_delivery_id();
+    let script = build_script(&dlv_id);
+    let rx = {
+        let mut guard = core.write().await;
+        guard.delivery.register_waiter(dlv_id.clone())
+    };
+    if let Err(err) = eval_script_in_webview(app, label, &script) {
+        core.write().await.delivery.cancel_waiter(&dlv_id);
+        return Err(err);
+    }
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(res)) => Ok(res),
+        _ => {
+            core.write().await.delivery.cancel_waiter(&dlv_id);
+            Ok(DeliveryResult {
+                delivery_id: dlv_id,
+                ok: false,
+                error_reason: Some("bridge_timeout".into()),
+                ..Default::default()
+            })
+        }
+    }
+}
+
+async fn export_recent_turns_from_tab(
+    app: &AppHandle,
+    core: &Arc<RwLock<CoreState>>,
+    label: &str,
+    max_turns: u8,
+) -> Vec<Value> {
+    if app.get_webview(label).is_none() {
+        return Vec::new();
+    }
+    let req_id = DeliveryManager::next_delivery_id();
+    let script = build_export_recent_turns_script(&req_id, max_turns);
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut guard = core.write().await;
+        guard.export_turn_waiters.insert(req_id.clone(), tx);
+    }
+    if eval_script_in_webview(app, label, &script).is_err() {
+        core.write().await.export_turn_waiters.remove(&req_id);
+        return Vec::new();
+    }
+    match tokio::time::timeout(Duration::from_millis(2_500), rx).await {
+        Ok(Ok(turns)) => turns,
+        _ => {
+            core.write().await.export_turn_waiters.remove(&req_id);
+            Vec::new()
+        }
+    }
+}
+
+fn find_gemini_tab_for_nb3<'a>(
+    tabs: &'a [TabEntry],
+    tab_label: Option<&str>,
+    chat_id: Option<&str>,
+    repo: Option<&str>,
+) -> Option<&'a TabEntry> {
+    let gemini: Vec<&TabEntry> = tabs.iter().filter(|t| t.kind == TabKind::Gemini).collect();
+    if let Some(lbl) = tab_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(t) = gemini.iter().copied().find(|t| t.label == lbl) {
+            return Some(t);
+        }
+    }
+    if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(t) = gemini
+            .iter()
+            .copied()
+            .find(|t| t.chat_id.as_deref() == Some(cid))
+        {
+            return Some(t);
+        }
+    }
+    if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        let target_base = repo_basename_lower(r);
+        let target_lower = r.to_ascii_lowercase();
+        let matches_repo = |t: &&TabEntry| {
+            t.bound_repo
+                .as_deref()
+                .map(|br| {
+                    let bl = br.trim().to_ascii_lowercase();
+                    let bb = repo_basename_lower(br);
+                    !bl.is_empty() && (bl == target_lower || bb == target_base)
+                })
+                .unwrap_or(false)
+        };
+        if let Some(t) = gemini
+            .iter()
+            .copied()
+            .find(|t| !t.hibernated && matches_repo(t))
+        {
+            return Some(t);
+        }
+        if let Some(t) = gemini
+            .iter()
+            .copied()
+            .find(|t| t.hibernated && matches_repo(t))
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
+async fn wake_gemini_tab_with_core(
+    app: &AppHandle,
+    core: &Arc<RwLock<CoreState>>,
+    persister: &WorkspacePersister,
+    http: &reqwest::Client,
+    label: &str,
+    focus: bool,
+) -> Result<(u64, bool), String> {
+    enum WakeAction {
+        AlreadyReady,
+        Wake {
+            tab: TabEntry,
+            is_primary: bool,
+            is_secondary: bool,
+            prior_ready: u64,
+            layout_before: LayoutSnapshot,
+        },
+        ColdBridge {
+            prior_ready: u64,
+        },
+    }
+
+    let action = {
+        let guard = core.read().await;
+        let tab = guard
+            .tabs
+            .iter()
+            .find(|t| t.label == label)
+            .cloned()
+            .ok_or_else(|| format!("Tab '{label}' not found."))?;
+        if tab.kind != TabKind::Gemini {
+            return Err(format!("Tab '{label}' is not a Gemini tab."));
+        }
+        let prior_ready = guard.bridge_ready_counts.get(label).copied().unwrap_or(0);
+        if tab.hibernated || app.get_webview(label).is_none() {
+            let is_primary = focus || guard.active_tab_label.as_deref() == Some(label);
+            let is_secondary = !focus
+                && guard.effective_split()
+                && guard.secondary_tab_label.as_deref() == Some(label);
+            WakeAction::Wake {
+                tab,
+                is_primary,
+                is_secondary,
+                prior_ready,
+                layout_before: guard.layout_state(),
+            }
+        } else if prior_ready == 0 {
+            WakeAction::ColdBridge { prior_ready }
+        } else {
+            WakeAction::AlreadyReady
+        }
+    };
+
+    let mut js_wait_ms: u64 = 0;
+    let mut prior_ready_to_wait: Option<u64> = None;
+    let mut woke_from_hibernation = false;
+
+    match action {
+        WakeAction::Wake {
+            tab,
+            is_primary,
+            is_secondary,
+            prior_ready,
+            layout_before,
+        } => {
+            woke_from_hibernation = true;
+            let bounds = resolve_pane_bounds(
+                app,
+                layout_before.dock_width,
+                layout_before.split_enabled,
+                layout_before.split_ratio,
+                is_secondary && !is_primary,
+            )?;
+            let park_on_create = layout_before.overlay_open || (!is_primary && !is_secondary);
+            open_or_focus_child_webview_in_bounds(
+                app,
+                label,
+                TabKind::Gemini,
+                &tab.url,
+                bounds,
+                park_on_create,
+                None,
+            )?;
+
+            let now_secs = now_unix_secs();
+            let write_res = {
+                let mut guard = core.write().await;
+                if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == label) {
+                    t.hibernated = false;
+                    if t.status == TabStatus::Hibernated {
+                        t.status = TabStatus::Idle;
+                    }
+                    t.last_active_unix_secs = now_secs;
+                    t.updated_at = now_iso_utc();
+                    if focus {
+                        if guard.split_enabled && guard.secondary_tab_label.as_deref() == Some(label) {
+                            if let Some(prev) = guard.active_tab_label.clone().filter(|p| p != label) {
+                                guard.secondary_tab_label = Some(prev);
+                            }
+                        }
+                        guard.active_tab_label = Some(label.to_string());
+                    }
+                    guard.refresh_cycle_links();
+                    Some((
+                        guard.tabs.clone(),
+                        guard.cycles.clone(),
+                        guard.active_tab_label.clone(),
+                        guard.split_enabled,
+                        guard.secondary_tab_label.clone(),
+                        guard.split_ratio,
+                        guard.layout_state(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            let Some((tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after)) =
+                write_res
+            else {
+                close_child_webview(app, label);
+                return Err(format!("Tab '{label}' was closed while waking up."));
+            };
+            apply_layout(app, &layout_after);
+            emit_tabs_and_cycles_event(
+                app,
+                &tabs_snap,
+                &cycles_snap,
+                &active_snap,
+                split_en,
+                &sec_snap,
+                split_r,
+            );
+            persister.request(true);
+            spawn_push_desktop_tab_state(core.clone(), http.clone(), false);
+            prior_ready_to_wait = Some(prior_ready);
+        }
+        WakeAction::ColdBridge { prior_ready } => {
+            if focus {
+                let (tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+                    let mut guard = core.write().await;
+                    if guard.split_enabled && guard.secondary_tab_label.as_deref() == Some(label) {
+                        if let Some(prev) = guard.active_tab_label.clone().filter(|p| p != label) {
+                            guard.secondary_tab_label = Some(prev);
+                        }
+                    }
+                    guard.active_tab_label = Some(label.to_string());
+                    guard.refresh_cycle_links();
+                    (
+                        guard.tabs.clone(),
+                        guard.cycles.clone(),
+                        guard.active_tab_label.clone(),
+                        guard.split_enabled,
+                        guard.secondary_tab_label.clone(),
+                        guard.split_ratio,
+                        guard.layout_state(),
+                    )
+                };
+                apply_layout(app, &layout_after);
+                emit_tabs_and_cycles_event(
+                    app,
+                    &tabs_snap,
+                    &cycles_snap,
+                    &active_snap,
+                    split_en,
+                    &sec_snap,
+                    split_r,
+                );
+                persister.request(true);
+            }
+            prior_ready_to_wait = Some(prior_ready);
+        }
+        WakeAction::AlreadyReady => {
+            if focus {
+                let (tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+                    let mut guard = core.write().await;
+                    if guard.split_enabled && guard.secondary_tab_label.as_deref() == Some(label) {
+                        if let Some(prev) = guard.active_tab_label.clone().filter(|p| p != label) {
+                            guard.secondary_tab_label = Some(prev);
+                        }
+                    }
+                    guard.active_tab_label = Some(label.to_string());
+                    guard.refresh_cycle_links();
+                    (
+                        guard.tabs.clone(),
+                        guard.cycles.clone(),
+                        guard.active_tab_label.clone(),
+                        guard.split_enabled,
+                        guard.secondary_tab_label.clone(),
+                        guard.split_ratio,
+                        guard.layout_state(),
+                    )
+                };
+                apply_layout(app, &layout_after);
+                emit_tabs_and_cycles_event(
+                    app,
+                    &tabs_snap,
+                    &cycles_snap,
+                    &active_snap,
+                    split_en,
+                    &sec_snap,
+                    split_r,
+                );
+                persister.request(true);
+            }
+        }
+    }
+
+    if let Some(prior_ready) = prior_ready_to_wait {
+        let start = tokio::time::Instant::now();
+        let max_rust_wait = Duration::from_millis(ACTUATE_WAKE_TIMEOUT_MS);
+        loop {
+            let Some(wv) = app.get_webview(label) else {
+                close_child_webview(app, label);
+                return Err(format!("Gemini WebView '{label}' was closed while waking up."));
+            };
+            let (tab_still_exists, ready_seen) = {
+                let guard = core.read().await;
+                let exists = guard.tabs.iter().any(|t| t.label == label);
+                let ready = guard.bridge_ready_counts.get(label).copied().unwrap_or(0) > prior_ready;
+                (exists, ready)
+            };
+            if !tab_still_exists {
+                close_child_webview(app, label);
+                return Err(format!("Tab '{label}' was closed while waking up."));
+            }
+            let url_committed = wv
+                .url()
+                .ok()
+                .map(|u| matches!(u.scheme(), "https" | "http"))
+                .unwrap_or(false);
+            let elapsed = start.elapsed();
+            if ready_seen && url_committed {
+                let rem = ACTUATE_WAKE_TIMEOUT_MS.saturating_sub(elapsed.as_millis() as u64);
+                js_wait_ms = rem.max(2_000);
+                break;
+            }
+            if elapsed >= max_rust_wait {
+                return Err(format!(
+                    "Gemini tab '{label}' did not become ready within {}s (offline or sign-in required).",
+                    ACTUATE_WAKE_TIMEOUT_MS / 1000
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(ACTUATE_WAKE_POLL_MS)).await;
+        }
+    }
+
+    Ok((js_wait_ms, woke_from_hibernation))
+}
+
+async fn wake_gemini_tab_and_wait_ready(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    focus: bool,
+) -> Result<(u64, bool), String> {
+    wake_gemini_tab_with_core(app, &state.core, &state.persister, &state.http, label, focus).await
+}
+
 // =========================================================================
 // Tauri IPC Commands
 // =========================================================================
@@ -1094,11 +2302,15 @@ async fn open_gemini_tab(
         detected_title: None,
         url: target_url,
         chat_id: None,
-        bound_repo,
+        bound_repo: bound_repo.clone(),
+        repo_binding_source: bound_repo.as_ref().map(|_| "manual".to_string()),
+        auto_continue: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
         active_decision_card: None,
+        pending_question: None,
+        live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
         updated_at: now_iso_utc(),
@@ -1106,11 +2318,188 @@ async fn open_gemini_tab(
         plugin_slug: None,
     };
 
-    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+    let (tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
         let mut guard = state.core.write().await;
         guard.tabs.push(entry.clone());
         guard.active_tab_label = Some(label);
+        guard.refresh_cycle_links();
         (
+            guard.tabs.clone(),
+            guard.cycles.clone(),
+            guard.active_tab_label.clone(),
+            guard.split_enabled,
+            guard.secondary_tab_label.clone(),
+            guard.split_ratio,
+            guard.layout_state(),
+        )
+    };
+    apply_layout(&app, &layout_after);
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
+    state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+    Ok(entry)
+}
+
+#[tauri::command]
+async fn open_colab_tab(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    url: Option<String>,
+    title: Option<String>,
+    bound_repo: Option<String>,
+    split_right: Option<bool>,
+) -> Result<TabEntry, String> {
+    ensure_shell_webview(&webview)?;
+    let raw_url = url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://colab.research.google.com/".to_string());
+    let parsed_url = validate_colab_url(&raw_url)?;
+    let target_url = parsed_url.to_string();
+    let want_split_right = split_right.unwrap_or(false);
+
+    let (existing_label, layout_before, can_use_secondary) = {
+        let guard = state.core.read().await;
+        let existing = find_matching_colab_tab(&guard.tabs, &parsed_url).map(|t| t.label.clone());
+        let has_other_live_primary = guard
+            .active_tab_label
+            .as_deref()
+            .map(|l| existing.as_deref() != Some(l))
+            .unwrap_or(false)
+            && guard
+                .active_tab_label
+                .as_deref()
+                .and_then(|l| guard.tabs.iter().find(|t| t.label == l))
+                .map(|t| !t.hibernated)
+                .unwrap_or(false);
+        (
+            existing,
+            guard.layout_state(),
+            want_split_right && has_other_live_primary,
+        )
+    };
+
+    let label = if let Some(existing) = existing_label {
+        existing
+    } else {
+        let num = TAB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("colab-{num}")
+    };
+
+    let bounds = resolve_pane_bounds(
+        &app,
+        layout_before.dock_width,
+        can_use_secondary || layout_before.split_enabled,
+        layout_before.split_ratio,
+        can_use_secondary,
+    )?;
+
+    if let Err(wv_err) = open_or_focus_child_webview_in_bounds(
+        &app,
+        &label,
+        TabKind::Colab,
+        &target_url,
+        bounds,
+        layout_before.overlay_open,
+        None,
+    ) {
+        push_system_notice(
+            &app,
+            &state,
+            "error",
+            "Falha ao abrir aba Colab",
+            &wv_err,
+            false,
+        )
+        .await;
+        return Err(wv_err);
+    }
+
+    let explicit_title = title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let clean_repo = bound_repo.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    let (entry, tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+        let mut guard = state.core.write().await;
+        let now_iso = now_iso_utc();
+        let now_secs = now_unix_secs();
+        let resulting_entry = if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == label) {
+            tab.url = target_url.clone();
+            tab.hibernated = false;
+            if tab.status == TabStatus::Hibernated {
+                tab.status = TabStatus::Idle;
+            }
+            if let Some(t) = explicit_title {
+                tab.title = t;
+                tab.custom_title = true;
+            }
+            if let Some(r) = clean_repo {
+                tab.bound_repo = Some(r);
+            }
+            tab.updated_at = now_iso;
+            tab.last_active_unix_secs = now_secs;
+            tab.clone()
+        } else {
+            let has_custom_title = explicit_title.is_some();
+            let display_title = explicit_title.unwrap_or_else(|| match &clean_repo {
+                Some(repo) => format!("Colab · {repo}"),
+                None => "Google Colab".to_string(),
+            });
+            let new_entry = TabEntry {
+                label: label.clone(),
+                kind: TabKind::Colab,
+                title: display_title,
+                custom_title: has_custom_title,
+                detected_title: None,
+                url: target_url,
+                chat_id: extract_colab_notebook_id(parsed_url.as_str()),
+                bound_repo: clean_repo,
+                repo_binding_source: None,
+                auto_continue: false,
+                status: TabStatus::Idle,
+                hibernated: false,
+                user_typing_active: false,
+                active_decision_card: None,
+                pending_question: None,
+                live_telemetry: None,
+                mentioned_cycle_ids: Vec::new(),
+                mentioned_conversation_ids: Vec::new(),
+                updated_at: now_iso,
+                last_active_unix_secs: now_secs,
+                plugin_slug: None,
+            };
+            guard.tabs.push(new_entry.clone());
+            new_entry
+        };
+
+        let can_split_now = want_split_right
+            && guard.active_tab_label.as_deref() != Some(label.as_str())
+            && guard
+                .active_tab_label
+                .as_deref()
+                .and_then(|l| guard.tabs.iter().find(|t| t.label == l))
+                .map(|t| !t.hibernated)
+                .unwrap_or(false);
+        if can_split_now {
+            guard.split_enabled = true;
+            guard.secondary_tab_label = Some(label.clone());
+        } else {
+            if guard.secondary_tab_label.as_deref() == Some(label.as_str()) {
+                guard.secondary_tab_label = None;
+                guard.split_enabled = false;
+            }
+            guard.active_tab_label = Some(label.clone());
+        }
+        (
+            resulting_entry,
             guard.tabs.clone(),
             guard.active_tab_label.clone(),
             guard.split_enabled,
@@ -1119,6 +2508,7 @@ async fn open_gemini_tab(
             guard.layout_state(),
         )
     };
+
     apply_layout(&app, &layout_after);
     emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
     state.request_persist(true);
@@ -1219,10 +2609,14 @@ async fn open_antigravity_tab(
         url: target_url,
         chat_id: None,
         bound_repo: None,
+        repo_binding_source: None,
+        auto_continue: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
         active_decision_card: None,
+        pending_question: None,
+        live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
         updated_at: now_iso_utc(),
@@ -1323,10 +2717,14 @@ async fn open_toolkit_tab(
         url: host_url,
         chat_id: None,
         bound_repo: None,
+        repo_binding_source: None,
+        auto_continue: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
         active_decision_card: None,
+        pending_question: None,
+        live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
         updated_at: now_iso_utc(),
@@ -1439,10 +2837,14 @@ async fn open_usage_panel_tab(
         url: panel_url.clone(),
         chat_id: None,
         bound_repo: None,
+        repo_binding_source: None,
+        auto_continue: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
         active_decision_card: None,
+        pending_question: None,
+        live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
         updated_at: now_iso_utc(),
@@ -1556,10 +2958,14 @@ async fn open_plugin_panel_tab(
         url: file_url,
         chat_id: None,
         bound_repo: None,
+        repo_binding_source: None,
+        auto_continue: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
         active_decision_card: None,
+        pending_question: None,
+        live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
         updated_at: now_iso_utc(),
@@ -1665,6 +3071,7 @@ async fn switch_tab(
                 }
             }
             guard.active_tab_label = Some(label.clone());
+            guard.refresh_cycle_links();
             Some((guard.snapshot(), guard.layout_state()))
         } else {
             None
@@ -1675,15 +3082,17 @@ async fn switch_tab(
         return Err(format!("Tab '{label}' was closed."));
     };
     apply_layout(&app, &layout_after);
-    emit_tabs_event(
+    emit_tabs_and_cycles_event(
         &app,
         &snap.tabs,
+        &snap.cycles,
         &snap.active_tab_label,
         snap.split_enabled,
         &snap.secondary_tab_label,
         snap.split_ratio,
     );
     state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
     Ok(snap)
 }
 
@@ -1772,10 +3181,14 @@ async fn set_split_view(
                 url: tk_url,
                 chat_id: None,
                 bound_repo: None,
+                repo_binding_source: None,
+                auto_continue: false,
                 status: TabStatus::Idle,
                 hibernated: false,
                 user_typing_active: false,
                 active_decision_card: None,
+                pending_question: None,
+                live_telemetry: None,
                 mentioned_cycle_ids: Vec::new(),
                 mentioned_conversation_ids: Vec::new(),
                 updated_at: now_iso_utc(),
@@ -1964,11 +3377,13 @@ fn apply_gemini_tab_meta_update(
 ) {
     if let Some(raw_repo) = bound_repo {
         let trimmed = raw_repo.trim();
-        tab.bound_repo = if trimmed.is_empty() {
-            None
+        if trimmed.is_empty() {
+            tab.bound_repo = None;
+            tab.repo_binding_source = None;
         } else {
-            Some(trimmed.chars().take(80).collect())
-        };
+            tab.bound_repo = Some(trimmed.chars().take(80).collect());
+            tab.repo_binding_source = Some("manual".into());
+        }
     }
     if let Some(raw_title) = title {
         let trimmed = raw_title.trim();
@@ -1981,11 +3396,21 @@ fn apply_gemini_tab_meta_update(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| {
-                    tab.bound_repo
-                        .as_deref()
-                        .map(|r| format!("Gemini · {r}"))
+                    tab.bound_repo.as_deref().map(|r| {
+                        if tab.kind == TabKind::Colab {
+                            format!("Colab · {r}")
+                        } else {
+                            format!("Gemini · {r}")
+                        }
+                    })
                 })
-                .unwrap_or_else(|| tab.label.clone());
+                .unwrap_or_else(|| {
+                    if tab.kind == TabKind::Colab {
+                        "Google Colab".into()
+                    } else {
+                        tab.label.clone()
+                    }
+                });
         } else {
             tab.title = trimmed.chars().take(80).collect();
             tab.custom_title = true;
@@ -2004,35 +3429,46 @@ async fn update_gemini_tab_meta(
     url: Option<String>,
 ) -> Result<TabEntry, String> {
     ensure_shell_webview(&webview)?;
-    let validated_url = if let Some(raw_u) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(validate_child_url(raw_u, false)?)
-    } else {
-        None
-    };
+    let raw_url_opt = url.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let (updated, tabs_snap, active_snap, split_en, sec_snap, split_r, navigate_to) = {
+    let (updated, tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, navigate_to) = {
         let mut guard = state.core.write().await;
         let tab = guard
             .tabs
             .iter_mut()
             .find(|t| t.label == label)
             .ok_or_else(|| format!("Tab '{label}' not found."))?;
+        let validated_url = if let Some(raw_u) = raw_url_opt {
+            if tab.kind == TabKind::Colab {
+                Some(validate_colab_url(raw_u)?)
+            } else {
+                Some(validate_child_url(raw_u, false)?)
+            }
+        } else {
+            None
+        };
         let mut nav_target = None;
         if let Some(parsed) = validated_url {
             let next_str = parsed.to_string();
             if next_str != tab.url {
                 tab.url = next_str;
                 tab.detected_title = None;
-                tab.chat_id = None;
+                tab.chat_id = if tab.kind == TabKind::Colab {
+                    extract_colab_notebook_id(parsed.as_str())
+                } else {
+                    None
+                };
                 nav_target = Some(parsed);
             }
         }
         apply_gemini_tab_meta_update(tab, title, bound_repo);
         tab.updated_at = now_iso_utc();
         let cloned = tab.clone();
+        guard.refresh_cycle_links();
         (
             cloned,
             guard.tabs.clone(),
+            guard.cycles.clone(),
             guard.active_tab_label.clone(),
             guard.split_enabled,
             guard.secondary_tab_label.clone(),
@@ -2046,8 +3482,17 @@ async fn update_gemini_tab_meta(
             let _ = wv.navigate(parsed);
         }
     }
-    emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
     state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
     Ok(updated)
 }
 
@@ -2084,7 +3529,7 @@ async fn hibernate_tab(
 ) -> Result<TabEntry, String> {
     ensure_shell_webview(&webview)?;
     close_child_webview(&app, &label);
-    let (updated, tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+    let (updated, tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
         let mut guard = state.core.write().await;
         guard.bridge_ready_counts.remove(&label);
         let tab = guard
@@ -2100,9 +3545,11 @@ async fn hibernate_tab(
             guard.secondary_tab_label = None;
             guard.split_enabled = false;
         }
+        guard.refresh_cycle_links();
         (
             cloned,
             guard.tabs.clone(),
+            guard.cycles.clone(),
             guard.active_tab_label.clone(),
             guard.split_enabled,
             guard.secondary_tab_label.clone(),
@@ -2111,8 +3558,127 @@ async fn hibernate_tab(
         )
     };
     apply_layout(&app, &layout_after);
-    emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
     state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn wake_tab(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    label: String,
+    focus: Option<bool>,
+) -> Result<TabEntry, String> {
+    ensure_shell_webview(&webview)?;
+    let want_focus = focus.unwrap_or(false);
+    let target_tab = {
+        let guard = state.core.read().await;
+        guard
+            .tabs
+            .iter()
+            .find(|t| t.label == label)
+            .cloned()
+            .ok_or_else(|| format!("Tab '{label}' not found."))?
+    };
+
+    let mut refreshed_url = target_tab.url.clone();
+    if target_tab.hibernated || app.get_webview(&target_tab.label).is_none() {
+        let (fresh_url, refreshed_csrf) = resolve_live_tab_target(&state, &target_tab).await?;
+        refreshed_url = fresh_url;
+        let (is_primary, is_secondary, layout_now) = {
+            let guard = state.core.read().await;
+            if !guard.tabs.iter().any(|t| t.label == label) {
+                return Err(format!("Tab '{label}' was closed."));
+            }
+            let is_primary = want_focus || guard.active_tab_label.as_deref() == Some(label.as_str());
+            let is_secondary = !want_focus
+                && guard.effective_split()
+                && guard.secondary_tab_label.as_deref() == Some(label.as_str());
+            (is_primary, is_secondary, guard.layout_state())
+        };
+        let bounds = resolve_pane_bounds(
+            &app,
+            layout_now.dock_width,
+            layout_now.split_enabled,
+            layout_now.split_ratio,
+            is_secondary && !is_primary,
+        )?;
+        let park_on_create = layout_now.overlay_open || (!is_primary && !is_secondary);
+        open_or_focus_child_webview_in_bounds(
+            &app,
+            &target_tab.label,
+            target_tab.kind,
+            &refreshed_url,
+            bounds,
+            park_on_create,
+            refreshed_csrf.as_deref(),
+        )?;
+    }
+
+    let now_secs = now_unix_secs();
+    let write_res = {
+        let mut guard = state.core.write().await;
+        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == label) {
+            tab.url = refreshed_url;
+            if tab.hibernated || tab.status == TabStatus::Hibernated {
+                tab.hibernated = false;
+                tab.status = TabStatus::Idle;
+            }
+            tab.last_active_unix_secs = now_secs;
+            tab.updated_at = now_iso_utc();
+            let cloned = tab.clone();
+            if want_focus {
+                if guard.split_enabled && guard.secondary_tab_label.as_deref() == Some(label.as_str()) {
+                    if let Some(prev) = guard.active_tab_label.clone().filter(|p| p != &label) {
+                        guard.secondary_tab_label = Some(prev);
+                    }
+                }
+                guard.active_tab_label = Some(label.clone());
+            }
+            guard.refresh_cycle_links();
+            Some((
+                cloned,
+                guard.tabs.clone(),
+                guard.cycles.clone(),
+                guard.active_tab_label.clone(),
+                guard.split_enabled,
+                guard.secondary_tab_label.clone(),
+                guard.split_ratio,
+                guard.layout_state(),
+            ))
+        } else {
+            None
+        }
+    };
+    let Some((updated, tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after)) =
+        write_res
+    else {
+        close_child_webview(&app, &label);
+        return Err(format!("Tab '{label}' was closed."));
+    };
+    apply_layout(&app, &layout_after);
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
+    state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
     Ok(updated)
 }
 
@@ -2126,7 +3692,7 @@ async fn close_tab(
     ensure_shell_webview(&webview)?;
     close_child_webview(&app, &label);
 
-    let (layout_after, tabs_snap, next_active, split_en, sec_snap, split_r) = {
+    let (layout_after, tabs_snap, cycles_snap, next_active, split_en, sec_snap, split_r) = {
         let mut guard = state.core.write().await;
         let before = guard.tabs.len();
         guard.tabs.retain(|t| t.label != label);
@@ -2134,6 +3700,12 @@ async fn close_tab(
             return Ok(false);
         }
         guard.bridge_ready_counts.remove(&label);
+        guard.last_question_notice_keys.remove(&label);
+        guard.delivery.clear_tab(&label);
+        guard.auto_continue_streaks.remove(&label);
+        guard.auto_retry_streaks.remove(&label);
+        guard.mcp_self_heal_attempted.remove(&label);
+        guard.last_selector_health_overall.remove(&label);
         if guard.secondary_tab_label.as_deref() == Some(label.as_str()) {
             guard.secondary_tab_label = None;
             guard.split_enabled = false;
@@ -2152,9 +3724,11 @@ async fn close_tab(
             guard.secondary_tab_label = None;
             guard.split_enabled = false;
         }
+        guard.refresh_cycle_links();
         (
             guard.layout_state(),
             guard.tabs.clone(),
+            guard.cycles.clone(),
             guard.active_tab_label.clone(),
             guard.split_enabled,
             guard.secondary_tab_label.clone(),
@@ -2162,8 +3736,17 @@ async fn close_tab(
         )
     };
     apply_layout(&app, &layout_after);
-    emit_tabs_event(&app, &tabs_snap, &next_active, split_en, &sec_snap, split_r);
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &next_active,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
     state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
     Ok(true)
 }
 
@@ -2242,211 +3825,140 @@ async fn actuate_gemini_decision(
 ) -> Result<Value, String> {
     ensure_shell_webview(&webview)?;
 
-    enum ActuateWaitKind {
+    let req_mode = request.mode.clone();
+    let req_option_labels = request.option_labels.clone();
+    let req_prompt_text = request.prompt_text.clone();
+    let req_free_text = request.free_text.clone();
+
+    let outcome = deliver_prompt_with_core(
+        &app,
+        &state.core,
+        &state.persister,
+        &state.http,
+        &label,
+        request,
+        false,
         None,
-        Wake {
-            tab: TabEntry,
-            is_primary: bool,
-            is_secondary: bool,
-            prior_ready: u64,
-            layout_before: LayoutSnapshot,
-        },
-        ColdBridge {
-            prior_ready: u64,
-        },
-    }
+        "Envio interativo para o Gemini",
+        true,
+    )
+    .await?;
 
-    let wait_kind = {
-        let guard = state.core.read().await;
-        if let Some(tab) = guard.tabs.iter().find(|t| t.label == label).cloned() {
-            if tab.kind == TabKind::Gemini {
-                let prior_ready = guard.bridge_ready_counts.get(&label).copied().unwrap_or(0);
-                if tab.hibernated || app.get_webview(&label).is_none() {
-                    let is_primary = guard.active_tab_label.as_deref() == Some(label.as_str());
-                    let is_secondary = guard.effective_split()
-                        && guard.secondary_tab_label.as_deref() == Some(label.as_str());
-                    ActuateWaitKind::Wake {
-                        tab,
-                        is_primary,
-                        is_secondary,
-                        prior_ready,
-                        layout_before: guard.layout_state(),
-                    }
-                } else if prior_ready == 0 {
-                    ActuateWaitKind::ColdBridge { prior_ready }
-                } else {
-                    ActuateWaitKind::None
-                }
-            } else {
-                ActuateWaitKind::None
-            }
-        } else {
-            ActuateWaitKind::None
-        }
-    };
-
-    let mut js_wait_ms: u64 = 0;
-    let mut prior_ready_to_wait: Option<u64> = None;
-
-    match wait_kind {
-        ActuateWaitKind::Wake {
-            tab,
-            is_primary,
-            is_secondary,
-            prior_ready,
-            layout_before,
-        } => {
-            let bounds = resolve_pane_bounds(
-                &app,
-                layout_before.dock_width,
-                layout_before.split_enabled,
-                layout_before.split_ratio,
-                is_secondary && !is_primary,
-            )?;
-            let park_on_create = layout_before.overlay_open || (!is_primary && !is_secondary);
-            open_or_focus_child_webview_in_bounds(
-                &app,
-                &label,
-                TabKind::Gemini,
-                &tab.url,
-                bounds,
-                park_on_create,
-                None,
-            )?;
-
+    match outcome {
+        DeliveryOutcome::Queued {
+            delivery_id,
+            reason,
+        } => Ok(json!({
+            "ok": false,
+            "queued": true,
+            "label": label,
+            "deliveryId": delivery_id,
+            "errorReason": reason,
+        })),
+        DeliveryOutcome::Failed(res) => Ok(json!({
+            "ok": false,
+            "queued": false,
+            "label": label,
+            "deliveryId": res.delivery_id,
+            "verified": res.verified,
+            "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+        })),
+        DeliveryOutcome::Delivered(res) => {
             let now_secs = now_unix_secs();
-            let write_res = {
+            let (
+                notice,
+                notices_snap,
+                tabs_snap,
+                cycles_snap,
+                active_snap,
+                split_en,
+                sec_snap,
+                split_r,
+            ) = {
                 let mut guard = state.core.write().await;
-                if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == label) {
-                    t.hibernated = false;
-                    t.status = TabStatus::Idle;
-                    t.last_active_unix_secs = now_secs;
-                    t.updated_at = now_iso_utc();
-                    Some((
-                        guard.tabs.clone(),
-                        guard.active_tab_label.clone(),
-                        guard.split_enabled,
-                        guard.secondary_tab_label.clone(),
-                        guard.split_ratio,
-                        guard.layout_state(),
-                    ))
+                guard.auto_continue_streaks.remove(&label);
+                if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == label) {
+                    if req_mode == "card_option" {
+                        tab.active_decision_card = None;
+                        if tab.status == TabStatus::WaitingDecision {
+                            tab.status = TabStatus::Idle;
+                        }
+                    }
+                    if tab.pending_question.is_some() || tab.status == TabStatus::WaitingQuestion {
+                        tab.pending_question = None;
+                        if tab.status == TabStatus::WaitingQuestion {
+                            tab.status = TabStatus::Idle;
+                        }
+                    }
+                    tab.last_active_unix_secs = now_secs;
+                    tab.updated_at = now_iso_utc();
+                }
+                guard.last_question_notice_keys.remove(&label);
+                let mut resolved_any = false;
+                for n in &mut guard.notices {
+                    if n.tab_label.as_deref() == Some(label.as_str())
+                        && (n.decision_card.is_some() || n.category == "decision")
+                        && !n.resolved
+                    {
+                        n.resolved = true;
+                        resolved_any = true;
+                    }
+                }
+                let detail = if !req_option_labels.is_empty() {
+                    format!("Opção enviada: {}", req_option_labels.join(", "))
+                } else if !req_prompt_text.is_empty() {
+                    req_prompt_text.chars().take(120).collect()
+                } else {
+                    req_free_text.chars().take(120).collect()
+                };
+                let mut n =
+                    NoticeItem::simple("gemini", "info", format!("Enviado para {label}"), detail);
+                n.tab_label = Some(label.clone());
+                let saved = guard.push_notice(n);
+                let notices_snap = if resolved_any {
+                    Some(guard.notices.clone())
                 } else {
                     None
-                }
+                };
+                guard.refresh_cycle_links();
+                (
+                    saved,
+                    notices_snap,
+                    guard.tabs.clone(),
+                    guard.cycles.clone(),
+                    guard.active_tab_label.clone(),
+                    guard.split_enabled,
+                    guard.secondary_tab_label.clone(),
+                    guard.split_ratio,
+                )
             };
-            let Some((tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after)) =
-                write_res
-            else {
-                close_child_webview(&app, &label);
-                return Err(format!("Tab '{label}' was closed while waking up."));
-            };
-            apply_layout(&app, &layout_after);
-            emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
-            state.request_persist(true);
-            prior_ready_to_wait = Some(prior_ready);
-        }
-        ActuateWaitKind::ColdBridge { prior_ready } => {
-            prior_ready_to_wait = Some(prior_ready);
-        }
-        ActuateWaitKind::None => {}
-    }
-
-    if let Some(prior_ready) = prior_ready_to_wait {
-        let start = tokio::time::Instant::now();
-        let max_rust_wait = Duration::from_millis(ACTUATE_WAKE_TIMEOUT_MS);
-        loop {
-            let Some(wv) = app.get_webview(&label) else {
-                close_child_webview(&app, &label);
-                return Err(format!("Gemini WebView '{label}' was closed while waking up."));
-            };
-            let (tab_still_exists, ready_seen) = {
-                let guard = state.core.read().await;
-                let exists = guard.tabs.iter().any(|t| t.label == label);
-                let ready = guard.bridge_ready_counts.get(&label).copied().unwrap_or(0) > prior_ready;
-                (exists, ready)
-            };
-            if !tab_still_exists {
-                close_child_webview(&app, &label);
-                return Err(format!("Tab '{label}' was closed while waking up."));
+            if let Some(notices) = notices_snap {
+                let _ = app.emit("agy:state-sync", json!({ "notices": notices }));
+            } else {
+                let _ = app.emit("agy:notice", &notice);
             }
-            let url_committed = wv
-                .url()
-                .ok()
-                .map(|u| matches!(u.scheme(), "https" | "http"))
-                .unwrap_or(false);
-            let elapsed = start.elapsed();
-            if ready_seen && url_committed {
-                let rem = ACTUATE_WAKE_TIMEOUT_MS.saturating_sub(elapsed.as_millis() as u64);
-                js_wait_ms = rem.max(2_000);
-                break;
-            }
-            if elapsed >= max_rust_wait {
-                return Err(format!(
-                    "Gemini tab '{label}' did not become ready within {}s (offline or sign-in required).",
-                    ACTUATE_WAKE_TIMEOUT_MS / 1000
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(ACTUATE_WAKE_POLL_MS)).await;
+            emit_tabs_and_cycles_event(
+                &app,
+                &tabs_snap,
+                &cycles_snap,
+                &active_snap,
+                split_en,
+                &sec_snap,
+                split_r,
+            );
+            spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+            Ok(json!({
+                "ok": true,
+                "label": label,
+                "deliveryId": res.delivery_id,
+                "verified": res.verified,
+                "verificationSignal": res.verification_signal,
+                "insertionTier": res.insertion_tier,
+                "mentionChipResolved": res.mention_chip_resolved,
+                "latencyMs": res.latency_ms,
+            }))
         }
     }
-
-    eval_actuate_decision_with_wait(&app, &label, &request, js_wait_ms)?;
-
-    let now_secs = now_unix_secs();
-    let (notice, notices_snap, tabs_snap, active_snap, split_en, sec_snap, split_r) = {
-        let mut guard = state.core.write().await;
-        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == label) {
-            if request.mode == "card_option" {
-                tab.active_decision_card = None;
-                if tab.status == TabStatus::WaitingDecision {
-                    tab.status = TabStatus::Idle;
-                }
-            }
-            tab.last_active_unix_secs = now_secs;
-            tab.updated_at = now_iso_utc();
-        }
-        let mut resolved_any = false;
-        for n in &mut guard.notices {
-            if n.tab_label.as_deref() == Some(label.as_str())
-                && n.decision_card.is_some()
-                && !n.resolved
-            {
-                n.resolved = true;
-                resolved_any = true;
-            }
-        }
-        let detail = if !request.option_labels.is_empty() {
-            format!("Opção enviada: {}", request.option_labels.join(", "))
-        } else if !request.prompt_text.is_empty() {
-            request.prompt_text.chars().take(120).collect()
-        } else {
-            request.free_text.chars().take(120).collect()
-        };
-        let mut n = NoticeItem::simple("gemini", "info", format!("Enviado para {label}"), detail);
-        n.tab_label = Some(label.clone());
-        let saved = guard.push_notice(n);
-        let notices_snap = if resolved_any {
-            Some(guard.notices.clone())
-        } else {
-            None
-        };
-        (
-            saved,
-            notices_snap,
-            guard.tabs.clone(),
-            guard.active_tab_label.clone(),
-            guard.split_enabled,
-            guard.secondary_tab_label.clone(),
-            guard.split_ratio,
-        )
-    };
-    if let Some(notices) = notices_snap {
-        let _ = app.emit("agy:state-sync", json!({ "notices": notices }));
-    } else {
-        let _ = app.emit("agy:notice", &notice);
-    }
-    emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
-    Ok(json!({ "ok": true, "label": label }))
 }
 
 /// Receives live DOM events emitted by `desktop/shared/gemini_dom_bridge.js` inside `gemini-*` child WebViews.
@@ -2470,13 +3982,91 @@ async fn gemini_dom_event(
         caller_label
     };
 
+    // Fast-path 1: Correlated delivery callback resolves oneshot waiter immediately
+    if event == "delivery_result" {
+        if let Ok(res) = serde_json::from_value::<DeliveryResult>(payload) {
+            if !res.delivery_id.is_empty() {
+                state.core.write().await.delivery.resolve_waiter(res);
+            }
+        }
+        return Ok(());
+    }
+
+    // Fast-path 2: Exported recent turns callback for Fresh Chat Handoff
+    if event == "export_turns_result" {
+        if let Some(req_id) = payload
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let turns = payload
+                .get("turns")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(tx) = state.core.write().await.export_turn_waiters.remove(req_id) {
+                let _ = tx.send(turns);
+            }
+        }
+        return Ok(());
+    }
+
+    // Fast-path 3: High-frequency streaming telemetry tick (no disk persistence)
+    if event == "telemetry_tick" {
+        let parsed_tel = payload
+            .get("liveTelemetry")
+            .or_else(|| if payload.get("activity").is_some() { Some(&payload) } else { None })
+            .and_then(|v| serde_json::from_value::<GeminiLiveTelemetry>(v.clone()).ok());
+        if let Some(tel) = parsed_tel {
+            let now_secs = now_unix_secs();
+            let maybe_snap = {
+                let mut guard = state.core.write().await;
+                if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
+                    let is_active_stream = matches!(
+                        tel.activity.as_str(),
+                        "thinking" | "calling_tool" | "generating"
+                    );
+                    if is_active_stream {
+                        tab.status = TabStatus::Streaming;
+                        tab.last_active_unix_secs = now_secs;
+                    } else if tel.activity == "error" {
+                        tab.status = TabStatus::Error;
+                    }
+                    tab.live_telemetry = Some(tel);
+                    tab.updated_at = now_iso_utc();
+                    Some((
+                        guard.tabs.clone(),
+                        guard.active_tab_label.clone(),
+                        guard.split_enabled,
+                        guard.secondary_tab_label.clone(),
+                        guard.split_ratio,
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((tabs_snap, active_snap, split_en, sec_snap, split_r)) = maybe_snap {
+                emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+            }
+        }
+        return Ok(());
+    }
+
     let mut emitted_notice: Option<(NoticeItem, bool)> = None;
     let mut nudge_action = None;
     let mut resolved_notices_changed = false;
+    let mut should_flush_delivery = false;
+    let mut auto_continue_plan: Option<(bool, Option<String>, Option<String>)> = None; // (click_native_btn, handoff_chat_id, prompt_text)
+    let mut mcp_self_heal_cycle: Option<(String, Option<String>)> = None; // (prompt, maybe_local_tunnel_repair)
+    let mut auto_retry_delay_secs: Option<u64> = None;
     let now_secs = now_unix_secs();
 
     let (
         tabs_snap,
+        cycles_snap,
+        bridge_snap,
+        repos_snap,
         active_snap,
         split_en,
         sec_snap,
@@ -2484,7 +4074,9 @@ async fn gemini_dom_event(
         muted,
         synced_notices,
         should_emit_tabs,
+        should_emit_bridge,
         should_persist_meta,
+        should_persist_links,
     ) = {
         let mut guard = state.core.write().await;
         if event == "bridge_ready" {
@@ -2500,11 +4092,29 @@ async fn gemini_dom_event(
             || (guard.effective_split()
                 && guard.secondary_tab_label.as_deref() == Some(effective_label.as_str()));
         let mut clear_decision_notices = false;
+        let mut clear_question_notices = false;
         let before_tab = guard
             .tabs
             .iter()
             .find(|t| t.label == effective_label)
             .cloned();
+        let before_cycles = guard.cycles.clone();
+
+        let snap_obj = payload.get("snapshot");
+        let pending_q_val = payload
+            .get("pendingQuestion")
+            .or_else(|| snap_obj.and_then(|s| s.get("pendingQuestion")));
+        let has_explicit_q_field = pending_q_val.is_some();
+        let parsed_question = parse_pending_question(pending_q_val);
+        let latest_turn_role = payload
+            .get("latestTurnRole")
+            .or_else(|| snap_obj.and_then(|s| s.get("latestTurnRole")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let mut tab_title_for_notice = effective_label.clone();
+        let mut tab_repo_for_notice: Option<String> = None;
+        let mut tab_new_question_for_notice: Option<PendingQuestionPayload> = None;
 
         if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
             if let Some(url) = payload.get("url").and_then(Value::as_str) {
@@ -2521,7 +4131,7 @@ async fn gemini_dom_event(
             }
             let conv_title = payload
                 .get("conversationTitle")
-                .or_else(|| payload.get("snapshot").and_then(|s| s.get("conversationTitle")))
+                .or_else(|| snap_obj.and_then(|s| s.get("conversationTitle")))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -2533,9 +4143,42 @@ async fn gemini_dom_event(
                 }
             }
             if let Some(typing) = payload.get("userTypingActive").and_then(Value::as_bool) {
+                if tab.user_typing_active && !typing {
+                    should_flush_delivery = true;
+                }
                 tab.user_typing_active = typing;
             }
-            if let Some(arr) = payload.get("mentionedCycleIds").and_then(Value::as_array) {
+            if let Some(tel_val) = payload
+                .get("liveTelemetry")
+                .or_else(|| snap_obj.and_then(|s| s.get("liveTelemetry")))
+            {
+                if let Ok(tel) = serde_json::from_value::<GeminiLiveTelemetry>(tel_val.clone()) {
+                    tab.live_telemetry = Some(tel);
+                }
+            }
+            if let Some(sh_val) = payload
+                .get("selectorHealth")
+                .or_else(|| snap_obj.and_then(|s| s.get("selectorHealth")))
+            {
+                if let Ok(sh) =
+                    serde_json::from_value::<webview_manager::GeminiSelectorHealth>(sh_val.clone())
+                {
+                    let lt = tab.live_telemetry.get_or_insert_with(Default::default);
+                    lt.selector_health = Some(sh);
+                }
+            }
+            if event == "stream_hung_detected" {
+                let lt = tab.live_telemetry.get_or_insert_with(Default::default);
+                lt.stream_hung = true;
+                if let Some(ms) = payload.get("silentStreamMs").and_then(Value::as_u64) {
+                    lt.silent_stream_ms = ms;
+                }
+            }
+            if let Some(arr) = payload
+                .get("mentionedCycleIds")
+                .or_else(|| snap_obj.and_then(|s| s.get("mentionedCycleIds")))
+                .and_then(Value::as_array)
+            {
                 tab.mentioned_cycle_ids = arr
                     .iter()
                     .filter_map(Value::as_str)
@@ -2544,6 +4187,7 @@ async fn gemini_dom_event(
             }
             if let Some(arr) = payload
                 .get("mentionedConversationIds")
+                .or_else(|| snap_obj.and_then(|s| s.get("mentionedConversationIds")))
                 .and_then(Value::as_array)
             {
                 tab.mentioned_conversation_ids = arr
@@ -2555,10 +4199,12 @@ async fn gemini_dom_event(
 
             let awaiting_card = payload
                 .get("awaitingUserDecisionCard")
+                .or_else(|| snap_obj.and_then(|s| s.get("awaitingUserDecisionCard")))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let parsed_card = payload
                 .get("decisionCard")
+                .or_else(|| snap_obj.and_then(|s| s.get("decisionCard")))
                 .and_then(|v| serde_json::from_value::<DecisionCardPayload>(v.clone()).ok());
             if awaiting_card {
                 tab.active_decision_card = parsed_card.clone();
@@ -2573,12 +4219,49 @@ async fn gemini_dom_event(
 
             let is_streaming = payload
                 .get("isStreaming")
+                .or_else(|| snap_obj.and_then(|s| s.get("isStreaming")))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if is_streaming {
                 tab.status = TabStatus::Streaming;
+                if tab.pending_question.is_some() {
+                    tab.pending_question = None;
+                    clear_question_notices = true;
+                }
             } else if !awaiting_card && tab.status == TabStatus::Streaming {
                 tab.status = TabStatus::Idle;
+            }
+
+            // Reconcile natural-language pending question state
+            if !is_streaming {
+                if latest_turn_role == "user" {
+                    if tab.pending_question.is_some() {
+                        tab.pending_question = None;
+                        clear_question_notices = true;
+                    }
+                    if tab.status == TabStatus::WaitingQuestion {
+                        tab.status = TabStatus::Idle;
+                    }
+                } else if let Some(ref q) = parsed_question {
+                    tab.pending_question = Some(q.clone());
+                    if !awaiting_card && tab.active_decision_card.is_none() {
+                        tab.status = TabStatus::WaitingQuestion;
+                    }
+                    if !awaiting_card {
+                        tab_new_question_for_notice = Some(q.clone());
+                    }
+                } else if has_explicit_q_field
+                    || event == "question_state_changed"
+                    || event == "turn_settled"
+                {
+                    if tab.pending_question.is_some() {
+                        tab.pending_question = None;
+                        clear_question_notices = true;
+                    }
+                    if tab.status == TabStatus::WaitingQuestion {
+                        tab.status = TabStatus::Idle;
+                    }
+                }
             }
 
             let meta_changed = before_tab
@@ -2597,15 +4280,20 @@ async fn gemini_dom_event(
                 || is_streaming
                 || awaiting_card
                 || tab.user_typing_active
-                || matches!(tab.status, TabStatus::Streaming | TabStatus::WaitingDecision)
+                || matches!(
+                    tab.status,
+                    TabStatus::Streaming | TabStatus::WaitingDecision | TabStatus::WaitingQuestion
+                )
                 || tab.active_decision_card.is_some()
+                || tab.pending_question.is_some()
                 || meta_changed;
             if has_live_activity {
                 tab.last_active_unix_secs = now_secs;
             }
 
             tab.updated_at = now_iso_utc();
-            let tab_title = tab.title.clone();
+            tab_title_for_notice = tab.title.clone();
+            tab_repo_for_notice = tab.bound_repo.clone();
 
             match event.as_str() {
                 "decision_card_changed" if awaiting_card => {
@@ -2617,10 +4305,11 @@ async fn gemini_dom_event(
                     let mut notice = NoticeItem::simple(
                         "decision",
                         "warn",
-                        format!("Decisão pendente · {tab_title}"),
+                        format!("Decisão pendente · {tab_title_for_notice}"),
                         detail,
                     );
                     notice.tab_label = Some(effective_label.clone());
+                    notice.repo_name = tab_repo_for_notice.clone();
                     notice.decision_card = parsed_card;
                     emitted_notice = Some((guard.push_notice(notice), true));
                 }
@@ -2633,67 +4322,356 @@ async fn gemini_dom_event(
                     match kind {
                         "WAITING_USER_DECISION" => {
                             if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
-                                t.status = TabStatus::WaitingDecision;
+                                t.status = if awaiting_card || t.active_decision_card.is_some() {
+                                    TabStatus::WaitingDecision
+                                } else {
+                                    TabStatus::WaitingQuestion
+                                };
                             }
-                            let excerpt = payload
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .unwrap_or("O agente pediu sua decisão.")
-                                .chars()
-                                .take(180)
-                                .collect::<String>();
+                            let excerpt = parsed_question
+                                .as_ref()
+                                .map(|q| q.question_text.clone())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    parsed_card
+                                        .as_ref()
+                                        .map(|c| c.question_text.clone())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .unwrap_or_else(|| {
+                                    let raw = payload
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("O agente pediu sua decisão.");
+                                    extract_tail_excerpt(raw, 220)
+                                });
+                            if let Some(ref q) = parsed_question {
+                                let q_key = format!("{}|{}", q.turn_hash, q.question_text);
+                                guard
+                                    .last_question_notice_keys
+                                    .insert(effective_label.clone(), q_key);
+                            }
                             let mut notice = NoticeItem::simple(
                                 "decision",
                                 "warn",
-                                format!("Decisão solicitada · {tab_title}"),
+                                format!("Decisão solicitada · {tab_title_for_notice}"),
                                 excerpt,
                             );
                             notice.tab_label = Some(effective_label.clone());
+                            notice.repo_name = tab_repo_for_notice.clone();
                             notice.decision_card = parsed_card;
                             emitted_notice = Some((guard.push_notice(notice), true));
+                            tab_new_question_for_notice = None;
                         }
                         "ALL_COMPLETE" => {
                             if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
                                 t.status = TabStatus::Complete;
+                                t.pending_question = None;
                             }
                             let mut notice = NoticeItem::simple(
                                 "gemini",
                                 "success",
-                                format!("Plano concluído · {tab_title}"),
+                                format!("Plano concluído · {tab_title_for_notice}"),
                                 "Todas as fases foram concluídas. Você pode hibernar esta aba para liberar RAM.",
                             );
                             notice.tab_label = Some(effective_label.clone());
+                            notice.repo_name = tab_repo_for_notice.clone();
                             emitted_notice = Some((guard.push_notice(notice), true));
                         }
                         _ => {
                             if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
-                                t.status = TabStatus::Idle;
+                                if t.pending_question.is_some() {
+                                    t.status = TabStatus::WaitingQuestion;
+                                } else if !awaiting_card && t.active_decision_card.is_none() {
+                                    t.status = TabStatus::Idle;
+                                }
                             }
                         }
                     }
-                    nudge_action = guard
-                        .watchdog
-                        .on_tab_turn_settled(&effective_label, kind, &mcp_clone);
+                    let effective_kind = if parsed_question.is_some() && kind == "NORMAL" {
+                        "WAITING_USER_QUESTION"
+                    } else {
+                        kind
+                    };
+                    nudge_action = guard.watchdog.on_tab_turn_settled(
+                        &effective_label,
+                        effective_kind,
+                        &mcp_clone,
+                    );
                 }
                 "disconnect_detected" => {
                     if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
                         t.status = TabStatus::Error;
                     }
-                    let reason = payload
-                        .get("disconnectSignal")
-                        .and_then(|d| d.get("matchedPhrase"))
+                    let banner_val = payload
+                        .get("errorBanner")
+                        .or_else(|| payload.get("disconnectSignal"));
+                    let category = banner_val
+                        .and_then(|d| d.get("category"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("network_drop");
+                    let retryable = banner_val
+                        .and_then(|d| d.get("retryable"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(matches!(category, "network_drop" | "generation_error"));
+                    let reason = banner_val
+                        .and_then(|d| d.get("matchedPhrase").or_else(|| d.get("reason")))
                         .and_then(Value::as_str)
                         .unwrap_or("Desconexão detectada no Gemini");
                     let mut notice = NoticeItem::simple(
                         "gemini",
                         "error",
-                        format!("Conexão interrompida · {tab_title}"),
+                        format!("Conexão interrompida · {tab_title_for_notice}"),
                         reason,
                     );
                     notice.tab_label = Some(effective_label.clone());
+                    notice.repo_name = tab_repo_for_notice.clone();
                     emitted_notice = Some((guard.push_notice(notice), true));
+
+                    // Bounded auto-retry (up to 2x: 5s -> 15s) on retryable network/generation error for active bound cycle
+                    if retryable && matches!(category, "network_drop" | "generation_error") {
+                        let has_active_cycle = guard.cycles.iter().any(|c| {
+                            is_active_cycle_status(c)
+                                && c.linked_tab_label.as_deref() == Some(effective_label.as_str())
+                        });
+                        if has_active_cycle {
+                            let entry = guard
+                                .auto_retry_streaks
+                                .entry(effective_label.clone())
+                                .or_insert((0, 0));
+                            if now_secs.saturating_sub(entry.1) > 300 {
+                                entry.0 = 0;
+                            }
+                            if entry.0 < MAX_AUTO_RETRY_ERRORS {
+                                entry.0 += 1;
+                                entry.1 = now_secs;
+                                auto_retry_delay_secs = Some(if entry.0 == 1 { 5 } else { 15 });
+                            }
+                        }
+                    }
+                }
+                "selector_health_changed" => {
+                    let overall = payload
+                        .get("overall")
+                        .or_else(|| {
+                            payload
+                                .get("selectorHealth")
+                                .and_then(|s| s.get("overall"))
+                        })
+                        .and_then(Value::as_str)
+                        .unwrap_or("healthy")
+                        .to_string();
+                    let prev = guard
+                        .last_selector_health_overall
+                        .insert(effective_label.clone(), overall.clone());
+                    if prev.as_deref() != Some(overall.as_str())
+                        && matches!(overall.as_str(), "degraded_heuristic" | "broken")
+                    {
+                        let sev = if overall == "broken" { "error" } else { "warn" };
+                        let mut n = NoticeItem::simple(
+                            "system",
+                            sev,
+                            format!("Seletores DOM degradados · {tab_title_for_notice}"),
+                            format!(
+                                "Saúde dos seletores Gemini: {overall}. Fallback estrutural ativo."
+                            ),
+                        );
+                        n.tab_label = Some(effective_label.clone());
+                        emitted_notice = Some((guard.push_notice(n), overall == "broken"));
+                    }
+                }
+                "stream_hung_detected" => {
+                    let silent_secs = payload
+                        .get("silentStreamMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(45_000)
+                        / 1000;
+                    let mut n = NoticeItem::simple(
+                        "gemini",
+                        "warn",
+                        format!("Stream travado · {tab_title_for_notice}"),
+                        format!(
+                            "Sem progresso há {silent_secs}s. Use Parar e Regenerar para recuperar."
+                        ),
+                    );
+                    n.tab_label = Some(effective_label.clone());
+                    n.repo_name = tab_repo_for_notice.clone();
+                    emitted_notice = Some((guard.push_notice(n), true));
                 }
                 _ => {}
+            }
+        }
+
+        // Automatic repo binding (never overwrites manual bindings)
+        let repo_hints: Vec<String> = payload
+            .get("mentionedRepoHints")
+            .or_else(|| snap_obj.and_then(|s| s.get("mentionedRepoHints")))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cycles_for_infer = guard.cycles.clone();
+        let repos_for_infer = guard.repos.clone();
+        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
+            if let Some(inferred) =
+                infer_tab_repo_binding(tab, &cycles_for_infer, &repos_for_infer, &repo_hints)
+            {
+                if tab.bound_repo.as_deref() != Some(inferred.as_str()) {
+                    tab.bound_repo = Some(inferred);
+                    tab.repo_binding_source = Some("auto".into());
+                }
+            }
+        }
+
+        // Reset auto-continue streak on user turn
+        if latest_turn_role == "user" {
+            guard.auto_continue_streaks.remove(&effective_label);
+        }
+
+        // Turn-settled post-checks: queue flush, MCP tool-failure self-heal, truncation & PHASE_HANDOFF auto-continue
+        if event == "turn_settled" {
+            should_flush_delivery = true;
+            let settled_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+            let cls_kind = payload
+                .get("classification")
+                .and_then(|c| c.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("NORMAL");
+            let tab_snapshot = guard
+                .tabs
+                .iter()
+                .find(|t| t.label == effective_label)
+                .cloned();
+            if let Some(tab_snap) = tab_snapshot {
+                let err_is_mcp = tab_snap
+                    .live_telemetry
+                    .as_ref()
+                    .and_then(|lt| lt.error_banner.as_ref())
+                    .map(|eb| eb.detected && eb.category == "mcp_disconnected")
+                    .unwrap_or(false);
+                if (err_is_mcp || detect_mcp_tool_failure_in_prose(settled_text))
+                    && !guard.mcp_self_heal_attempted.contains(&effective_label)
+                {
+                    guard
+                        .mcp_self_heal_attempted
+                        .insert(effective_label.clone());
+                    let maybe_cycle = guard
+                        .cycles
+                        .iter()
+                        .find(|c| c.linked_tab_label.as_deref() == Some(effective_label.as_str()));
+                    let heal_prompt = if let Some(cyc) = maybe_cycle {
+                        format!(
+                            "The MCP connector appeared disconnected. Please reconnect and call poll_cycle(cycle_id=\"{}\", wait_seconds=0) via @Agy Gemini Orchestrator now.",
+                            cyc.id
+                        )
+                    } else {
+                        "The MCP connector appeared disconnected. Please reconnect via @Agy Gemini Orchestrator and call list_cycles to resume.".into()
+                    };
+                    let repair_url = if guard.host_config.is_local()
+                        && guard.bridge_status.tunnel_healthy == Some(false)
+                    {
+                        Some(guard.host_config.base_url.clone())
+                    } else {
+                        None
+                    };
+                    mcp_self_heal_cycle = Some((heal_prompt, repair_url));
+                } else {
+                    let cur_streak = guard
+                        .auto_continue_streaks
+                        .get(&effective_label)
+                        .copied()
+                        .unwrap_or(0);
+                    if should_auto_continue_tab(
+                        &tab_snap,
+                        &guard.cycles,
+                        cls_kind,
+                        cur_streak,
+                        MAX_AUTO_CONTINUE_STREAK,
+                    ) {
+                        let trunc = tab_snap
+                            .live_telemetry
+                            .as_ref()
+                            .and_then(|lt| lt.truncation_signal.as_ref());
+                        if let Some(tr) = trunc.filter(|tr| tr.continue_button_found || tr.truncated)
+                        {
+                            guard
+                                .auto_continue_streaks
+                                .insert(effective_label.clone(), cur_streak + 1);
+                            auto_continue_plan = Some((
+                                tr.continue_button_found,
+                                tab_snap.chat_id.clone(),
+                                Some("Continue exatamente de onde parou, sem repetir o texto já escrito.".into()),
+                            ));
+                        } else if cls_kind == "PHASE_HANDOFF" {
+                            guard
+                                .auto_continue_streaks
+                                .insert(effective_label.clone(), cur_streak + 1);
+                            let next_phase = payload
+                                .get("classification")
+                                .and_then(|c| c.get("nextPhase"))
+                                .and_then(Value::as_str);
+                            let prompt = match next_phase {
+                                Some(np) if !np.trim().is_empty() => format!(
+                                    "Pode avançar para a próxima etapa ({np}) e continuar aplicando o plano via @Agy Gemini Orchestrator."
+                                ),
+                                _ => "Pode avançar para a próxima etapa e continuar aplicando o plano via @Agy Gemini Orchestrator.".into(),
+                            };
+                            auto_continue_plan =
+                                Some((false, tab_snap.chat_id.clone(), Some(prompt)));
+                        }
+                    }
+                }
+            }
+        }
+
+        guard.refresh_cycle_links();
+
+        if clear_question_notices {
+            guard.last_question_notice_keys.remove(&effective_label);
+            for n in &mut guard.notices {
+                if n.tab_label.as_deref() == Some(effective_label.as_str())
+                    && n.category == "decision"
+                    && n.decision_card.is_none()
+                    && !n.resolved
+                {
+                    n.resolved = true;
+                    resolved_notices_changed = true;
+                }
+            }
+        }
+
+        if let Some(q) = tab_new_question_for_notice {
+            if emitted_notice.is_none() {
+                let q_key = format!("{}|{}", q.turn_hash, q.question_text);
+                let already_sent = guard
+                    .last_question_notice_keys
+                    .get(&effective_label)
+                    .map(|prev| prev == &q_key)
+                    .unwrap_or(false);
+                if !already_sent {
+                    guard
+                        .last_question_notice_keys
+                        .insert(effective_label.clone(), q_key);
+                    let linked_cycle_id = guard
+                        .cycles
+                        .iter()
+                        .find(|c| c.linked_tab_label.as_deref() == Some(effective_label.as_str()))
+                        .map(|c| c.id.clone());
+                    let mut notice = NoticeItem::simple(
+                        "decision",
+                        "warn",
+                        format!("Pergunta no Gemini · {tab_title_for_notice}"),
+                        q.question_text,
+                    );
+                    notice.tab_label = Some(effective_label.clone());
+                    notice.cycle_id = linked_cycle_id;
+                    notice.repo_name = tab_repo_for_notice;
+                    emitted_notice = Some((guard.push_notice(notice), true));
+                }
             }
         }
 
@@ -2714,6 +4692,407 @@ async fn gemini_dom_event(
         } else {
             None
         };
+        let (tabs_changed, should_persist_meta, should_persist_links) = match (
+            before_tab.as_ref(),
+            guard.tabs.iter().find(|t| t.label == effective_label),
+        ) {
+            (Some(before), Some(after)) => {
+                let mut normalized = after.clone();
+                normalized.updated_at = before.updated_at.clone();
+                normalized.last_active_unix_secs = before.last_active_unix_secs;
+                let meta_diff = before.url != after.url
+                    || before.chat_id != after.chat_id
+                    || before.title != after.title
+                    || before.custom_title != after.custom_title
+                    || before.detected_title != after.detected_title;
+                let links_diff = before.mentioned_cycle_ids != after.mentioned_cycle_ids
+                    || before.mentioned_conversation_ids != after.mentioned_conversation_ids;
+                (&normalized != before, meta_diff, links_diff)
+            }
+            (None, None) => (false, false, false),
+            _ => (true, false, false),
+        };
+        let cycles_changed = before_cycles != guard.cycles;
+        let should_emit_tabs = event != "heartbeat" || tabs_changed || cycles_changed;
+        (
+            guard.tabs.clone(),
+            guard.cycles.clone(),
+            guard.bridge_status.clone(),
+            guard.repos.clone(),
+            guard.active_tab_label.clone(),
+            guard.split_enabled,
+            guard.secondary_tab_label.clone(),
+            guard.split_ratio,
+            muted,
+            synced_notices,
+            should_emit_tabs,
+            cycles_changed,
+            should_persist_meta,
+            should_persist_links,
+        )
+    };
+
+    if should_emit_tabs {
+        emit_tabs_and_cycles_event(
+            &app,
+            &tabs_snap,
+            &cycles_snap,
+            &active_snap,
+            split_en,
+            &sec_snap,
+            split_r,
+        );
+        spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+    }
+    if should_emit_bridge {
+        let _ = app.emit(
+            "agy:bridge-updated",
+            json!({
+                "bridgeStatus": bridge_snap,
+                "cycles": cycles_snap,
+                "repos": repos_snap,
+            }),
+        );
+    }
+    if should_persist_meta {
+        state.request_persist(true);
+    } else if should_persist_links {
+        state.request_persist(false);
+    }
+    if let Some(notices) = synced_notices {
+        let _ = app.emit("agy:state-sync", json!({ "notices": notices }));
+    }
+    if let Some((notice, should_toast)) = emitted_notice {
+        emit_notice_and_maybe_toast(&app, &notice, muted, should_toast);
+    }
+
+    if let Some(nudge) = nudge_action {
+        let app_c = app.clone();
+        let core_c = state.core.clone();
+        let pers_c = state.persister.clone();
+        let http_c = state.http.clone();
+        tauri::async_runtime::spawn(async move {
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: nudge.prompt,
+                ensure_mention: nudge.force_mention_chip,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            let _ = deliver_prompt_with_core(
+                &app_c,
+                &core_c,
+                &pers_c,
+                &http_c,
+                &nudge.tab_label,
+                req,
+                false,
+                Some(format!("cold_mcp_nudge:{}", nudge.cycle_id)),
+                "Escudo anti-50min",
+                true,
+            )
+            .await;
+            let notice = {
+                let mut guard = core_c.write().await;
+                let mut n = NoticeItem::simple(
+                    "system",
+                    "warn",
+                    "Escudo anti-50min acionado",
+                    format!(
+                        "Conector MCP estava frio — reenvio verificado com @Agy para ciclo {}.",
+                        nudge.cycle_id
+                    ),
+                );
+                n.tab_label = Some(nudge.tab_label);
+                n.cycle_id = Some(nudge.cycle_id);
+                guard.push_notice(n)
+            };
+            let _ = app_c.emit("agy:notice", &notice);
+        });
+    }
+
+    if let Some((heal_prompt, maybe_repair_base_url)) = mcp_self_heal_cycle {
+        let app_c = app.clone();
+        let core_c = state.core.clone();
+        let services_c = state.services.clone();
+        let pers_c = state.persister.clone();
+        let http_c = state.http.clone();
+        let lbl = effective_label.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(base_url) = maybe_repair_base_url {
+                let local_port = parse_host_port(&base_url, 4877)
+                    .map(|(_, port, _)| port)
+                    .unwrap_or(4877);
+                let _ = services_c.repair_tailscale_funnel(local_port).await;
+            }
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: heal_prompt,
+                ensure_mention: true,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            let _ = deliver_prompt_with_core(
+                &app_c,
+                &core_c,
+                &pers_c,
+                &http_c,
+                &lbl,
+                req,
+                false,
+                Some(format!("mcp_self_heal:{lbl}")),
+                "Auto-cura de conector MCP",
+                true,
+            )
+            .await;
+        });
+    }
+
+    if let Some((click_native_btn, chat_id_opt, prompt_opt)) = auto_continue_plan {
+        let app_c = app.clone();
+        let core_c = state.core.clone();
+        let pers_c = state.persister.clone();
+        let http_c = state.http.clone();
+        let lbl = effective_label.clone();
+        tauri::async_runtime::spawn(async move {
+            if click_native_btn {
+                let res = run_correlated_helper_script(
+                    &app_c,
+                    &core_c,
+                    &lbl,
+                    build_click_continue_generating_script,
+                    6_000,
+                )
+                .await;
+                if res.map(|r| r.ok).unwrap_or(false) {
+                    return;
+                }
+            }
+            let Some(prompt_text) = prompt_opt else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let lease_key = format!("auto_continue:{lbl}:{}", chat_id_opt.as_deref().unwrap_or(""));
+            if !try_acquire_dispatch_lease(
+                &core_c,
+                &http_c,
+                &lease_key,
+                chat_id_opt.as_deref(),
+                None,
+                "auto_continue",
+            )
+            .await
+            {
+                return;
+            }
+            let ensure_mention = prompt_text.contains("@Agy");
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text,
+                ensure_mention,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            let _ = deliver_prompt_with_core(
+                &app_c,
+                &core_c,
+                &pers_c,
+                &http_c,
+                &lbl,
+                req,
+                false,
+                Some(lease_key),
+                "Auto-continuar resposta/fase",
+                true,
+            )
+            .await;
+        });
+    }
+
+    if let Some(delay_secs) = auto_retry_delay_secs {
+        let app_c = app.clone();
+        let core_c = state.core.clone();
+        let lbl = effective_label.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            let _ = run_correlated_helper_script(
+                &app_c,
+                &core_c,
+                &lbl,
+                build_retry_last_turn_script,
+                8_000,
+            )
+            .await;
+        });
+    }
+
+    if should_flush_delivery {
+        spawn_flush_tab_delivery_queue(
+            app.clone(),
+            state.core.clone(),
+            state.persister.clone(),
+            state.http.clone(),
+            effective_label,
+        );
+    }
+
+    Ok(())
+}
+
+/// Receives live DOM events emitted by `desktop/shared/colab_dom_bridge.js` inside `colab-*` child WebViews.
+#[tauri::command]
+async fn colab_dom_event(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    label: String,
+    event: String,
+    payload: Value,
+) -> Result<(), String> {
+    let caller_label = webview.label().to_string();
+    if !caller_label.starts_with("colab-") {
+        return Err("Forbidden: colab_dom_event only accepted from colab-* webviews.".into());
+    }
+    let effective_label = if label == caller_label {
+        label
+    } else {
+        caller_label
+    };
+
+    let now_secs = now_unix_secs();
+    let mut emitted_notice: Option<(NoticeItem, bool)> = None;
+
+    let (
+        tabs_snap,
+        active_snap,
+        split_en,
+        sec_snap,
+        split_r,
+        muted,
+        should_emit_tabs,
+        should_persist_meta,
+    ) = {
+        let mut guard = state.core.write().await;
+        let muted = guard.muted;
+        let before_tab = guard
+            .tabs
+            .iter()
+            .find(|t| t.label == effective_label)
+            .cloned();
+
+        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
+            let prev_url = tab.url.clone();
+            let prev_chat_id = tab.chat_id.clone();
+            if let Some(raw_url) = payload.get("url").and_then(Value::as_str) {
+                if let Ok(parsed) = validate_colab_url(raw_url) {
+                    tab.url = parsed.to_string();
+                }
+            }
+            if let Some(fid) = payload
+                .get("fileId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tab.chat_id = Some(fid.to_string());
+            }
+            let navigated = tab.url != prev_url || tab.chat_id != prev_chat_id;
+            if let Some(nb_title) = payload
+                .get("notebookTitle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let trimmed_80: String = nb_title.chars().take(80).collect();
+                tab.detected_title = Some(trimmed_80.clone());
+                if !tab.custom_title {
+                    tab.title = trimmed_80;
+                }
+            }
+
+            let is_executing = payload
+                .get("isExecuting")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_cell_error = payload
+                .get("hasCellError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let disconnect_text = payload
+                .get("disconnectModalText")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            if !disconnect_text.is_empty() || event == "disconnect_alert" {
+                tab.status = TabStatus::Error;
+            } else if is_executing {
+                tab.status = TabStatus::Streaming;
+            } else if has_cell_error {
+                tab.status = TabStatus::Error;
+            } else if event == "execution_settled" {
+                tab.status = TabStatus::Complete;
+            } else if event == "bridge_ready" || navigated || tab.status != TabStatus::Complete {
+                tab.status = TabStatus::Idle;
+            }
+
+            tab.last_active_unix_secs = now_secs;
+            tab.updated_at = now_iso_utc();
+            let tab_title = tab.title.clone();
+
+            match event.as_str() {
+                "execution_settled" => {
+                    let (sev, title, detail) = if has_cell_error {
+                        (
+                            "warn",
+                            format!("Erro na célula Colab · {tab_title}"),
+                            "Execução finalizou com saída de erro no notebook Colab.".to_string(),
+                        )
+                    } else {
+                        (
+                            "success",
+                            format!("Colab concluído · {tab_title}"),
+                            "Células finalizadas no Google Colab.".to_string(),
+                        )
+                    };
+                    let mut n = NoticeItem::simple("system", sev, title, detail);
+                    n.tab_label = Some(effective_label.clone());
+                    emitted_notice = Some((guard.push_notice(n), true));
+                }
+                "disconnect_alert" => {
+                    let detail = if disconnect_text.is_empty() {
+                        "O runtime do Google Colab foi desconectado.".to_string()
+                    } else {
+                        disconnect_text.chars().take(220).collect()
+                    };
+                    let mut n = NoticeItem::simple(
+                        "system",
+                        "error",
+                        format!("Runtime Colab desconectado · {tab_title}"),
+                        detail,
+                    );
+                    n.tab_label = Some(effective_label.clone());
+                    emitted_notice = Some((guard.push_notice(n), true));
+                }
+                _ => {}
+            }
+        }
+
         let (tabs_changed, should_persist_meta) = match (
             before_tab.as_ref(),
             guard.tabs.iter().find(|t| t.label == effective_label),
@@ -2740,7 +5119,6 @@ async fn gemini_dom_event(
             guard.secondary_tab_label.clone(),
             guard.split_ratio,
             muted,
-            synced_notices,
             should_emit_tabs,
             should_persist_meta,
         )
@@ -2752,43 +5130,242 @@ async fn gemini_dom_event(
     if should_persist_meta {
         state.request_persist(true);
     }
-    if let Some(notices) = synced_notices {
-        let _ = app.emit("agy:state-sync", json!({ "notices": notices }));
-    }
     if let Some((notice, should_toast)) = emitted_notice {
         emit_notice_and_maybe_toast(&app, &notice, muted, should_toast);
     }
-
-    if let Some(nudge) = nudge_action {
-        let req = DecisionActuationRequest {
-            mode: "composer_prompt".into(),
-            option_indices: vec![],
-            option_labels: vec![],
-            free_text: String::new(),
-            prompt_text: nudge.prompt,
-            ensure_mention: nudge.force_mention_chip,
-            force: true,
-        };
-        let _ = eval_actuate_decision(&app, &nudge.tab_label, &req);
-        let notice = {
-            let mut guard = state.core.write().await;
-            let mut n = NoticeItem::simple(
-                "system",
-                "warn",
-                "Escudo anti-50min acionado",
-                format!(
-                    "Conector MCP estava frio — reenvio automático com @Agy para ciclo {}.",
-                    nudge.cycle_id
-                ),
-            );
-            n.tab_label = Some(nudge.tab_label);
-            n.cycle_id = Some(nudge.cycle_id);
-            guard.push_notice(n)
-        };
-        let _ = app.emit("agy:notice", &notice);
-    }
-
     Ok(())
+}
+
+async fn bridge_json_get(state: &AppState, path_and_query: &str, timeout_secs: u64) -> Result<Value, String> {
+    let cfg = state.core.read().await.host_config.clone();
+    let url = format!("{}{}", cfg.base_url, path_and_query);
+    let resp = apply_bridge_headers(state.http.get(&url), &cfg)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .map_err(|e| format!("Falha ao conectar ao Bridge ({path_and_query}): {e}"))?;
+    let status = resp.status();
+    let val = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("Resposta inválida do Bridge ({path_and_query}): {e}"))?;
+    if !status.is_success() {
+        let msg = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Bridge request failed");
+        return Err(format!("HTTP {}: {msg}", status.as_u16()));
+    }
+    Ok(val)
+}
+
+async fn bridge_json_post(
+    state: &AppState,
+    pathname: &str,
+    body: Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let cfg = state.core.read().await.host_config.clone();
+    let url = format!("{}{}", cfg.base_url, pathname);
+    let resp = apply_bridge_headers(state.http.post(&url).json(&body), &cfg)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .map_err(|e| format!("Falha ao enviar ao Bridge ({pathname}): {e}"))?;
+    let status = resp.status();
+    let val = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("Resposta inválida do Bridge ({pathname}): {e}"))?;
+    if !status.is_success() {
+        let msg = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Bridge request failed");
+        return Err(format!("HTTP {}: {msg}", status.as_u16()));
+    }
+    Ok(val)
+}
+
+#[tauri::command]
+async fn get_drive_status(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let val = bridge_json_get(&state, "/bridge/drive/status", 15).await?;
+    let parsed = parse_drive_status_snapshot(Some(&val));
+    {
+        let mut guard = state.core.write().await;
+        guard.drive_status = parsed.clone();
+        guard.bridge_status.drive_status = parsed.clone();
+    }
+    let _ = app.emit("agy:drive-updated", &parsed);
+    Ok(val)
+}
+
+#[tauri::command]
+async fn configure_drive(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    config: Value,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let val = bridge_json_post(&state, "/bridge/drive/config", config, 15).await?;
+    if let Some(ds) = val.get("driveStatus") {
+        let parsed = parse_drive_status_snapshot(Some(ds));
+        {
+            let mut guard = state.core.write().await;
+            guard.drive_status = parsed.clone();
+            guard.bridge_status.drive_status = parsed.clone();
+        }
+        let _ = app.emit("agy:drive-updated", &parsed);
+    }
+    Ok(val)
+}
+
+#[tauri::command]
+async fn start_drive_oauth(
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let val = bridge_json_post(&state, "/bridge/drive/auth-start", json!({}), 15).await?;
+    let auth_url = val
+        .get("authUrl")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Bridge did not return authUrl.".to_string())?;
+    let validated = validate_google_oauth_url(auth_url)?;
+    open_oauth_url_in_system_browser(&validated)?;
+    Ok(json!({
+        "ok": true,
+        "authUrl": validated,
+        "expiresInSec": val.get("expiresInSec").and_then(Value::as_u64).unwrap_or(300),
+    }))
+}
+
+#[tauri::command]
+async fn disconnect_drive(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let val = bridge_json_post(&state, "/bridge/drive/disconnect", json!({}), 15).await?;
+    if let Some(ds) = val.get("driveStatus") {
+        let parsed = parse_drive_status_snapshot(Some(ds));
+        {
+            let mut guard = state.core.write().await;
+            guard.drive_status = parsed.clone();
+            guard.bridge_status.drive_status = parsed.clone();
+        }
+        let _ = app.emit("agy:drive-updated", &parsed);
+    }
+    Ok(val)
+}
+
+#[tauri::command]
+async fn list_drive_files(
+    webview: Webview,
+    state: State<'_, AppState>,
+    drive_path: Option<String>,
+    query: Option<String>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let mut url = url::Url::parse("http://127.0.0.1/bridge/drive/list")
+        .map_err(|e| format!("URL build error: {e}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(p) = drive_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("path", p);
+        }
+        if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("query", q);
+        }
+    }
+    let path_and_query = match url.query() {
+        Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
+        _ => url.path().to_string(),
+    };
+    bridge_json_get(&state, &path_and_query, 30).await
+}
+
+#[tauri::command]
+async fn drive_upload_file(
+    webview: Webview,
+    state: State<'_, AppState>,
+    repo: String,
+    local_path: String,
+    drive_path: Option<String>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let mut body = json!({
+        "repo": repo,
+        "localPath": local_path,
+    });
+    if let Some(dp) = drive_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body["drivePath"] = json!(dp);
+    }
+    bridge_json_post(&state, "/bridge/drive/upload", body, 600).await
+}
+
+#[tauri::command]
+async fn drive_download_file(
+    webview: Webview,
+    state: State<'_, AppState>,
+    repo: String,
+    local_path: String,
+    file_id: Option<String>,
+    drive_path: Option<String>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let mut body = json!({
+        "repo": repo,
+        "localPath": local_path,
+    });
+    if let Some(fid) = file_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body["fileId"] = json!(fid);
+    }
+    if let Some(dp) = drive_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body["drivePath"] = json!(dp);
+    }
+    bridge_json_post(&state, "/bridge/drive/download", body, 600).await
+}
+
+#[tauri::command]
+async fn manage_colab_watch_job(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    action: String,
+    job: Option<Value>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let norm_action = action.trim().to_ascii_lowercase();
+    let val = if norm_action == "list" {
+        bridge_json_get(&state, "/bridge/colab/jobs", 15).await?
+    } else {
+        let mut payload = match job {
+            Some(Value::Object(map)) => Value::Object(map),
+            _ => json!({}),
+        };
+        payload["action"] = json!(norm_action);
+        bridge_json_post(&state, "/bridge/colab/jobs", payload, 30).await?
+    };
+    if let Some(jobs_val) = val.get("jobs") {
+        if let Ok(jobs) = serde_json::from_value::<Vec<ColabWatchJobItem>>(jobs_val.clone()) {
+            let snap = {
+                let mut guard = state.core.write().await;
+                guard.drive_status.watched_jobs = jobs.clone();
+                guard.bridge_status.drive_status.watched_jobs = jobs;
+                guard.drive_status.clone()
+            };
+            let _ = app.emit("agy:drive-updated", &snap);
+        }
+    }
+    Ok(val)
 }
 
 #[tauri::command]
@@ -2826,6 +5403,9 @@ async fn update_host_config(
         (updated, guard.bridge_status.clone())
     };
     save_persisted_host_config(&next);
+    if next.is_local() {
+        let _ = clear_carbon_user_stopped();
+    }
     let _ = state.host_tx.send(next.clone());
     let _ = app.emit(
         "agy:state-sync",
@@ -2871,6 +5451,1276 @@ async fn control_cycle(
         .await
         .map_err(|e| format!("Invalid cycle control response: {e}"))?;
     Ok(body)
+}
+
+#[tauri::command]
+async fn continue_cycle(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    cycle_id: String,
+    focus_tab: Option<bool>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let trimmed_id = cycle_id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("cycle_id is required.".into());
+    }
+    let want_focus = focus_tab.unwrap_or(false);
+    let cfg = state.core.read().await.host_config.clone();
+
+    let url = format!("{}/bridge/cycle-control", cfg.base_url);
+    let resp = apply_bridge_headers(
+        state
+            .http
+            .post(&url)
+            .json(&json!({ "cycleId": trimmed_id, "action": "continue" })),
+        &cfg,
+    )
+    .timeout(Duration::from_secs(15))
+    .send()
+    .await
+    .map_err(|e| format!("Falha ao enviar continue_cycle ao Bridge: {e}"))?;
+    let status_code = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Resposta inválida de cycle-control: {e}"))?;
+
+    if !status_code.is_success() || body.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = body
+            .get("message")
+            .or_else(|| body.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("Não foi possível continuar este ciclo.");
+        return Ok(json!({
+            "ok": false,
+            "cycleId": trimmed_id,
+            "reason": body.get("code").and_then(Value::as_str).unwrap_or("cycle_control_rejected"),
+            "message": msg,
+        }));
+    }
+
+    let result_obj = body.get("result").unwrap_or(&body);
+    let already_running = result_obj
+        .get("alreadyRunning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resumed_execution = result_obj
+        .get("resumedExecution")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let needs_gemini_wake = result_obj
+        .get("needsGeminiWake")
+        .and_then(Value::as_bool)
+        .unwrap_or(!already_running && !resumed_execution);
+    let next_status = result_obj
+        .get("status")
+        .or_else(|| body.get("cycle").and_then(|c| c.get("status")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let (mut cycle, matched_tab) = {
+        let guard = state.core.read().await;
+        let mut cyc = guard
+            .cycles
+            .iter()
+            .find(|c| c.id == trimmed_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                let c_val = body.get("cycle");
+                CycleSummary {
+                    id: trimmed_id.clone(),
+                    title: c_val
+                        .and_then(|c| c.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Ciclo")
+                        .to_string(),
+                    repo_name: c_val
+                        .and_then(|c| c.get("repoName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    repo_path: c_val
+                        .and_then(|c| c.get("repo"))
+                        .or_else(|| c_val.and_then(|c| c.get("repoPath")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    status: next_status
+                        .clone()
+                        .unwrap_or_else(|| "awaiting_review".into()),
+                    iteration: c_val
+                        .and_then(|c| c.get("iteration"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1) as u32,
+                    max_iterations: c_val
+                        .and_then(|c| c.get("maxIterations"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(3) as u32,
+                    executor_model: None,
+                    updated_at: None,
+                    conversation_id: c_val
+                        .and_then(|c| c.get("conversationId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    conversation_ids: vec![],
+                    antigravity_running: already_running || resumed_execution,
+                    latest_step: None,
+                    diff_stat_short: None,
+                    duration_ms: None,
+                    combined_total_tokens: None,
+                    visual_artifacts: vec![],
+                    progress_pct: None,
+                    stage_label: None,
+                    linked_tab_label: None,
+                    linked_tab_title: None,
+                    linked_tab_status: None,
+                    linked_tab_hibernated: false,
+                    linked_tab_question: None,
+                }
+            });
+        if let Some(ref st) = next_status {
+            cyc.status = st.clone();
+        }
+        let tab = WatchdogEngine::match_tab_for_cycle_any(&guard.tabs, &cyc).cloned();
+        (cyc, tab)
+    };
+
+    if already_running {
+        let mut woke_tab: Option<String> = None;
+        if let Some(tab) = matched_tab {
+            if tab.hibernated || app.get_webview(&tab.label).is_none() {
+                wake_gemini_tab_and_wait_ready(&app, &state, &tab.label, want_focus).await?;
+                woke_tab = Some(tab.label);
+            }
+        }
+        refresh_bridge_status_and_watchdog(
+            &app,
+            &state.core,
+            &state.services,
+            &state.persister,
+            &state.http,
+            &cfg,
+        )
+        .await;
+        return Ok(json!({
+            "ok": true,
+            "cycleId": trimmed_id,
+            "alreadyRunning": true,
+            "wokeTab": woke_tab,
+        }));
+    }
+
+    if resumed_execution {
+        let mut woke_tab: Option<String> = None;
+        if let Some(tab) = matched_tab {
+            if tab.hibernated || app.get_webview(&tab.label).is_none() {
+                if wake_gemini_tab_and_wait_ready(&app, &state, &tab.label, false)
+                    .await
+                    .is_ok()
+                {
+                    woke_tab = Some(tab.label);
+                }
+            }
+        }
+        let notice = {
+            let mut guard = state.core.write().await;
+            let mut n = NoticeItem::simple(
+                "cycle",
+                "info",
+                format!("Ciclo retomado · {}", cycle.title),
+                format!(
+                    "Execução Antigravity retomada em {} (R{}/{}).",
+                    cycle.repo_name, cycle.iteration, cycle.max_iterations
+                ),
+            );
+            n.cycle_id = Some(trimmed_id.clone());
+            n.repo_name = Some(cycle.repo_name.clone());
+            guard.push_notice(n)
+        };
+        let _ = app.emit("agy:notice", &notice);
+        refresh_bridge_status_and_watchdog(
+            &app,
+            &state.core,
+            &state.services,
+            &state.persister,
+            &state.http,
+            &cfg,
+        )
+        .await;
+        return Ok(json!({
+            "ok": true,
+            "cycleId": trimmed_id,
+            "resumedExecution": true,
+            "wokeTab": woke_tab,
+        }));
+    }
+
+    if !needs_gemini_wake {
+        refresh_bridge_status_and_watchdog(
+            &app,
+            &state.core,
+            &state.services,
+            &state.persister,
+            &state.http,
+            &cfg,
+        )
+        .await;
+        return Ok(json!({
+            "ok": true,
+            "cycleId": trimmed_id,
+            "status": cycle.status,
+        }));
+    }
+
+    let Some(tab) = matched_tab else {
+        return Ok(json!({
+            "ok": false,
+            "cycleId": trimmed_id,
+            "reason": "no_linked_gemini_tab",
+            "message": "Nenhuma aba Gemini vinculada a este ciclo/repositório. Abra ou vincule uma aba Gemini.",
+        }));
+    };
+
+    let (_js_wait_ms, woke_from_hibernation) =
+        wake_gemini_tab_and_wait_ready(&app, &state, &tab.label, want_focus).await?;
+
+    let now_secs = now_unix_secs();
+    {
+        let mut guard = state.core.write().await;
+        let mcp_clone = guard.mcp_telemetry.clone();
+        guard
+            .watchdog
+            .clear_woken_key(&cycle.id, cycle.iteration, &cycle.status);
+        guard
+            .watchdog
+            .arm_cold_mcp_check_if_needed(&tab.label, &cycle.id, &mcp_clone, now_secs);
+    }
+
+    let prompt = build_continue_cycle_prompt(&cycle);
+    let req = DecisionActuationRequest {
+        mode: "composer_prompt".into(),
+        option_indices: vec![],
+        option_labels: vec![],
+        free_text: String::new(),
+        prompt_text: prompt,
+        ensure_mention: true,
+        force: true,
+        delivery_id: None,
+        max_retries: Some(3),
+        image_attachment: None,
+    };
+    let delivery_outcome = deliver_prompt_with_core(
+        &app,
+        &state.core,
+        &state.persister,
+        &state.http,
+        &tab.label,
+        req,
+        want_focus,
+        Some(format!("continue_cycle:{}", cycle.id)),
+        &format!("Continuar ciclo {}", cycle.id),
+        true,
+    )
+    .await?;
+
+    match delivery_outcome {
+        DeliveryOutcome::Queued {
+            delivery_id,
+            reason,
+        } => {
+            return Ok(json!({
+                "ok": false,
+                "queued": true,
+                "cycleId": trimmed_id,
+                "tabLabel": tab.label,
+                "wokeTab": woke_from_hibernation,
+                "deliveryId": delivery_id,
+                "errorReason": reason,
+            }));
+        }
+        DeliveryOutcome::Failed(res) => {
+            return Ok(json!({
+                "ok": false,
+                "cycleId": trimmed_id,
+                "tabLabel": tab.label,
+                "wokeTab": woke_from_hibernation,
+                "deliveryId": res.delivery_id,
+                "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+            }));
+        }
+        DeliveryOutcome::Delivered(_) => {}
+    }
+
+    cycle.linked_tab_hibernated = false;
+    let (notice, tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r) = {
+        let mut guard = state.core.write().await;
+        if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == tab.label) {
+            t.pending_question = None;
+            if matches!(t.status, TabStatus::WaitingQuestion | TabStatus::Hibernated) {
+                t.status = TabStatus::Idle;
+            }
+            t.last_active_unix_secs = now_secs;
+            t.updated_at = now_iso_utc();
+        }
+        guard.last_question_notice_keys.remove(&tab.label);
+        guard.refresh_cycle_links();
+        let detail = if woke_from_hibernation {
+            format!(
+                "Aba '{}' acordada e instruída a revisar/continuar o ciclo {}.",
+                tab.title, cycle.id
+            )
+        } else {
+            format!(
+                "Instrução de continuação enviada para '{}' ({}).",
+                tab.title, cycle.id
+            )
+        };
+        let mut n = NoticeItem::simple("cycle", "info", format!("Ciclo continuado · {}", cycle.title), detail);
+        n.tab_label = Some(tab.label.clone());
+        n.cycle_id = Some(cycle.id.clone());
+        n.repo_name = Some(cycle.repo_name.clone());
+        let saved = guard.push_notice(n);
+        (
+            saved,
+            guard.tabs.clone(),
+            guard.cycles.clone(),
+            guard.active_tab_label.clone(),
+            guard.split_enabled,
+            guard.secondary_tab_label.clone(),
+            guard.split_ratio,
+        )
+    };
+    let _ = app.emit("agy:notice", &notice);
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+    refresh_bridge_status_and_watchdog(
+        &app,
+        &state.core,
+        &state.services,
+        &state.persister,
+        &state.http,
+        &cfg,
+    )
+    .await;
+
+    Ok(json!({
+        "ok": true,
+        "cycleId": trimmed_id,
+        "tabLabel": tab.label,
+        "wokeTab": woke_from_hibernation,
+        "promptedGemini": true,
+    }))
+}
+
+async fn spawn_handoff_gemini_tab_inner(
+    app: &AppHandle,
+    state: &AppState,
+    source_label: &str,
+    hibernate_source: bool,
+) -> Result<Value, String> {
+    let source_tab = {
+        let guard = state.core.read().await;
+        guard
+            .tabs
+            .iter()
+            .find(|t| t.label == source_label && t.kind == TabKind::Gemini)
+            .cloned()
+            .ok_or_else(|| format!("Gemini tab '{source_label}' not found."))?
+    };
+
+    let recent_turns = if !source_tab.hibernated {
+        export_recent_turns_from_tab(app, &state.core, source_label, 4).await
+    } else {
+        Vec::new()
+    };
+
+    let linked_cycle_id = {
+        let guard = state.core.read().await;
+        source_tab
+            .mentioned_cycle_ids
+            .last()
+            .cloned()
+            .or_else(|| {
+                guard
+                    .cycles
+                    .iter()
+                    .find(|c| c.linked_tab_label.as_deref() == Some(source_label))
+                    .map(|c| c.id.clone())
+            })
+    };
+
+    let mut handoff_req = json!({
+        "repo": source_tab.bound_repo.clone().unwrap_or_default(),
+        "recentTurns": recent_turns,
+        "maxChars": 4200,
+    });
+    if let Some(ref cid) = linked_cycle_id {
+        handoff_req["cycleId"] = json!(cid);
+    }
+
+    let prompt_text = match bridge_json_post(state, "/bridge/handoff-pack", handoff_req, 15).await {
+        Ok(val) => val
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Continuation handoff from chat '{}'{}. Use @Agy Gemini Orchestrator (list_cycles / poll_cycle) to inspect current repo state and continue seamlessly.",
+                    source_tab.title,
+                    source_tab
+                        .bound_repo
+                        .as_deref()
+                        .map(|r| format!(" (repo: {r})"))
+                        .unwrap_or_default()
+                )
+            }),
+        Err(_) => format!(
+            "Continuation handoff from chat '{}'{}. Use @Agy Gemini Orchestrator (list_cycles / poll_cycle) to inspect current repo state and continue seamlessly.",
+            source_tab.title,
+            source_tab
+                .bound_repo
+                .as_deref()
+                .map(|r| format!(" (repo: {r})"))
+                .unwrap_or_default()
+        ),
+    };
+
+    let num = TAB_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let new_label = format!("gemini-{num}");
+    let new_title = match source_tab.bound_repo.as_deref() {
+        Some(r) if !r.trim().is_empty() => format!("Gemini · {} (cont.)", r.trim()),
+        _ => format!("{} (cont.)", source_tab.title),
+    };
+    let target_url = "https://gemini.google.com/app".to_string();
+
+    let layout_before = state.core.read().await.layout_state();
+    let bounds = resolve_pane_bounds(
+        app,
+        layout_before.dock_width,
+        layout_before.split_enabled,
+        layout_before.split_ratio,
+        false,
+    )?;
+    open_or_focus_child_webview_in_bounds(
+        app,
+        &new_label,
+        TabKind::Gemini,
+        &target_url,
+        bounds,
+        layout_before.overlay_open,
+        None,
+    )?;
+
+    let now_secs = now_unix_secs();
+    let new_entry = TabEntry {
+        label: new_label.clone(),
+        kind: TabKind::Gemini,
+        title: new_title,
+        custom_title: false,
+        detected_title: None,
+        url: target_url,
+        chat_id: None,
+        bound_repo: source_tab.bound_repo.clone(),
+        repo_binding_source: source_tab.repo_binding_source.clone(),
+        auto_continue: source_tab.auto_continue,
+        status: TabStatus::Idle,
+        hibernated: false,
+        user_typing_active: false,
+        active_decision_card: None,
+        pending_question: None,
+        live_telemetry: None,
+        mentioned_cycle_ids: source_tab.mentioned_cycle_ids.clone(),
+        mentioned_conversation_ids: source_tab.mentioned_conversation_ids.clone(),
+        updated_at: now_iso_utc(),
+        last_active_unix_secs: now_secs,
+        plugin_slug: None,
+    };
+
+    let (tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+        let mut guard = state.core.write().await;
+        guard.tabs.push(new_entry);
+        guard.active_tab_label = Some(new_label.clone());
+        if hibernate_source {
+            guard.bridge_ready_counts.remove(source_label);
+            if let Some(src) = guard.tabs.iter_mut().find(|t| t.label == source_label) {
+                src.hibernated = true;
+                src.status = TabStatus::Hibernated;
+                src.updated_at = now_iso_utc();
+            }
+            if guard.secondary_tab_label.as_deref() == Some(source_label) {
+                guard.secondary_tab_label = None;
+                guard.split_enabled = false;
+            }
+        }
+        guard.refresh_cycle_links();
+        (
+            guard.tabs.clone(),
+            guard.cycles.clone(),
+            guard.active_tab_label.clone(),
+            guard.split_enabled,
+            guard.secondary_tab_label.clone(),
+            guard.split_ratio,
+            guard.layout_state(),
+        )
+    };
+    if hibernate_source {
+        close_child_webview(app, source_label);
+    }
+    apply_layout(app, &layout_after);
+    emit_tabs_and_cycles_event(
+        app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
+    state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+
+    let req = DecisionActuationRequest {
+        mode: "composer_prompt".into(),
+        option_indices: vec![],
+        option_labels: vec![],
+        free_text: String::new(),
+        prompt_text,
+        ensure_mention: true,
+        force: true,
+        delivery_id: None,
+        max_retries: Some(3),
+        image_attachment: None,
+    };
+    let delivery_outcome = deliver_prompt_with_core(
+        app,
+        &state.core,
+        &state.persister,
+        &state.http,
+        &new_label,
+        req,
+        true,
+        Some(format!("handoff:{new_label}")),
+        "Transferência de contexto para novo chat",
+        true,
+    )
+    .await?;
+
+    let notice = {
+        let mut guard = state.core.write().await;
+        let mut n = NoticeItem::simple(
+            "gemini",
+            "success",
+            "Novo chat com resumo criado",
+            format!(
+                "Contexto transferido de '{}' para '{}'.",
+                source_tab.title, new_label
+            ),
+        );
+        n.tab_label = Some(new_label.clone());
+        n.repo_name = source_tab.bound_repo.clone();
+        guard.push_notice(n)
+    };
+    let _ = app.emit("agy:notice", &notice);
+
+    match delivery_outcome {
+        DeliveryOutcome::Queued {
+            delivery_id,
+            reason,
+        } => Ok(json!({
+            "ok": true,
+            "queued": true,
+            "tabLabel": new_label,
+            "sourceLabel": source_label,
+            "hibernatedSource": hibernate_source,
+            "deliveryId": delivery_id,
+            "errorReason": reason,
+        })),
+        DeliveryOutcome::Failed(res) => Ok(json!({
+            "ok": false,
+            "tabLabel": new_label,
+            "sourceLabel": source_label,
+            "hibernatedSource": hibernate_source,
+            "deliveryId": res.delivery_id,
+            "errorReason": res.error_reason.unwrap_or_else(|| "handoff_delivery_failed".into()),
+        })),
+        DeliveryOutcome::Delivered(res) => Ok(json!({
+            "ok": true,
+            "tabLabel": new_label,
+            "sourceLabel": source_label,
+            "hibernatedSource": hibernate_source,
+            "deliveryId": res.delivery_id,
+            "verified": res.verified,
+        })),
+    }
+}
+
+#[tauri::command]
+async fn spawn_handoff_gemini_tab(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    source_label: String,
+    hibernate_source: Option<bool>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    spawn_handoff_gemini_tab_inner(
+        &app,
+        &state,
+        source_label.trim(),
+        hibernate_source.unwrap_or(true),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn gemini_quick_action(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    label: String,
+    action: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let trimmed_label = label.trim().to_string();
+    let norm_action = action.trim().to_ascii_lowercase();
+    let params_val = params.unwrap_or_else(|| json!({}));
+
+    let tab = {
+        let guard = state.core.read().await;
+        guard
+            .tabs
+            .iter()
+            .find(|t| t.label == trimmed_label && t.kind == TabKind::Gemini)
+            .cloned()
+    };
+    let Some(tab) = tab else {
+        return Ok(json!({
+            "ok": false,
+            "errorReason": "tab_not_found",
+            "message": format!("Aba Gemini '{trimmed_label}' não encontrada."),
+        }));
+    };
+
+    match norm_action.as_str() {
+        "toggle_auto_continue" => {
+            let (next_val, tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r) = {
+                let mut guard = state.core.write().await;
+                let next_val = if let Some(t) =
+                    guard.tabs.iter_mut().find(|t| t.label == trimmed_label)
+                {
+                    t.auto_continue = !t.auto_continue;
+                    t.updated_at = now_iso_utc();
+                    t.auto_continue
+                } else {
+                    false
+                };
+                if !next_val {
+                    guard.auto_continue_streaks.remove(&trimmed_label);
+                }
+                guard.refresh_cycle_links();
+                (
+                    next_val,
+                    guard.tabs.clone(),
+                    guard.cycles.clone(),
+                    guard.active_tab_label.clone(),
+                    guard.split_enabled,
+                    guard.secondary_tab_label.clone(),
+                    guard.split_ratio,
+                )
+            };
+            emit_tabs_and_cycles_event(
+                &app,
+                &tabs_snap,
+                &cycles_snap,
+                &active_snap,
+                split_en,
+                &sec_snap,
+                split_r,
+            );
+            state.request_persist(true);
+            spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+            Ok(json!({
+                "ok": true,
+                "label": trimmed_label,
+                "action": "toggle_auto_continue",
+                "autoContinue": next_val,
+            }))
+        }
+        "handoff_fresh_chat" => {
+            let hib = params_val
+                .get("hibernateSource")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            spawn_handoff_gemini_tab_inner(&app, &state, &trimmed_label, hib).await
+        }
+        "retry_turn" => {
+            wake_gemini_tab_and_wait_ready(&app, &state, &trimmed_label, false).await?;
+            let res = run_correlated_helper_script(
+                &app,
+                &state.core,
+                &trimmed_label,
+                build_retry_last_turn_script,
+                8_000,
+            )
+            .await?;
+            Ok(json!({
+                "ok": res.ok,
+                "label": trimmed_label,
+                "action": "retry_turn",
+                "deliveryId": res.delivery_id,
+                "verified": res.verified,
+                "errorReason": res.error_reason,
+            }))
+        }
+        "continue_plan" => {
+            let has_native_continue = tab
+                .live_telemetry
+                .as_ref()
+                .and_then(|lt| lt.truncation_signal.as_ref())
+                .map(|tr| tr.continue_button_found)
+                .unwrap_or(false);
+            if has_native_continue && !tab.hibernated {
+                let res = run_correlated_helper_script(
+                    &app,
+                    &state.core,
+                    &trimmed_label,
+                    build_click_continue_generating_script,
+                    6_000,
+                )
+                .await?;
+                if res.ok {
+                    return Ok(json!({
+                        "ok": true,
+                        "label": trimmed_label,
+                        "action": "continue_plan",
+                        "deliveryId": res.delivery_id,
+                        "verified": true,
+                    }));
+                }
+            }
+            let prompt = "Continue o plano exatamente de onde parou. Verifique o estado atual com @Agy Gemini Orchestrator se necessário e execute os próximos passos.".to_string();
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: prompt,
+                ensure_mention: true,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            match deliver_prompt_with_core(
+                &app,
+                &state.core,
+                &state.persister,
+                &state.http,
+                &trimmed_label,
+                req,
+                false,
+                Some(format!("quick_continue:{trimmed_label}")),
+                "Continuar plano",
+                true,
+            )
+            .await?
+            {
+                DeliveryOutcome::Delivered(res) => Ok(json!({
+                    "ok": true,
+                    "label": trimmed_label,
+                    "action": "continue_plan",
+                    "deliveryId": res.delivery_id,
+                    "verified": res.verified,
+                })),
+                DeliveryOutcome::Queued {
+                    delivery_id,
+                    reason,
+                } => Ok(json!({
+                    "ok": false,
+                    "queued": true,
+                    "label": trimmed_label,
+                    "action": "continue_plan",
+                    "deliveryId": delivery_id,
+                    "errorReason": reason,
+                })),
+                DeliveryOutcome::Failed(res) => Ok(json!({
+                    "ok": false,
+                    "label": trimmed_label,
+                    "action": "continue_plan",
+                    "deliveryId": res.delivery_id,
+                    "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+                })),
+            }
+        }
+        "review_now" => {
+            let linked_cycle = {
+                let guard = state.core.read().await;
+                guard
+                    .cycles
+                    .iter()
+                    .find(|c| c.linked_tab_label.as_deref() == Some(trimmed_label.as_str()))
+                    .or_else(|| {
+                        tab.bound_repo.as_deref().and_then(|br| {
+                            guard
+                                .cycles
+                                .iter()
+                                .find(|c| c.repo_name.eq_ignore_ascii_case(br))
+                        })
+                    })
+                    .cloned()
+            };
+            let prompt = if let Some(cyc) = linked_cycle {
+                build_continue_cycle_prompt(&cyc)
+            } else {
+                "Call list_cycles via @Agy Gemini Orchestrator, inspect any active or awaiting_review cycle with poll_cycle(cycle_id=\"...\", wait_seconds=0), audit the diff, and call submit_review.".into()
+            };
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: prompt,
+                ensure_mention: true,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            match deliver_prompt_with_core(
+                &app,
+                &state.core,
+                &state.persister,
+                &state.http,
+                &trimmed_label,
+                req,
+                false,
+                Some(format!("review_now:{trimmed_label}")),
+                "Pedir revisão agora",
+                true,
+            )
+            .await?
+            {
+                DeliveryOutcome::Delivered(res) => Ok(json!({
+                    "ok": true,
+                    "label": trimmed_label,
+                    "action": "review_now",
+                    "deliveryId": res.delivery_id,
+                    "verified": res.verified,
+                })),
+                DeliveryOutcome::Queued {
+                    delivery_id,
+                    reason,
+                } => Ok(json!({
+                    "ok": false,
+                    "queued": true,
+                    "label": trimmed_label,
+                    "action": "review_now",
+                    "deliveryId": delivery_id,
+                    "errorReason": reason,
+                })),
+                DeliveryOutcome::Failed(res) => Ok(json!({
+                    "ok": false,
+                    "label": trimmed_label,
+                    "action": "review_now",
+                    "deliveryId": res.delivery_id,
+                    "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+                })),
+            }
+        }
+        "send_repo_context" => {
+            let repo_name = params_val
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| tab.bound_repo.clone());
+            let Some(repo) = repo_name else {
+                return Ok(json!({
+                    "ok": false,
+                    "errorReason": "no_bound_repo",
+                    "message": "Vincule um repositório a esta aba Gemini antes de enviar contexto.",
+                }));
+            };
+            let mut url = url::Url::parse("http://127.0.0.1/bridge/context-snippet")
+                .map_err(|e| format!("URL build error: {e}"))?;
+            url.query_pairs_mut().append_pair("repo", &repo);
+            let path_q = format!(
+                "{}?{}",
+                url.path(),
+                url.query().unwrap_or_default()
+            );
+            let snippet = match bridge_json_get(&state, &path_q, 15).await {
+                Ok(val) => val
+                    .get("snippet")
+                    .or_else(|| val.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Contexto do repositório `{repo}` atualizado.")),
+                Err(_) => format!(
+                    "Contexto do repositório `{repo}`: use @Agy Gemini Orchestrator (list_files / git_diff / repo_brain) para inspecionar o estado atual."
+                ),
+            };
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: snippet.chars().take(3_000).collect(),
+                ensure_mention: false,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            match deliver_prompt_with_core(
+                &app,
+                &state.core,
+                &state.persister,
+                &state.http,
+                &trimmed_label,
+                req,
+                false,
+                None,
+                "Enviar contexto do repositório",
+                true,
+            )
+            .await?
+            {
+                DeliveryOutcome::Delivered(res) => Ok(json!({
+                    "ok": true,
+                    "label": trimmed_label,
+                    "action": "send_repo_context",
+                    "deliveryId": res.delivery_id,
+                    "verified": res.verified,
+                })),
+                DeliveryOutcome::Queued {
+                    delivery_id,
+                    reason,
+                } => Ok(json!({
+                    "ok": false,
+                    "queued": true,
+                    "label": trimmed_label,
+                    "action": "send_repo_context",
+                    "deliveryId": delivery_id,
+                    "errorReason": reason,
+                })),
+                DeliveryOutcome::Failed(res) => Ok(json!({
+                    "ok": false,
+                    "label": trimmed_label,
+                    "action": "send_repo_context",
+                    "deliveryId": res.delivery_id,
+                    "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+                })),
+            }
+        }
+        "send_diff" => {
+            let cycle_id = params_val
+                .get("cycleId")
+                .or_else(|| params_val.get("cycle_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "cycleId is required for send_diff.".to_string())?;
+            let mut url = url::Url::parse("http://127.0.0.1/bridge/cycle-diff")
+                .map_err(|e| format!("URL build error: {e}"))?;
+            url.query_pairs_mut().append_pair("cycleId", cycle_id);
+            let path_q = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+            let diff_val = bridge_json_get(&state, &path_q, 15).await?;
+            let title = diff_val
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(cycle_id);
+            let stat = diff_val
+                .get("diffStat")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let preview: String = diff_val
+                .get("diffPreview")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(3_200)
+                .collect();
+            let prompt = format!(
+                "Diff do ciclo {cycle_id} ({title}):\n{stat}\n\n```diff\n{preview}\n```\n\nAnalise este diff e decida o veredito (`submit_review`) via @Agy Gemini Orchestrator."
+            );
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: prompt,
+                ensure_mention: true,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: None,
+            };
+            match deliver_prompt_with_core(
+                &app,
+                &state.core,
+                &state.persister,
+                &state.http,
+                &trimmed_label,
+                req,
+                false,
+                None,
+                &format!("Enviar diff do ciclo {cycle_id}"),
+                true,
+            )
+            .await?
+            {
+                DeliveryOutcome::Delivered(res) => Ok(json!({
+                    "ok": true,
+                    "label": trimmed_label,
+                    "action": "send_diff",
+                    "deliveryId": res.delivery_id,
+                    "verified": res.verified,
+                })),
+                DeliveryOutcome::Queued {
+                    delivery_id,
+                    reason,
+                } => Ok(json!({
+                    "ok": false,
+                    "queued": true,
+                    "label": trimmed_label,
+                    "action": "send_diff",
+                    "deliveryId": delivery_id,
+                    "errorReason": reason,
+                })),
+                DeliveryOutcome::Failed(res) => Ok(json!({
+                    "ok": false,
+                    "label": trimmed_label,
+                    "action": "send_diff",
+                    "deliveryId": res.delivery_id,
+                    "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+                })),
+            }
+        }
+        "send_artifact" => {
+            let cycle_id = params_val
+                .get("cycleId")
+                .or_else(|| params_val.get("cycle_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "cycleId is required for send_artifact.".to_string())?;
+            let index = params_val
+                .get("artifactIndex")
+                .or_else(|| params_val.get("index"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if index >= MAX_VISUAL_ARTIFACT_INDEX {
+                return Err(format!(
+                    "Artifact index out of range (expected 0..{}).",
+                    MAX_VISUAL_ARTIFACT_INDEX - 1
+                ));
+            }
+            let cfg = state.core.read().await.host_config.clone();
+            let mut url = url::Url::parse(&format!("{}/bridge/cycle-artifact", cfg.base_url))
+                .map_err(|e| format!("Invalid Bridge URL: {e}"))?;
+            url.query_pairs_mut()
+                .append_pair("cycleId", cycle_id)
+                .append_pair("index", &index.to_string());
+            let mut resp = apply_bridge_headers(
+                state.http.get(url).timeout(Duration::from_secs(30)),
+                &cfg,
+            )
+            .send()
+            .await
+            .map_err(|e| format!("Failed fetching visual artifact: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {} fetching visual artifact.", resp.status().as_u16()));
+            }
+            let mime = sanitize_artifact_mime(
+                resp.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+            )?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Failed reading artifact chunk: {e}"))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_VISUAL_ARTIFACT_BYTES {
+                    return Err("Visual artifact exceeds 16 MiB limit.".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let mut data_url = format!("data:{mime};base64,");
+            encode_base64_into(&bytes, &mut data_url);
+            let ext = match mime {
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                _ => "png",
+            };
+            let file_name = format!("{cycle_id}_artifact_{index}.{ext}");
+            let prompt = format!(
+                "Evidência visual #{idx} do ciclo {cycle_id}. Inspecione a imagem anexada e avalie se há defeitos visuais antes do veredito.",
+                idx = index + 1
+            );
+            let req = DecisionActuationRequest {
+                mode: "composer_prompt".into(),
+                option_indices: vec![],
+                option_labels: vec![],
+                free_text: String::new(),
+                prompt_text: prompt,
+                ensure_mention: false,
+                force: true,
+                delivery_id: None,
+                max_retries: Some(2),
+                image_attachment: Some(ImageAttachmentPayload {
+                    data_url,
+                    file_name,
+                    mime_type: mime.to_string(),
+                }),
+            };
+            match deliver_prompt_with_core(
+                &app,
+                &state.core,
+                &state.persister,
+                &state.http,
+                &trimmed_label,
+                req,
+                false,
+                None,
+                &format!("Enviar captura #{idx} do ciclo {cycle_id}", idx = index + 1),
+                true,
+            )
+            .await?
+            {
+                DeliveryOutcome::Delivered(res) => Ok(json!({
+                    "ok": true,
+                    "label": trimmed_label,
+                    "action": "send_artifact",
+                    "deliveryId": res.delivery_id,
+                    "verified": res.verified,
+                })),
+                DeliveryOutcome::Queued {
+                    delivery_id,
+                    reason,
+                } => Ok(json!({
+                    "ok": false,
+                    "queued": true,
+                    "label": trimmed_label,
+                    "action": "send_artifact",
+                    "deliveryId": delivery_id,
+                    "errorReason": reason,
+                })),
+                DeliveryOutcome::Failed(res) => Ok(json!({
+                    "ok": false,
+                    "label": trimmed_label,
+                    "action": "send_artifact",
+                    "deliveryId": res.delivery_id,
+                    "errorReason": res.error_reason.unwrap_or_else(|| "delivery_failed".into()),
+                })),
+            }
+        }
+        other => Ok(json!({
+            "ok": false,
+            "errorReason": "unknown_action",
+            "message": format!("Ação rápida desconhecida: {other}"),
+        })),
+    }
+}
+
+fn extract_flexible_json_payload(request: &tauri::ipc::Request<'_>) -> Result<Value, String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Json(val) => val.clone(),
+        tauri::ipc::InvokeBody::Raw(bytes) => serde_json::from_slice::<Value>(bytes)
+            .map_err(|e| format!("Invalid JSON payload: {e}"))?,
+    };
+    if let Value::Object(ref map) = raw {
+        if let Some(inner) = map.get("payload") {
+            if inner.is_object() || inner.is_array() {
+                return Ok(inner.clone());
+            }
+        }
+    }
+    Ok(raw)
+}
+
+#[tauri::command]
+async fn get_nb3_status(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let val = bridge_json_get(&state, "/bridge/nb3/status", 15).await?;
+    let nb3_snap = val.get("status").filter(|v| v.is_object()).cloned().unwrap_or_else(|| val.clone());
+    {
+        let mut guard = state.core.write().await;
+        guard.nb3_status = Some(nb3_snap.clone());
+        guard.bridge_status.nb3_status = Some(nb3_snap.clone());
+    }
+    let _ = app.emit("agy:nb3-updated", &nb3_snap);
+    Ok(val)
+}
+
+#[tauri::command]
+async fn enqueue_nb3_item(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let payload = extract_flexible_json_payload(&request)?;
+    let val = bridge_json_post(&state, "/bridge/nb3/enqueue", payload, 30).await?;
+    if let Some(nb3_snap) = val
+        .get("nb3Status")
+        .or_else(|| val.get("status").filter(|v| v.is_object() && v.get("counts").is_some()))
+        .cloned()
+    {
+        {
+            let mut guard = state.core.write().await;
+            guard.nb3_status = Some(nb3_snap.clone());
+            guard.bridge_status.nb3_status = Some(nb3_snap.clone());
+        }
+        let _ = app.emit("agy:nb3-updated", &nb3_snap);
+    }
+    Ok(val)
+}
+
+#[tauri::command]
+async fn manage_nb3_queue(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    let payload = extract_flexible_json_payload(&request)?;
+    let val = bridge_json_post(&state, "/bridge/nb3/control", payload, 30).await?;
+    if let Some(nb3_snap) = val
+        .get("nb3Status")
+        .or_else(|| val.get("status").filter(|v| v.is_object() && v.get("counts").is_some()))
+        .cloned()
+    {
+        {
+            let mut guard = state.core.write().await;
+            guard.nb3_status = Some(nb3_snap.clone());
+            guard.bridge_status.nb3_status = Some(nb3_snap.clone());
+        }
+        let _ = app.emit("agy:nb3-updated", &nb3_snap);
+    }
+    Ok(val)
 }
 
 #[tauri::command]
@@ -3089,10 +6939,14 @@ async fn activate_project_workspace(
             url: target_url,
             chat_id: None,
             bound_repo: Some(bounded_repo.clone()),
+            repo_binding_source: Some("manual".into()),
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: Vec::new(),
             mentioned_conversation_ids: Vec::new(),
             updated_at: now_iso_utc(),
@@ -3176,10 +7030,14 @@ async fn activate_project_workspace(
                     url: tk_url,
                     chat_id: None,
                     bound_repo: None,
+                    repo_binding_source: None,
+                    auto_continue: false,
                     status: TabStatus::Idle,
                     hibernated: false,
                     user_typing_active: false,
                     active_decision_card: None,
+                    pending_question: None,
+                    live_telemetry: None,
                     mentioned_cycle_ids: Vec::new(),
                     mentioned_conversation_ids: Vec::new(),
                     updated_at: now_iso_utc(),
@@ -3309,8 +7167,25 @@ async fn update_third_party_plugin(
     ensure_shell_webview(&webview)?;
     let plugins_dir = default_plugins_dir()
         .ok_or_else(|| "Could not determine plugins directory.".to_string())?;
+    let was_usage_monitor = slug.eq_ignore_ascii_case("usage-monitor")
+        || slug.eq_ignore_ascii_case("antigravity-usage-monitor")
+        || state
+            .core
+            .read()
+            .await
+            .plugins
+            .iter()
+            .any(|p| p.slug.eq_ignore_ascii_case(&slug) && p.is_usage_monitor);
+    if was_usage_monitor {
+        state.services.stop_usage_monitor_panel().await;
+    }
     let res = update_plugin_in_dir(&plugins_dir, &slug).await?;
     let updated_plugins = scan_plugins_in_dir(&plugins_dir);
+    let is_usage_monitor = was_usage_monitor
+        || updated_plugins
+            .iter()
+            .any(|p| p.slug.eq_ignore_ascii_case(&slug) && p.is_usage_monitor);
+
     let notice = {
         let mut guard = state.core.write().await;
         guard.plugins = updated_plugins.clone();
@@ -3323,6 +7198,36 @@ async fn update_third_party_plugin(
     };
     let _ = app.emit("agy:plugins-updated", &updated_plugins);
     let _ = app.emit("agy:notice", &notice);
+
+    if slug.eq_ignore_ascii_case("agy-toolkit") {
+        state.services.stop_toolkit_dashboard_server().await;
+        if let Some(wv) = app.get_webview("toolkit-monitor") {
+            if let Ok(fresh_url) = state
+                .services
+                .ensure_toolkit_dashboard_server(TOOLKIT_HOST_PORT)
+                .await
+            {
+                if let Ok(parsed) = url::Url::parse(&fresh_url) {
+                    let _ = wv.navigate(parsed);
+                }
+                let mut guard = state.core.write().await;
+                if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == "toolkit-monitor") {
+                    tab.url = fresh_url;
+                }
+            }
+        }
+    }
+
+    if is_usage_monitor {
+        if !was_usage_monitor {
+            state.services.stop_usage_monitor_panel().await;
+        }
+        if let Some(home) = user_home_dir() {
+            let tele = poll_usage_monitor_telemetry(&plugins_dir, &home, None).await;
+            state.core.write().await.usage_monitor = tele.clone();
+            let _ = app.emit("agy:usage-updated", &tele);
+        }
+    }
     Ok(res)
 }
 
@@ -3336,18 +7241,87 @@ async fn remove_third_party_plugin(
     ensure_shell_webview(&webview)?;
     let plugins_dir = default_plugins_dir()
         .ok_or_else(|| "Could not determine plugins directory.".to_string())?;
+    let was_usage_monitor = slug.eq_ignore_ascii_case("usage-monitor")
+        || slug.eq_ignore_ascii_case("antigravity-usage-monitor")
+        || state
+            .core
+            .read()
+            .await
+            .plugins
+            .iter()
+            .any(|p| p.slug.eq_ignore_ascii_case(&slug) && p.is_usage_monitor);
+    if was_usage_monitor {
+        close_child_webview(&app, "usage-panel");
+        state.services.stop_usage_monitor_panel().await;
+    }
     let res = remove_plugin_in_dir(&plugins_dir, &slug)?;
     let updated_plugins = scan_plugins_in_dir(&plugins_dir);
-    let notice = {
+
+    let (notice, removed_usage_tab, usage_reset_snap) = {
         let mut guard = state.core.write().await;
         guard.plugins = updated_plugins.clone();
-        guard.push_notice(NoticeItem::simple(
+        let mut tab_snap = None;
+        let mut usage_snap = None;
+        if was_usage_monitor {
+            let before = guard.tabs.len();
+            guard.tabs.retain(|t| t.label != "usage-panel");
+            if guard.tabs.len() != before {
+                if guard.secondary_tab_label.as_deref() == Some("usage-panel") {
+                    guard.secondary_tab_label = None;
+                    guard.split_enabled = false;
+                }
+                if guard.active_tab_label.as_deref() == Some("usage-panel") {
+                    let next = guard
+                        .tabs
+                        .iter()
+                        .rev()
+                        .find(|t| guard.secondary_tab_label.as_deref() != Some(t.label.as_str()))
+                        .or_else(|| guard.tabs.last())
+                        .map(|t| t.label.clone());
+                    guard.active_tab_label = next;
+                }
+                if guard.secondary_tab_label == guard.active_tab_label {
+                    guard.secondary_tab_label = None;
+                    guard.split_enabled = false;
+                }
+                tab_snap = Some((
+                    guard.layout_state(),
+                    guard.tabs.clone(),
+                    guard.active_tab_label.clone(),
+                    guard.split_enabled,
+                    guard.secondary_tab_label.clone(),
+                    guard.split_ratio,
+                ));
+            }
+            let reset = UsageMonitorTelemetry {
+                installed: false,
+                source: "not_installed".into(),
+                raw_summary: "Usage Monitor não instalado.".into(),
+                updated_at: now_iso_utc(),
+                ..Default::default()
+            };
+            guard.usage_monitor = reset.clone();
+            usage_snap = Some(reset);
+        }
+        let n = guard.push_notice(NoticeItem::simple(
             "plugin",
             "info",
             format!("Plugin removido · {slug}"),
             res.message.clone(),
-        ))
+        ));
+        (n, tab_snap, usage_snap)
     };
+
+    if let Some((layout_after, tabs_snap, active_snap, split_en, sec_snap, split_r)) =
+        removed_usage_tab
+    {
+        apply_layout(&app, &layout_after);
+        emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+        state.request_persist(true);
+    }
+    if let Some(usage_snap) = usage_reset_snap {
+        let _ = app.emit("agy:usage-updated", &usage_snap);
+    }
     let _ = app.emit("agy:plugins-updated", &updated_plugins);
     let _ = app.emit("agy:notice", &notice);
     Ok(res)
@@ -3484,10 +7458,12 @@ fn spawn_tunnel_auto_heal(
 // Background Loops (Bridge SSE + Watchdog, Hub Supervisor, Toolkit Tailer, Usage Poller)
 // =========================================================================
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_bridge_status_and_watchdog(
     app: &AppHandle,
     core: &Arc<RwLock<CoreState>>,
     services: &ServiceManager,
+    persister: &WorkspacePersister,
     http: &reqwest::Client,
     cfg: &HostConfig,
 ) {
@@ -3503,16 +7479,41 @@ async fn refresh_bridge_status_and_watchdog(
         return;
     }
 
-    let (conn, cycles, repos, mcp) = parse_bridge_status_payload(&val, cfg);
+    let (conn, mut cycles, repos, mcp) = parse_bridge_status_payload(&val, cfg);
     let tunnel = parse_public_tunnel_fields(val.get("publicTunnel"));
     let now_secs = now_unix_secs();
-    let (wake_actions, trigger_tunnel_heal) = {
+    let (
+        wake_actions,
+        trigger_tunnel_heal,
+        drive_snap,
+        nb3_snap,
+        auto_bound_tabs_snap,
+        chat_ids_by_tab,
+    ) = {
         let mut guard = core.write().await;
+        let mut any_auto_bound = false;
+        for tab in &mut guard.tabs {
+            if let Some(inferred) = infer_tab_repo_binding(tab, &cycles, &repos, &[]) {
+                if tab.bound_repo.as_deref() != Some(inferred.as_str()) {
+                    tab.bound_repo = Some(inferred);
+                    tab.repo_binding_source = Some("auto".into());
+                    any_auto_bound = true;
+                }
+            }
+        }
+        let tabs_clone = guard.tabs.clone();
+        enrich_cycles_with_tabs(&mut cycles, &tabs_clone);
         guard.bridge_status = conn.clone();
+        guard.drive_status = conn.drive_status.clone();
+        if let Some(ref nb3) = conn.nb3_status {
+            guard.nb3_status = Some(nb3.clone());
+        }
         guard.mcp_telemetry = mcp.clone();
+        if mcp.connector_warm {
+            guard.mcp_self_heal_attempted.clear();
+        }
         guard.cycles = cycles.clone();
         guard.repos = repos.clone();
-        let tabs_clone = guard.tabs.clone();
         let wakes = guard
             .watchdog
             .evaluate_cycles(&tabs_clone, &cycles, &mcp, now_secs);
@@ -3524,8 +7525,39 @@ async fn refresh_bridge_status_and_watchdog(
             tunnel.consecutive_failures,
             now_secs,
         );
-        (wakes, heal)
+        let chat_map: HashMap<String, Option<String>> = tabs_clone
+            .iter()
+            .map(|t| (t.label.clone(), t.chat_id.clone()))
+            .collect();
+        let auto_snap = if any_auto_bound {
+            Some((
+                guard.tabs.clone(),
+                guard.cycles.clone(),
+                guard.active_tab_label.clone(),
+                guard.split_enabled,
+                guard.secondary_tab_label.clone(),
+                guard.split_ratio,
+            ))
+        } else {
+            None
+        };
+        (
+            wakes,
+            heal,
+            guard.drive_status.clone(),
+            conn.nb3_status.clone(),
+            auto_snap,
+            chat_map,
+        )
     };
+
+    if let Some((tabs_s, cycles_s, active_s, split_en, sec_s, split_r)) = auto_bound_tabs_snap {
+        emit_tabs_and_cycles_event(
+            app, &tabs_s, &cycles_s, &active_s, split_en, &sec_s, split_r,
+        );
+        persister.request(false);
+        spawn_push_desktop_tab_state(core.clone(), http.clone(), false);
+    }
 
     if trigger_tunnel_heal {
         let local_port = parse_host_port(&cfg.base_url, 4877)
@@ -3538,12 +7570,34 @@ async fn refresh_bridge_status_and_watchdog(
         "agy:bridge-updated",
         json!({
             "bridgeStatus": conn,
+            "driveStatus": drive_snap,
+            "nb3Status": nb3_snap,
             "cycles": cycles,
             "repos": repos,
         }),
     );
+    let _ = app.emit("agy:drive-updated", &drive_snap);
+    if let Some(ref nb3) = nb3_snap {
+        let _ = app.emit("agy:nb3-updated", nb3);
+    }
 
     for action in wake_actions {
+        let chat_id = chat_ids_by_tab
+            .get(&action.tab_label)
+            .and_then(|c| c.as_deref());
+        let lease_key = format!("watchdog:{}:{}", action.cycle_id, action.reason);
+        if !try_acquire_dispatch_lease(
+            core,
+            http,
+            &lease_key,
+            chat_id,
+            Some(&action.cycle_id),
+            &action.reason,
+        )
+        .await
+        {
+            continue;
+        }
         let req = DecisionActuationRequest {
             mode: "composer_prompt".into(),
             option_indices: vec![],
@@ -3552,22 +7606,79 @@ async fn refresh_bridge_status_and_watchdog(
             prompt_text: action.prompt,
             ensure_mention: action.force_mention_chip,
             force: true,
+            delivery_id: None,
+            max_retries: Some(3),
+            image_attachment: None,
         };
-        if eval_actuate_decision(app, &action.tab_label, &req).is_ok() {
-            let notice = {
-                let mut guard = core.write().await;
-                let mut n = NoticeItem::simple(
-                    "cycle",
-                    "info",
-                    format!("Watchdog acordou {}", action.tab_label),
-                    format!("Ciclo {} pronto para revisão ({})", action.cycle_id, action.reason),
-                );
-                n.tab_label = Some(action.tab_label);
-                n.cycle_id = Some(action.cycle_id);
-                guard.push_notice(n)
-            };
-            let _ = app.emit("agy:notice", &notice);
-        }
+        let app_c = app.clone();
+        let core_c = core.clone();
+        let pers_c = persister.clone();
+        let http_c = http.clone();
+        tauri::async_runtime::spawn(async move {
+            match deliver_prompt_with_core(
+                &app_c,
+                &core_c,
+                &pers_c,
+                &http_c,
+                &action.tab_label,
+                req,
+                false,
+                Some(lease_key),
+                &format!("Watchdog ciclo {}", action.cycle_id),
+                true,
+            )
+            .await
+            {
+                Ok(DeliveryOutcome::Delivered(_)) => {
+                    let notice = {
+                        let mut guard = core_c.write().await;
+                        let mut n = NoticeItem::simple(
+                            "cycle",
+                            "info",
+                            format!("Watchdog acordou {}", action.tab_label),
+                            format!(
+                                "Ciclo {} pronto para revisão ({})",
+                                action.cycle_id, action.reason
+                            ),
+                        );
+                        n.tab_label = Some(action.tab_label);
+                        n.cycle_id = Some(action.cycle_id);
+                        guard.push_notice(n)
+                    };
+                    let _ = app_c.emit("agy:notice", &notice);
+                }
+                Ok(DeliveryOutcome::Failed(res)) => {
+                    emit_dead_letter_notice(
+                        &app_c,
+                        &core_c,
+                        DeadLetterItem {
+                            delivery_id: res.delivery_id,
+                            tab_label: action.tab_label,
+                            request: DecisionActuationRequest {
+                                mode: "composer_prompt".into(),
+                                option_indices: vec![],
+                                option_labels: vec![],
+                                free_text: String::new(),
+                                prompt_text: format!(
+                                    "Call poll_cycle(cycle_id=\"{}\", wait_seconds=0) and submit_review.",
+                                    action.cycle_id
+                                ),
+                                ensure_mention: true,
+                                force: true,
+                                delivery_id: None,
+                                max_retries: Some(2),
+                                image_attachment: None,
+                            },
+                            attempts: 1,
+                            last_error: res.error_reason.unwrap_or_else(|| "watchdog_failed".into()),
+                            context_label: format!("Watchdog ciclo {}", action.cycle_id),
+                        },
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        });
     }
 }
 
@@ -3575,6 +7686,7 @@ fn spawn_bridge_sse_loop(
     app: AppHandle,
     core: Arc<RwLock<CoreState>>,
     services: ServiceManager,
+    persister: WorkspacePersister,
     http: reqwest::Client,
     mut host_rx: watch::Receiver<HostConfig>,
 ) {
@@ -3586,24 +7698,95 @@ fn spawn_bridge_sse_loop(
             let cfg = host_rx.borrow().clone();
 
             if cfg.is_local() {
-                if let Err(err) = services.ensure_local_orchestrator(&cfg.base_url).await {
-                    let mut guard = core.write().await;
-                    guard.bridge_status.connected = false;
-                    guard.bridge_status.connector_warm = false;
-                    guard.mcp_telemetry.connector_warm = false;
-                    guard.bridge_status.last_error = Some(err);
-                    let _ = app.emit(
-                        "agy:bridge-updated",
-                        json!({
-                            "bridgeStatus": guard.bridge_status,
-                            "cycles": guard.cycles,
-                            "repos": guard.repos,
-                        }),
-                    );
+                if !should_auto_spawn_local_orchestrator(true, carbon_loop_dir().as_deref()) {
+                    if !is_local_orchestrator_healthy(&http, &cfg.base_url).await {
+                        const STOPPED_MSG: &str =
+                            "Servidor parado manualmente pelo usuário (AGY Toolkit).";
+                        let mut guard = core.write().await;
+                        let changed = guard.bridge_status.connected
+                            || guard.bridge_status.last_error.as_deref() != Some(STOPPED_MSG);
+                        guard.bridge_status.connected = false;
+                        guard.bridge_status.connector_warm = false;
+                        guard.mcp_telemetry.connector_warm = false;
+                        guard.bridge_status.last_error = Some(STOPPED_MSG.into());
+                        if changed {
+                            let _ = app.emit(
+                                "agy:bridge-updated",
+                                json!({
+                                    "bridgeStatus": guard.bridge_status,
+                                    "cycles": guard.cycles,
+                                    "repos": guard.repos,
+                                }),
+                            );
+                        }
+                        drop(guard);
+                        tokio::select! {
+                            _ = host_rx.changed() => {
+                                last_event_id = None;
+                                backoff_ms = 500;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
+                        continue;
+                    }
+                } else {
+                    match services.ensure_local_orchestrator(&cfg.base_url).await {
+                        Ok(false)
+                            if !should_auto_spawn_local_orchestrator(
+                                true,
+                                carbon_loop_dir().as_deref(),
+                            ) && !is_local_orchestrator_healthy(&http, &cfg.base_url).await =>
+                        {
+                            const STOPPED_MSG: &str =
+                                "Servidor parado manualmente pelo usuário (AGY Toolkit).";
+                            let mut guard = core.write().await;
+                            let changed = guard.bridge_status.connected
+                                || guard.bridge_status.last_error.as_deref() != Some(STOPPED_MSG);
+                            guard.bridge_status.connected = false;
+                            guard.bridge_status.connector_warm = false;
+                            guard.mcp_telemetry.connector_warm = false;
+                            guard.bridge_status.last_error = Some(STOPPED_MSG.into());
+                            if changed {
+                                let _ = app.emit(
+                                    "agy:bridge-updated",
+                                    json!({
+                                        "bridgeStatus": guard.bridge_status,
+                                        "cycles": guard.cycles,
+                                        "repos": guard.repos,
+                                    }),
+                                );
+                            }
+                            drop(guard);
+                            tokio::select! {
+                                _ = host_rx.changed() => {
+                                    last_event_id = None;
+                                    backoff_ms = 500;
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            let mut guard = core.write().await;
+                            guard.bridge_status.connected = false;
+                            guard.bridge_status.connector_warm = false;
+                            guard.mcp_telemetry.connector_warm = false;
+                            guard.bridge_status.last_error = Some(err);
+                            let _ = app.emit(
+                                "agy:bridge-updated",
+                                json!({
+                                    "bridgeStatus": guard.bridge_status,
+                                    "cycles": guard.cycles,
+                                    "repos": guard.repos,
+                                }),
+                            );
+                        }
+                        Ok(_) => {}
+                    }
                 }
             }
 
-            refresh_bridge_status_and_watchdog(&app, &core, &services, &http, &cfg).await;
+            refresh_bridge_status_and_watchdog(&app, &core, &services, &persister, &http, &cfg).await;
 
             let mut sse_url = format!("{}/bridge/events?stream=1", cfg.base_url);
             if let Some(id) = &last_event_id {
@@ -3641,7 +7824,7 @@ fn spawn_bridge_sse_loop(
                                 break;
                             }
                             _ = poll_tick.tick() => {
-                                refresh_bridge_status_and_watchdog(&app, &core, &services, &http, &cfg).await;
+                                refresh_bridge_status_and_watchdog(&app, &core, &services, &persister, &http, &cfg).await;
                             }
                             chunk_res = resp.chunk() => {
                                 match chunk_res {
@@ -3650,7 +7833,17 @@ fn spawn_bridge_sse_loop(
                                             if let Some(id) = frame.id {
                                                 last_event_id = Some(id);
                                             }
-                                            handle_sse_frame(&app, &core, &services, &http, &cfg, &frame.event, &frame.data).await;
+                                            handle_sse_frame(
+                                                &app,
+                                                &core,
+                                                &services,
+                                                &persister,
+                                                &http,
+                                                &cfg,
+                                                &frame.event,
+                                                &frame.data,
+                                            )
+                                            .await;
                                         }
                                     }
                                     Ok(None) | Err(_) => break,
@@ -3737,6 +7930,19 @@ fn apply_sse_telemetry_frame(
                 core.bridge_status.public_url = tunnel.public_url;
                 core.bridge_status.tunnel_healthy = tunnel.tunnel_healthy;
             }
+            if let Some(drive_val) = inner.get("driveStatus") {
+                if !drive_val.is_null() {
+                    let parsed = parse_drive_status_snapshot(Some(drive_val));
+                    core.drive_status = parsed.clone();
+                    core.bridge_status.drive_status = parsed;
+                }
+            }
+            if let Some(nb3_val) = inner.get("nb3Status") {
+                if !nb3_val.is_null() {
+                    core.nb3_status = Some(nb3_val.clone());
+                    core.bridge_status.nb3_status = Some(nb3_val.clone());
+                }
+            }
             SseTelemetryOutcome {
                 emit_bridge_update: true,
                 notice: None,
@@ -3803,6 +8009,9 @@ fn apply_sse_telemetry_frame(
                     core.mcp_telemetry.last_mcp_tool_name = Some(tn.clone());
                 }
                 core.bridge_status.connector_warm = warm;
+                if warm {
+                    core.mcp_self_heal_attempted.clear();
+                }
                 core.bridge_status.last_mcp_activity_at = Some(ts);
                 core.bridge_status.total_mcp_calls = core.mcp_telemetry.total_mcp_calls;
             }
@@ -3850,10 +8059,166 @@ fn apply_sse_telemetry_frame(
     }
 }
 
+struct DriveSseOutcome {
+    drive_status: DriveStatusSnapshot,
+    notice: Option<(NoticeItem, bool)>,
+}
+
+fn apply_drive_sse_event(core: &mut CoreState, event_name: &str, val: &Value) -> Option<DriveSseOutcome> {
+    let inner = val.get("data").unwrap_or(val);
+    match event_name {
+        "drive_transfer" => {
+            let item = serde_json::from_value::<DriveTransferItem>(inner.clone()).ok()?;
+            if let Some(existing) = core
+                .drive_status
+                .active_transfers
+                .iter_mut()
+                .find(|t| t.transfer_id == item.transfer_id)
+            {
+                *existing = item;
+            } else {
+                core.drive_status.active_transfers.push(item);
+                if core.drive_status.active_transfers.len() > 24 {
+                    let excess = core.drive_status.active_transfers.len() - 24;
+                    core.drive_status.active_transfers.drain(0..excess);
+                }
+            }
+            core.bridge_status.drive_status = core.drive_status.clone();
+            Some(DriveSseOutcome {
+                drive_status: core.drive_status.clone(),
+                notice: None,
+            })
+        }
+        "drive_auth" => {
+            if let Some(ds_val) = inner.get("driveStatus") {
+                let parsed = parse_drive_status_snapshot(Some(ds_val));
+                core.drive_status = parsed.clone();
+                core.bridge_status.drive_status = parsed;
+            }
+            let auth_ev = inner.get("event").and_then(Value::as_str).unwrap_or("");
+            let notice = match auth_ev {
+                "connected" => {
+                    let who = core
+                        .drive_status
+                        .account_email
+                        .as_deref()
+                        .unwrap_or("Google Drive");
+                    Some((
+                        core.push_notice(NoticeItem::simple(
+                            "system",
+                            "success",
+                            "Google Drive conectado",
+                            format!("Conta conectada ({who}) via {}.", core.drive_status.backend),
+                        )),
+                        true,
+                    ))
+                }
+                "disconnected" => Some((
+                    core.push_notice(NoticeItem::simple(
+                        "system",
+                        "info",
+                        "Google Drive desconectado",
+                        "Credenciais removidas desta estação.",
+                    )),
+                    false,
+                )),
+                "error" => {
+                    let err_msg = inner
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Falha na autenticação OAuth do Google Drive.");
+                    Some((
+                        core.push_notice(NoticeItem::simple(
+                            "system",
+                            "error",
+                            "Falha ao conectar Google Drive",
+                            err_msg,
+                        )),
+                        true,
+                    ))
+                }
+                _ => None,
+            };
+            Some(DriveSseOutcome {
+                drive_status: core.drive_status.clone(),
+                notice,
+            })
+        }
+        "colab_job" => {
+            if let Some(jobs_val) = inner.get("watchedJobs") {
+                if let Ok(jobs) = serde_json::from_value::<Vec<ColabWatchJobItem>>(jobs_val.clone()) {
+                    core.drive_status.watched_jobs = jobs;
+                }
+            } else if let Some(job_val) = inner.get("job") {
+                if let Ok(job) = serde_json::from_value::<ColabWatchJobItem>(job_val.clone()) {
+                    if let Some(existing) = core
+                        .drive_status
+                        .watched_jobs
+                        .iter_mut()
+                        .find(|j| j.id == job.id)
+                    {
+                        *existing = job;
+                    } else {
+                        core.drive_status.watched_jobs.insert(0, job);
+                    }
+                }
+            }
+            core.bridge_status.drive_status = core.drive_status.clone();
+            let job_obj = inner.get("job");
+            let job_status = job_obj
+                .and_then(|j| j.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let repo_name = job_obj
+                .and_then(|j| j.get("repoName"))
+                .and_then(Value::as_str)
+                .unwrap_or("repositório");
+            let local_dest = job_obj
+                .and_then(|j| j.get("localDestPath"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let notice = match job_status {
+                "completed" => {
+                    let mut n = NoticeItem::simple(
+                        "system",
+                        "success",
+                        format!("Colab baixado automaticamente · {repo_name}"),
+                        format!("Arquivo salvo e verificado em {local_dest}."),
+                    );
+                    n.repo_name = Some(repo_name.to_string());
+                    Some((core.push_notice(n), true))
+                }
+                "failed" => {
+                    let err_msg = job_obj
+                        .and_then(|j| j.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Erro ao baixar saída do Colab.");
+                    let mut n = NoticeItem::simple(
+                        "system",
+                        "error",
+                        format!("Falha no download do Colab · {repo_name}"),
+                        err_msg,
+                    );
+                    n.repo_name = Some(repo_name.to_string());
+                    Some((core.push_notice(n), true))
+                }
+                _ => None,
+            };
+            Some(DriveSseOutcome {
+                drive_status: core.drive_status.clone(),
+                notice,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_sse_frame(
     app: &AppHandle,
     core: &Arc<RwLock<CoreState>>,
     services: &ServiceManager,
+    persister: &WorkspacePersister,
     http: &reqwest::Client,
     cfg: &HostConfig,
     event_name: &str,
@@ -3888,18 +8253,41 @@ async fn handle_sse_frame(
                     false
                 };
                 let payload = if outcome.emit_bridge_update {
-                    Some(json!({
-                        "bridgeStatus": guard.bridge_status,
-                        "cycles": guard.cycles,
-                        "repos": guard.repos,
-                    }))
+                    Some((
+                        json!({
+                            "bridgeStatus": guard.bridge_status,
+                            "driveStatus": guard.drive_status,
+                            "nb3Status": guard.nb3_status,
+                            "cycles": guard.cycles,
+                            "repos": guard.repos,
+                        }),
+                        if inner.get("driveStatus").map(|v| !v.is_null()).unwrap_or(false) {
+                            Some(guard.drive_status.clone())
+                        } else {
+                            None
+                        },
+                        if inner.get("nb3Status").map(|v| !v.is_null()).unwrap_or(false) {
+                            guard.nb3_status.clone()
+                        } else {
+                            None
+                        },
+                    ))
                 } else {
                     None
                 };
                 (payload, outcome.notice, heal)
             };
-            if let Some(payload) = bridge_payload {
+            if let Some((payload, maybe_drive, maybe_nb3)) = bridge_payload {
                 let _ = app.emit("agy:bridge-updated", payload);
+                if let Some(ds) = maybe_drive {
+                    let _ = app.emit("agy:drive-updated", &ds);
+                }
+                if let Some(nb3) = maybe_nb3 {
+                    let _ = app.emit("agy:nb3-updated", &nb3);
+                }
+            }
+            if matches!(event_name, "bridge_hello" | "hello") {
+                spawn_push_desktop_tab_state(core.clone(), http.clone(), true);
             }
             if let Some(n) = notice {
                 let _ = app.emit("agy:notice", &n);
@@ -3975,7 +8363,255 @@ async fn handle_sse_frame(
                 (guard.push_notice(n), guard.muted)
             };
             emit_notice_and_maybe_toast(app, &notice, muted, should_toast);
-            refresh_bridge_status_and_watchdog(app, core, services, http, cfg).await;
+            refresh_bridge_status_and_watchdog(app, core, services, persister, http, cfg).await;
+        }
+        "mcp_health_changed" => {
+            let warm = inner
+                .get("connectorWarm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let err_msg = inner
+                .get("lastMcpError")
+                .and_then(|e| {
+                    e.as_str()
+                        .or_else(|| e.get("reason").and_then(Value::as_str))
+                        .or_else(|| e.get("message").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (bridge_payload, notice, muted) = {
+                let mut guard = core.write().await;
+                guard.mcp_telemetry.connector_warm = warm;
+                guard.bridge_status.connector_warm = warm;
+                if warm {
+                    guard.mcp_self_heal_attempted.clear();
+                }
+                let n = err_msg.map(|msg| {
+                    guard.push_notice(NoticeItem::simple(
+                        "system",
+                        "warn",
+                        "Conector MCP reportou erro",
+                        msg,
+                    ))
+                });
+                (
+                    json!({
+                        "bridgeStatus": guard.bridge_status,
+                        "driveStatus": guard.drive_status,
+                        "nb3Status": guard.nb3_status,
+                        "cycles": guard.cycles,
+                        "repos": guard.repos,
+                    }),
+                    n,
+                    guard.muted,
+                )
+            };
+            let _ = app.emit("agy:bridge-updated", bridge_payload);
+            if let Some(n) = notice {
+                emit_notice_and_maybe_toast(app, &n, muted, false);
+            }
+        }
+        "drive_transfer" | "drive_auth" | "colab_job" => {
+            let (outcome, muted) = {
+                let mut guard = core.write().await;
+                let out = apply_drive_sse_event(&mut guard, event_name, &val);
+                (out, guard.muted)
+            };
+            if let Some(out) = outcome {
+                let _ = app.emit("agy:drive-updated", &out.drive_status);
+                if let Some((notice, should_toast)) = out.notice {
+                    emit_notice_and_maybe_toast(app, &notice, muted, should_toast);
+                }
+            }
+        }
+        "nb3_job" | "nb3_batch" | "nb3_quota" | "nb3_batch_ready" | "nb3_item_ready" => {
+            let embedded_status = inner
+                .get("nb3Status")
+                .or_else(|| {
+                    inner
+                        .get("status")
+                        .filter(|v| v.is_object() && v.get("counts").is_some())
+                })
+                .filter(|v| !v.is_null())
+                .cloned();
+
+            let refreshed_status = if let Some(st) = embedded_status {
+                Some(st)
+            } else {
+                let status_url = format!("{}/bridge/nb3/status", cfg.base_url);
+                match apply_bridge_headers(http.get(&status_url), cfg)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.json::<Value>().await.ok().map(|v| {
+                            v.get("status")
+                                .filter(|s| s.is_object())
+                                .cloned()
+                                .unwrap_or(v)
+                        })
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some(ref st) = refreshed_status {
+                let mut guard = core.write().await;
+                guard.nb3_status = Some(st.clone());
+                guard.bridge_status.nb3_status = Some(st.clone());
+                let _ = app.emit("agy:nb3-updated", st);
+            }
+
+            if event_name == "nb3_quota" {
+                let paused = inner
+                    .get("paused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if paused {
+                    let reason = inner
+                        .get("pauseReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Limite de cota NB3 atingido");
+                    let resume_at = inner
+                        .get("resumeAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let detail = if resume_at.is_empty() {
+                        reason.to_string()
+                    } else {
+                        format!("{reason} (retoma em {resume_at})")
+                    };
+                    let (notice, muted) = {
+                        let mut guard = core.write().await;
+                        let n = guard.push_notice(NoticeItem::simple(
+                            "quota",
+                            "warn",
+                            "Fila NB3 pausada por cota",
+                            detail,
+                        ));
+                        (n, guard.muted)
+                    };
+                    emit_notice_and_maybe_toast(app, &notice, muted, true);
+                }
+            } else if matches!(event_name, "nb3_batch_ready" | "nb3_item_ready") {
+                let source_session = inner.get("sourceSession");
+                let source_tab_label = inner
+                    .get("sourceTabLabel")
+                    .or_else(|| source_session.and_then(|s| s.get("tabLabel")))
+                    .and_then(Value::as_str);
+                let source_chat_id = inner
+                    .get("chatId")
+                    .or_else(|| source_session.and_then(|s| s.get("chatId")))
+                    .and_then(Value::as_str);
+                let repo = inner
+                    .get("boundRepo")
+                    .or_else(|| inner.get("repo"))
+                    .or_else(|| source_session.and_then(|s| s.get("repoPath")))
+                    .and_then(Value::as_str);
+                let auto_wake = inner
+                    .get("autoWake")
+                    .or_else(|| source_session.and_then(|s| s.get("autoWake")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let manifest_path = inner
+                    .get("manifestPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let delivered_path = inner
+                    .get("deliveredPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let label = inner
+                    .get("label")
+                    .or_else(|| inner.get("batchId"))
+                    .or_else(|| inner.get("itemId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("NB3");
+                let summary = inner
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if !manifest_path.is_empty() {
+                            format!("Entregue em {manifest_path}")
+                        } else if !delivered_path.is_empty() {
+                            format!("Entregue em {delivered_path}")
+                        } else {
+                            "Processamento NB3 concluído e verificado.".into()
+                        }
+                    });
+
+                let (notice, muted, matched_tab_label) = {
+                    let mut guard = core.write().await;
+                    let matched =
+                        find_gemini_tab_for_nb3(&guard.tabs, source_tab_label, source_chat_id, repo)
+                            .map(|t| t.label.clone());
+                    let title = if event_name == "nb3_batch_ready" {
+                        format!("Lote NB3 pronto · {label}")
+                    } else {
+                        format!("Imagem NB3 pronta · {label}")
+                    };
+                    let mut n = NoticeItem::simple("system", "success", title, summary.clone());
+                    n.tab_label = matched.clone();
+                    n.repo_name = repo.map(str::to_string);
+                    (guard.push_notice(n), guard.muted, matched)
+                };
+                emit_notice_and_maybe_toast(app, &notice, muted, true);
+
+                if auto_wake {
+                    if let Some(tab_label) = matched_tab_label {
+                        let app_c = app.clone();
+                        let core_c = core.clone();
+                        let pers_c = persister.clone();
+                        let http_c = http.clone();
+                        let label_owned = label.to_string();
+                        let manifest_owned = manifest_path.to_string();
+                        let delivered_owned = delivered_path.to_string();
+                        let summary_owned = summary.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let mut prompt = format!(
+                                "NB3 queue delivery completed ({label_owned}): {summary_owned}."
+                            );
+                            if !manifest_owned.is_empty() {
+                                prompt.push_str(&format!(
+                                    " Verify the delivered files listed in manifest `{manifest_owned}` and continue the workflow."
+                                ));
+                            } else if !delivered_owned.is_empty() {
+                                prompt.push_str(&format!(
+                                    " Verify `{delivered_owned}` and continue the workflow."
+                                ));
+                            }
+                            let req = DecisionActuationRequest {
+                                mode: "composer_prompt".into(),
+                                option_indices: vec![],
+                                option_labels: vec![],
+                                free_text: String::new(),
+                                prompt_text: prompt,
+                                ensure_mention: true,
+                                force: true,
+                                delivery_id: None,
+                                max_retries: Some(3),
+                                image_attachment: None,
+                            };
+                            let _ = deliver_prompt_with_core(
+                                &app_c,
+                                &core_c,
+                                &pers_c,
+                                &http_c,
+                                &tab_label,
+                                req,
+                                false,
+                                Some(format!("nb3_ready:{label_owned}")),
+                                &format!("Entrega NB3 {label_owned}"),
+                                true,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -4096,15 +8732,28 @@ fn spawn_toolkit_telemetry_loop(app: AppHandle, core: Arc<RwLock<CoreState>>) {
 
         loop {
             interval.tick().await;
-            let tele = collect_toolkit_telemetry(
-                toolkit_data_dir().as_deref(),
-                fila_build_dir().as_deref(),
-            );
+            let (tele, new_records, returned_tailer) = match tokio::task::spawn_blocking(move || {
+                let tele = collect_toolkit_telemetry(
+                    toolkit_data_dir().as_deref(),
+                    fila_build_dir().as_deref(),
+                );
+                let new_records = tailer
+                    .as_mut()
+                    .map(ActivityTailer::poll_new)
+                    .unwrap_or_default();
+                (tele, new_records, tailer)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    tailer =
+                        toolkit_data_dir().map(|d| ActivityTailer::new(d.join("activity.jsonl")));
+                    continue;
+                }
+            };
+            tailer = returned_tailer;
             let queue_events = queue_diff.diff(&tele.active_jobs);
-            let new_records = tailer
-                .as_mut()
-                .map(ActivityTailer::poll_new)
-                .unwrap_or_default();
 
             let mut notices_to_emit = Vec::new();
             {
@@ -4113,7 +8762,7 @@ fn spawn_toolkit_telemetry_loop(app: AppHandle, core: Arc<RwLock<CoreState>>) {
 
                 for (sev, title, detail) in queue_events {
                     notices_to_emit.push(guard.push_notice(NoticeItem::simple(
-                        "system", &sev, title, detail,
+                        "queue", &sev, title, detail,
                     )));
                 }
                 for rec in new_records.into_iter().filter(is_noteworthy_activity) {
@@ -4191,13 +8840,14 @@ fn is_active_cycle_status(cycle: &CycleSummary) -> bool {
     !normalized.is_empty()
         && !matches!(
             normalized.as_str(),
-            "approved" | "stopped" | "failed" | "rejected"
+            "approved" | "stopped" | "failed" | "rejected" | "superseded"
         )
 }
 
 /// Pure eligibility predicate for Smart Idle RAM Guard.
 /// Returns `true` only when `tab` is a non-visible idle Gemini tab that has no pending/streaming
 /// interaction and is not linked to any active/non-terminal Carbon Loop cycle.
+/// `TabKind::Colab` is explicitly immune so live Colab runtimes are never auto-hibernated.
 pub fn is_tab_eligible_for_ram_guard(
     tab: &TabEntry,
     active: Option<&str>,
@@ -4206,7 +8856,7 @@ pub fn is_tab_eligible_for_ram_guard(
     idle_threshold_secs: u64,
     now_secs: u64,
 ) -> bool {
-    if idle_threshold_secs == 0 || tab.kind != TabKind::Gemini || tab.hibernated {
+    if idle_threshold_secs == 0 || tab.kind == TabKind::Colab || tab.kind != TabKind::Gemini || tab.hibernated {
         return false;
     }
     if active == Some(tab.label.as_str()) || effective_secondary == Some(tab.label.as_str()) {
@@ -4214,8 +8864,10 @@ pub fn is_tab_eligible_for_ram_guard(
     }
     if matches!(
         tab.status,
-        TabStatus::Streaming | TabStatus::WaitingDecision
+        TabStatus::Streaming | TabStatus::WaitingDecision | TabStatus::WaitingQuestion
     ) || tab.active_decision_card.is_some()
+        || tab.pending_question.is_some()
+        || is_telemetry_actively_streaming(tab)
         || tab.user_typing_active
     {
         return false;
@@ -4284,6 +8936,7 @@ fn spawn_ram_guard_loop(
     app: AppHandle,
     core: Arc<RwLock<CoreState>>,
     persister: WorkspacePersister,
+    http: reqwest::Client,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(RAM_GUARD_TICK_SECS));
@@ -4314,8 +8967,12 @@ fn spawn_ram_guard_loop(
                         || effective_sec.as_deref() == Some(tab.label.as_str());
                     let is_busy = matches!(
                         tab.status,
-                        TabStatus::Streaming | TabStatus::WaitingDecision
+                        TabStatus::Streaming
+                            | TabStatus::WaitingDecision
+                            | TabStatus::WaitingQuestion
                     ) || tab.active_decision_card.is_some()
+                        || tab.pending_question.is_some()
+                        || is_telemetry_actively_streaming(tab)
                         || tab.user_typing_active;
                     if tab.last_active_unix_secs == 0 || is_visible || is_busy {
                         tab.last_active_unix_secs = now_secs;
@@ -4361,8 +9018,10 @@ fn spawn_ram_guard_loop(
                             notices_to_emit.push(guard.push_notice(notice));
                         }
                     }
+                    guard.refresh_cycle_links();
                     Some((
                         guard.tabs.clone(),
+                        guard.cycles.clone(),
                         guard.active_tab_label.clone(),
                         guard.split_enabled,
                         guard.secondary_tab_label.clone(),
@@ -4374,18 +9033,27 @@ fn spawn_ram_guard_loop(
                 }
             };
 
-            if let Some((tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after)) =
+            if let Some((tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r, layout_after)) =
                 maybe_snapshot
             {
                 for label in &hibernated_labels {
                     close_child_webview(&app, label);
                 }
                 apply_layout(&app, &layout_after);
-                emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+                emit_tabs_and_cycles_event(
+                    &app,
+                    &tabs_snap,
+                    &cycles_snap,
+                    &active_snap,
+                    split_en,
+                    &sec_snap,
+                    split_r,
+                );
                 for n in &notices_to_emit {
                     let _ = app.emit("agy:notice", n);
                 }
                 persister.request(true);
+                spawn_push_desktop_tab_state(core.clone(), http.clone(), false);
             }
         }
     });
@@ -4631,6 +9299,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
             open_gemini_tab,
+            open_colab_tab,
             open_antigravity_tab,
             open_toolkit_tab,
             open_usage_panel_tab,
@@ -4642,6 +9311,7 @@ pub fn run() {
             update_gemini_tab_meta,
             reorder_tabs,
             hibernate_tab,
+            wake_tab,
             close_tab,
             set_dock_width,
             set_overlay_open,
@@ -4649,8 +9319,23 @@ pub fn run() {
             set_ram_guard_minutes,
             actuate_gemini_decision,
             gemini_dom_event,
+            colab_dom_event,
+            get_drive_status,
+            configure_drive,
+            start_drive_oauth,
+            disconnect_drive,
+            list_drive_files,
+            drive_upload_file,
+            drive_download_file,
+            manage_colab_watch_job,
+            get_nb3_status,
+            enqueue_nb3_item,
+            manage_nb3_queue,
             update_host_config,
             control_cycle,
+            continue_cycle,
+            gemini_quick_action,
+            spawn_handoff_gemini_tab,
             get_cycle_diff_details,
             fetch_cycle_visual_artifact,
             activate_project_workspace,
@@ -4693,6 +9378,8 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
+            // Clear any prior toolkit manual-stop sentinel on fresh Desktop launch so Local Mode starts normally.
+            let _ = clear_carbon_user_stopped();
             persister_setup.spawn_loop();
             spawn_startup_workspace_restore(
                 handle.clone(),
@@ -4700,12 +9387,24 @@ pub fn run() {
                 services_setup.clone(),
                 persister_setup.clone(),
             );
-            spawn_ram_guard_loop(handle.clone(), core_setup.clone(), persister_setup);
+            spawn_ram_guard_loop(
+                handle.clone(),
+                core_setup.clone(),
+                persister_setup.clone(),
+                http_setup.clone(),
+            );
+            spawn_delivery_sweep_loop(
+                handle.clone(),
+                core_setup.clone(),
+                persister_setup.clone(),
+                http_setup.clone(),
+            );
             spawn_bridge_sse_loop(
                 handle.clone(),
                 core_setup.clone(),
                 services_setup.clone(),
-                http_setup.clone(),
+                persister_setup,
+                http_setup,
                 host_rx,
             );
             spawn_hub_supervisor_loop(handle.clone(), core_setup.clone(), services_setup);
@@ -4876,10 +9575,14 @@ mod tests {
             url: "https://gemini.google.com/app".into(),
             chat_id: None,
             bound_repo: None,
+            repo_binding_source: None,
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
             updated_at: now_iso_utc(),
@@ -4906,10 +9609,14 @@ mod tests {
             url: "https://gemini.google.com/app".into(),
             chat_id: None,
             bound_repo: Some("Agy-gemini-orchestrator".into()),
+            repo_binding_source: None,
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
             updated_at: now_iso_utc(),
@@ -5028,7 +9735,11 @@ mod tests {
             url: url.into(),
             chat_id: Some("chat_abc".into()),
             bound_repo: Some("Agy-gemini-orchestrator".into()),
+            repo_binding_source: None,
+            auto_continue: false,
             plugin_slug: None,
+            mentioned_cycle_ids: vec![],
+            mentioned_conversation_ids: vec![],
             hibernated,
             last_active_unix_secs: 500,
             updated_at: "2026-12-26T00:00:00Z".into(),
@@ -5131,10 +9842,14 @@ mod tests {
             url: "https://gemini.google.com/app/valid123".into(),
             chat_id: None,
             bound_repo: None,
+            repo_binding_source: None,
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
             updated_at: "2026-12-26T00:00:00Z".into(),
@@ -5161,10 +9876,14 @@ mod tests {
             url: "https://gemini.google.com/app/x".into(),
             chat_id: Some("conv-1".into()),
             bound_repo: None,
+            repo_binding_source: None,
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
             updated_at: "2026-12-26T00:00:00Z".into(),
@@ -5190,6 +9909,13 @@ mod tests {
                 duration_ms: None,
                 combined_total_tokens: None,
                 visual_artifacts: vec![],
+                progress_pct: None,
+                stage_label: None,
+                linked_tab_label: None,
+                linked_tab_title: None,
+                linked_tab_status: None,
+                linked_tab_hibernated: false,
+                linked_tab_question: None,
             }
         };
 
@@ -5237,10 +9963,15 @@ mod tests {
             now
         ));
 
-        // Non-Gemini / already hibernated / visible primary / visible secondary spared
+        // Non-Gemini / Colab / already hibernated / visible primary / visible secondary spared
         let mut hub = mk_tab("agy-hub");
         hub.kind = TabKind::AgyHub;
         assert!(!is_tab_eligible_for_ram_guard(&hub, None, None, &[], threshold, now));
+
+        let mut colab = mk_tab("colab-1");
+        colab.kind = TabKind::Colab;
+        colab.url = "https://colab.research.google.com/drive/1AbCdEfGhIjKlMn".into();
+        assert!(!is_tab_eligible_for_ram_guard(&colab, None, None, &[], threshold, now));
 
         let mut hib = mk_tab("gemini-hib");
         hib.hibernated = true;
@@ -5371,6 +10102,7 @@ mod tests {
     #[test]
     fn child_hotkey_guards_and_project_workspace_lookup_validate_inputs() {
         assert!(is_allowed_child_hotkey_webview("gemini-1"));
+        assert!(is_allowed_child_hotkey_webview("colab-1"));
         assert!(is_allowed_child_hotkey_webview("agy-hub"));
         assert!(is_allowed_child_hotkey_webview("agy-remote"));
         assert!(is_allowed_child_hotkey_webview("toolkit-monitor"));
@@ -5403,10 +10135,14 @@ mod tests {
                 url: "http://127.0.0.1:4400".into(),
                 chat_id: None,
                 bound_repo: Some("MyRepo".into()),
+                repo_binding_source: None,
+                auto_continue: false,
                 status: TabStatus::Idle,
                 hibernated: false,
                 user_typing_active: false,
                 active_decision_card: None,
+                pending_question: None,
+                live_telemetry: None,
                 mentioned_cycle_ids: vec![],
                 mentioned_conversation_ids: vec![],
                 updated_at: now_iso_utc(),
@@ -5422,10 +10158,14 @@ mod tests {
                 url: "https://gemini.google.com/app".into(),
                 chat_id: None,
                 bound_repo: Some("MyRepo".into()),
+                repo_binding_source: None,
+                auto_continue: false,
                 status: TabStatus::Hibernated,
                 hibernated: true,
                 user_typing_active: false,
                 active_decision_card: None,
+                pending_question: None,
+                live_telemetry: None,
                 mentioned_cycle_ids: vec![],
                 mentioned_conversation_ids: vec![],
                 updated_at: now_iso_utc(),
@@ -5451,10 +10191,14 @@ mod tests {
             url: "https://gemini.google.com/app".into(),
             chat_id: None,
             bound_repo: Some(long_repo.chars().take(80).collect()),
+            repo_binding_source: None,
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
             updated_at: now_iso_utc(),
@@ -5476,10 +10220,14 @@ mod tests {
             url: "https://gemini.google.com/app".into(),
             chat_id: None,
             bound_repo: Some(r"C:\src\ShadowHearts\".into()),
+            repo_binding_source: None,
+            auto_continue: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
             active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
             updated_at: now_iso_utc(),
@@ -5530,6 +10278,12 @@ mod tests {
                         "gemini_dom_event must guard caller prefix"
                     );
                 }
+                "colab_dom_event" => {
+                    assert!(
+                        head_body.contains("starts_with(\"colab-\")"),
+                        "colab_dom_event must guard caller prefix"
+                    );
+                }
                 "child_hotkey_event" => {
                     assert!(
                         head_body.contains("is_allowed_child_hotkey_webview"),
@@ -5549,9 +10303,19 @@ mod tests {
         assert!(audited_commands.contains(&"fetch_cycle_visual_artifact".to_string()));
         assert!(audited_commands.contains(&"activate_project_workspace".to_string()));
         assert!(audited_commands.contains(&"child_hotkey_event".to_string()));
-        assert!(audited_commands.len() >= 30);
+        assert!(audited_commands.contains(&"open_colab_tab".to_string()));
+        assert!(audited_commands.contains(&"colab_dom_event".to_string()));
+        assert!(audited_commands.contains(&"get_drive_status".to_string()));
+        assert!(audited_commands.contains(&"configure_drive".to_string()));
+        assert!(audited_commands.contains(&"start_drive_oauth".to_string()));
+        assert!(audited_commands.contains(&"disconnect_drive".to_string()));
+        assert!(audited_commands.contains(&"list_drive_files".to_string()));
+        assert!(audited_commands.contains(&"drive_upload_file".to_string()));
+        assert!(audited_commands.contains(&"drive_download_file".to_string()));
+        assert!(audited_commands.contains(&"manage_colab_watch_job".to_string()));
+        assert!(audited_commands.len() >= 40);
 
-        // Verify least-privilege child-hotkeys capability JSON
+        // Verify least-privilege child-hotkeys capability JSON (colab-* isolated exclusively in colab-bridge.json)
         let cap_raw = include_str!("../capabilities/child-hotkeys.json");
         let cap: Value = serde_json::from_str(cap_raw).expect("valid child-hotkeys.json");
         assert_eq!(cap.get("local").and_then(Value::as_bool), Some(false));
@@ -5574,6 +10338,7 @@ mod tests {
         assert!(urls.contains(&"http://127.0.0.1:*/*"));
         assert!(urls.contains(&"http://localhost:*/*"));
         assert!(urls.contains(&"https://antigravity.google.com/*"));
+        assert!(!urls.contains(&"https://colab.research.google.com/*"));
         let perms: Vec<&str> = cap
             .get("permissions")
             .and_then(Value::as_array)
@@ -5582,5 +10347,455 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(perms, vec!["core:default"]);
+
+        // Verify least-privilege colab-bridge capability JSON
+        let colab_cap_raw = include_str!("../capabilities/colab-bridge.json");
+        let colab_cap: Value = serde_json::from_str(colab_cap_raw).expect("valid colab-bridge.json");
+        assert_eq!(colab_cap.get("local").and_then(Value::as_bool), Some(false));
+        let colab_webviews: Vec<&str> = colab_cap
+            .get("webviews")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(colab_webviews, vec!["colab-*"]);
+        let colab_urls: Vec<&str> = colab_cap
+            .get("remote")
+            .and_then(|r| r.get("urls"))
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(colab_urls.contains(&"https://colab.research.google.com/*"));
+        assert!(colab_urls.contains(&"https://drive.google.com/*"));
+    }
+
+    #[test]
+    fn validates_google_oauth_urls_and_handles_drive_sse_events() {
+        assert!(validate_google_oauth_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive"
+        ).is_ok());
+        assert!(validate_google_oauth_url("http://accounts.google.com/o/oauth2/v2/auth").is_err());
+        assert!(validate_google_oauth_url("https://evil.example.com/auth").is_err());
+        assert!(validate_google_oauth_url("https://accounts.google.com/auth\"|calc").is_err());
+
+        let mut core = CoreState::new(HostConfig::default());
+        let tr_ev = json!({
+            "data": {
+                "transferId": "tr_abc",
+                "direction": "upload",
+                "fileName": "pack.zip",
+                "repoName": "QuoVadis",
+                "drivePath": "AGY-Colab/QuoVadis/pack.zip",
+                "transferredBytes": 500,
+                "totalBytes": 1000,
+                "pct": 50.0,
+                "bytesPerSec": 1000,
+                "status": "running"
+            }
+        });
+        let out1 = apply_drive_sse_event(&mut core, "drive_transfer", &tr_ev).unwrap();
+        assert_eq!(out1.drive_status.active_transfers.len(), 1);
+        assert_eq!(out1.drive_status.active_transfers[0].pct, 50.0);
+
+        let auth_ev = json!({
+            "data": {
+                "event": "connected",
+                "driveStatus": {
+                    "connected": true,
+                    "backend": "api",
+                    "accountEmail": "jael@example.com",
+                    "defaultFolder": "AGY-Colab",
+                    "oauthConfigured": true
+                }
+            }
+        });
+        let out2 = apply_drive_sse_event(&mut core, "drive_auth", &auth_ev).unwrap();
+        assert!(out2.drive_status.connected);
+        assert_eq!(out2.drive_status.account_email.as_deref(), Some("jael@example.com"));
+        let (notice, toast) = out2.notice.expect("connected notice");
+        assert!(toast);
+        assert!(notice.title.contains("Google Drive conectado"));
+
+        let job_ev = json!({
+            "data": {
+                "action": "completed",
+                "job": {
+                    "id": "colab_99",
+                    "repoName": "QuoVadis",
+                    "repoPath": "c:\\src\\QuoVadis",
+                    "drivePath": "AGY-Colab/QuoVadis/out.zip",
+                    "localDestPath": "out/out.zip",
+                    "status": "completed",
+                    "bytes": 4096
+                },
+                "watchedJobs": [
+                    {
+                        "id": "colab_99",
+                        "repoName": "QuoVadis",
+                        "repoPath": "c:\\src\\QuoVadis",
+                        "drivePath": "AGY-Colab/QuoVadis/out.zip",
+                        "localDestPath": "out/out.zip",
+                        "status": "completed",
+                        "bytes": 4096
+                    }
+                ]
+            }
+        });
+        let out3 = apply_drive_sse_event(&mut core, "colab_job", &job_ev).unwrap();
+        assert_eq!(out3.drive_status.watched_jobs.len(), 1);
+        let (job_notice, job_toast) = out3.notice.expect("job completed notice");
+        assert!(job_toast);
+        assert!(job_notice.title.contains("Colab baixado automaticamente"));
+    }
+
+    #[test]
+    fn persisted_workspace_roundtrips_colab_tab_and_reuses_matching_notebook_url() {
+        let parsed = validate_colab_url("https://colab.research.google.com/drive/1AbCdEfGhIjKlMn").unwrap();
+        let tab = TabEntry {
+            label: "colab-5".into(),
+            kind: TabKind::Colab,
+            title: "Upscale.ipynb".into(),
+            custom_title: false,
+            detected_title: Some("Upscale.ipynb".into()),
+            url: parsed.to_string(),
+            chat_id: Some("1AbCdEfGhIjKlMn".into()),
+            bound_repo: Some("QuoVadis".into()),
+            repo_binding_source: None,
+            auto_continue: false,
+            status: TabStatus::Idle,
+            hibernated: false,
+            user_typing_active: false,
+            active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
+            mentioned_cycle_ids: vec![],
+            mentioned_conversation_ids: vec![],
+            updated_at: now_iso_utc(),
+            last_active_unix_secs: 1000,
+            plugin_slug: None,
+        };
+        let tabs_arr = [tab.clone()];
+        let found = find_matching_colab_tab(&tabs_arr, &parsed);
+        assert_eq!(found.map(|t| t.label.as_str()), Some("colab-5"));
+
+        // Root Colab URL should not match a notebook tab
+        let root_url = validate_colab_url("https://colab.research.google.com/").unwrap();
+        assert!(find_matching_colab_tab(&tabs_arr, &root_url).is_none());
+
+        // Persisted workspace keeps TabKind::Colab and lazily hibernates background Colab tab
+        let ws = PersistedWorkspaceState {
+            version: WORKSPACE_STATE_VERSION,
+            tabs: vec![
+                PersistedTabRecord {
+                    label: "gemini-1".into(),
+                    kind: TabKind::Gemini,
+                    title: "Gemini".into(),
+                    custom_title: false,
+                    detected_title: None,
+                    url: "https://gemini.google.com/app".into(),
+                    chat_id: None,
+                    bound_repo: None,
+                    repo_binding_source: None,
+                    auto_continue: false,
+                    plugin_slug: None,
+                    mentioned_cycle_ids: vec![],
+                    mentioned_conversation_ids: vec![],
+                    hibernated: false,
+                    last_active_unix_secs: 1000,
+                    updated_at: now_iso_utc(),
+                },
+                PersistedTabRecord {
+                    label: "colab-5".into(),
+                    kind: TabKind::Colab,
+                    title: "Upscale.ipynb".into(),
+                    custom_title: false,
+                    detected_title: Some("Upscale.ipynb".into()),
+                    url: "https://colab.research.google.com/drive/1AbCdEfGhIjKlMn".into(),
+                    chat_id: Some("1AbCdEfGhIjKlMn".into()),
+                    bound_repo: Some("QuoVadis".into()),
+                    repo_binding_source: None,
+                    auto_continue: false,
+                    plugin_slug: None,
+                    mentioned_cycle_ids: vec![],
+                    mentioned_conversation_ids: vec![],
+                    hibernated: false,
+                    last_active_unix_secs: 1000,
+                    updated_at: now_iso_utc(),
+                },
+            ],
+            active_tab_label: Some("gemini-1".into()),
+            split_enabled: false,
+            secondary_tab_label: None,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            dock_width: DEFAULT_DOCK_WIDTH,
+            muted: false,
+            ram_guard_minutes: DEFAULT_RAM_GUARD_MINUTES,
+        };
+        let sanitized = sanitize_persisted_workspace(ws);
+        assert_eq!(sanitized.tabs.len(), 2);
+        assert_eq!(sanitized.tabs[1].kind, TabKind::Colab);
+        assert!(sanitized.tabs[1].hibernated, "background Colab tab restores lazily at 0 RAM");
+
+        // Persisted TabKind::Colab with forged non-Colab URL must be stripped by sanitize_persisted_workspace
+        let forged_ws = PersistedWorkspaceState {
+            version: WORKSPACE_STATE_VERSION,
+            tabs: vec![PersistedTabRecord {
+                label: "colab-evil".into(),
+                kind: TabKind::Colab,
+                title: "Evil".into(),
+                custom_title: false,
+                detected_title: None,
+                url: "https://evil.example.com/phish".into(),
+                chat_id: None,
+                bound_repo: None,
+                repo_binding_source: None,
+                auto_continue: false,
+                plugin_slug: None,
+                mentioned_cycle_ids: vec![],
+                mentioned_conversation_ids: vec![],
+                hibernated: false,
+                last_active_unix_secs: 1000,
+                updated_at: now_iso_utc(),
+            }],
+            active_tab_label: Some("colab-evil".into()),
+            split_enabled: false,
+            secondary_tab_label: None,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            dock_width: DEFAULT_DOCK_WIDTH,
+            muted: false,
+            ram_guard_minutes: DEFAULT_RAM_GUARD_MINUTES,
+        };
+        assert!(sanitize_persisted_workspace(forged_ws).tabs.is_empty());
+    }
+
+    #[test]
+    fn ram_guard_spares_waiting_question_and_ignores_superseded_cycles() {
+        let mut q_tab = TabEntry {
+            label: "gemini-q".into(),
+            kind: TabKind::Gemini,
+            title: "Gemini Q".into(),
+            custom_title: false,
+            detected_title: None,
+            url: "https://gemini.google.com/app/q1".into(),
+            chat_id: Some("q1".into()),
+            bound_repo: Some("Prisma".into()),
+            repo_binding_source: None,
+            auto_continue: false,
+            status: TabStatus::WaitingQuestion,
+            hibernated: false,
+            user_typing_active: false,
+            active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
+            mentioned_cycle_ids: vec![],
+            mentioned_conversation_ids: vec![],
+            updated_at: now_iso_utc(),
+            last_active_unix_secs: 100,
+            plugin_slug: None,
+        };
+        assert!(!is_tab_eligible_for_ram_guard(
+            &q_tab,
+            Some("gemini-other"),
+            None,
+            &[],
+            600,
+            2000
+        ));
+
+        // Even if status is Idle, a non-null pending_question protects the tab
+        q_tab.status = TabStatus::Idle;
+        q_tab.pending_question = Some(PendingQuestionPayload {
+            kind: "clarification".into(),
+            question_text: "Qual branch devo usar?".into(),
+            confidence: "high".into(),
+            matched_rule: Some("clarification_prompt".into()),
+            turn_hash: "th_1".into(),
+            detected_at: None,
+        });
+        assert!(!is_tab_eligible_for_ram_guard(
+            &q_tab,
+            Some("gemini-other"),
+            None,
+            &[],
+            600,
+            2000
+        ));
+
+        // Once question clears, a superseded cycle does NOT block RAM Guard
+        q_tab.pending_question = None;
+        q_tab.mentioned_cycle_ids = vec!["cyc_old_superseded".into()];
+        let superseded = CycleSummary {
+            id: "cyc_old_superseded".into(),
+            title: "Old".into(),
+            repo_name: "Prisma".into(),
+            repo_path: r"c:\src\Prisma".into(),
+            status: "superseded".into(),
+            iteration: 1,
+            max_iterations: 2,
+            executor_model: None,
+            updated_at: None,
+            conversation_id: None,
+            conversation_ids: vec![],
+            antigravity_running: false,
+            latest_step: None,
+            diff_stat_short: None,
+            duration_ms: None,
+            combined_total_tokens: None,
+            visual_artifacts: vec![],
+            progress_pct: None,
+            stage_label: Some("Substituído".into()),
+            linked_tab_label: None,
+            linked_tab_title: None,
+            linked_tab_status: None,
+            linked_tab_hibernated: false,
+            linked_tab_question: None,
+        };
+        assert!(is_tab_eligible_for_ram_guard(
+            &q_tab,
+            Some("gemini-other"),
+            None,
+            &[superseded],
+            600,
+            2000
+        ));
+    }
+
+    #[test]
+    fn persisted_workspace_preserves_mentioned_cycle_and_conversation_ids_for_hibernated_tabs() {
+        let mut core = CoreState::new(HostConfig::default());
+        core.tabs.push(TabEntry {
+            label: "gemini-1".into(),
+            kind: TabKind::Gemini,
+            title: "Active".into(),
+            custom_title: false,
+            detected_title: None,
+            url: "https://gemini.google.com/app/a1".into(),
+            chat_id: Some("a1".into()),
+            bound_repo: Some("RepoA".into()),
+            repo_binding_source: Some("manual".into()),
+            auto_continue: true,
+            status: TabStatus::Idle,
+            hibernated: false,
+            user_typing_active: false,
+            active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
+            mentioned_cycle_ids: vec!["cyc_a1".into()],
+            mentioned_conversation_ids: vec!["11111111-1111-1111-1111-111111111111".into()],
+            updated_at: now_iso_utc(),
+            last_active_unix_secs: 1000,
+            plugin_slug: None,
+        });
+        core.tabs.push(TabEntry {
+            label: "gemini-2".into(),
+            kind: TabKind::Gemini,
+            title: "Bg Hibernated".into(),
+            custom_title: false,
+            detected_title: None,
+            url: "https://gemini.google.com/app/b2".into(),
+            chat_id: Some("b2".into()),
+            bound_repo: None,
+            repo_binding_source: None,
+            auto_continue: false,
+            status: TabStatus::Hibernated,
+            hibernated: true,
+            user_typing_active: false,
+            active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
+            mentioned_cycle_ids: vec!["cyc_b2_old".into(), "cyc_b2_new".into()],
+            mentioned_conversation_ids: vec!["22222222-2222-2222-2222-222222222222".into()],
+            updated_at: now_iso_utc(),
+            last_active_unix_secs: 900,
+            plugin_slug: None,
+        });
+        core.active_tab_label = Some("gemini-1".into());
+
+        let persisted = core.to_persisted_workspace();
+        let restored = CoreState::from_persisted(HostConfig::default(), Some(persisted), 2000);
+        assert!(restored.tabs[1].hibernated);
+        assert_eq!(
+            restored.tabs[1].mentioned_cycle_ids,
+            vec!["cyc_b2_old".to_string(), "cyc_b2_new".to_string()]
+        );
+        assert_eq!(
+            restored.tabs[1].mentioned_conversation_ids,
+            vec!["22222222-2222-2222-2222-222222222222".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_pending_question_and_finds_nb3_target_tab_and_telemetry_nb3_status() {
+        let parsed = parse_pending_question(Some(&json!({
+            "kind": "clarification",
+            "questionText": "   Qual resolução você prefere?  ",
+            "confidence": "high",
+            "matchedRule": "clarification_prompt",
+            "turnHash": "deadbeef"
+        })))
+        .expect("valid pending question");
+        assert_eq!(parsed.question_text, "Qual resolução você prefere?");
+        assert_eq!(parsed.turn_hash, "deadbeef");
+        assert!(parse_pending_question(Some(&json!({ "questionText": "   " }))).is_none());
+
+        let mut core = CoreState::new(HostConfig::default());
+        let hello = json!({
+            "type": "bridge_hello",
+            "data": {
+                "nb3Status": {
+                    "running": true,
+                    "counts": { "queued": 3, "running": 1, "completed": 5, "total": 9 }
+                }
+            }
+        });
+        let out = apply_sse_telemetry_frame(&mut core, "bridge_hello", &hello, 1000);
+        assert!(out.emit_bridge_update);
+        assert_eq!(
+            core.nb3_status
+                .as_ref()
+                .and_then(|v| v.get("counts"))
+                .and_then(|c| c.get("queued"))
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+
+        let tabs = vec![TabEntry {
+            label: "gemini-nb3".into(),
+            kind: TabKind::Gemini,
+            title: "Upscale Chat".into(),
+            custom_title: false,
+            detected_title: None,
+            url: "https://gemini.google.com/app/nb3chat".into(),
+            chat_id: Some("nb3chat".into()),
+            bound_repo: Some("ShadowHearts".into()),
+            repo_binding_source: None,
+            auto_continue: false,
+            status: TabStatus::Hibernated,
+            hibernated: true,
+            user_typing_active: false,
+            active_decision_card: None,
+            pending_question: None,
+            live_telemetry: None,
+            mentioned_cycle_ids: vec![],
+            mentioned_conversation_ids: vec![],
+            updated_at: now_iso_utc(),
+            last_active_unix_secs: 500,
+            plugin_slug: None,
+        }];
+        assert_eq!(
+            find_gemini_tab_for_nb3(&tabs, Some("gemini-nb3"), None, None).map(|t| t.label.as_str()),
+            Some("gemini-nb3")
+        );
+        assert_eq!(
+            find_gemini_tab_for_nb3(&tabs, None, Some("nb3chat"), None).map(|t| t.label.as_str()),
+            Some("gemini-nb3")
+        );
+        assert_eq!(
+            find_gemini_tab_for_nb3(&tabs, None, None, Some(r"C:\src\ShadowHearts")).map(|t| t.label.as_str()),
+            Some("gemini-nb3")
+        );
     }
 }

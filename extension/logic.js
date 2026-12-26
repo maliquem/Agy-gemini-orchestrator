@@ -371,6 +371,808 @@
     return { detected: false, reason: null, matchedPhrase: null, source: null };
   }
 
+  const ERROR_BANNER_RULES = [
+    {
+      category: 'rate_limit',
+      reason: 'gemini_rate_limit',
+      retryable: true,
+      suggestedBackoffMs: 60000,
+      patterns: [
+        'rate limit',
+        'too many requests',
+        'quota exceeded',
+        'resource exhausted',
+        'muitas solicitacoes',
+        'muitas requisicoes',
+        'limite atingido',
+        'tente novamente mais tarde',
+        'try again later',
+        'high demand',
+        '429',
+      ],
+    },
+    {
+      category: 'auth_expired',
+      reason: 'gemini_auth_expired',
+      retryable: false,
+      suggestedBackoffMs: 0,
+      patterns: [
+        'sessao expirada',
+        'session expired',
+        'faca login',
+        'login expired',
+        'authentication required',
+        'reauthenticate',
+        'unauthorized',
+        'sign in to continue',
+        'entre na sua conta',
+      ],
+    },
+    {
+      category: 'mcp_disconnected',
+      reason: 'gemini_mcp_disconnected',
+      retryable: true,
+      suggestedBackoffMs: 8000,
+      patterns: [
+        'extensao desconectada',
+        'extensao nao conectada',
+        'extension disconnected',
+        'extension not connected',
+        'extension is turned off',
+        'tool server',
+        'servidor de ferramentas',
+        'ferramenta indisponivel',
+        'tool unavailable',
+        'connector offline',
+        'mcp disconnected',
+        'mcp unavailable',
+        'mcp offline',
+        'mcp error',
+      ],
+    },
+    {
+      category: 'network_drop',
+      reason: 'gemini_network_drop',
+      retryable: true,
+      suggestedBackoffMs: 12000,
+      patterns: [
+        'conexao foi perdida',
+        'conexao perdida',
+        'perda de conexao',
+        'connection lost',
+        'sem conexao',
+        'nao foi possivel conectar',
+        'check your connection',
+        'verifique sua conexao',
+        'network error',
+        'erro de rede',
+        'failed to fetch',
+        'timed out',
+        'tempo limite',
+        'tempo esgotado',
+        'offline',
+      ],
+    },
+    {
+      category: 'generation_error',
+      reason: 'gemini_generation_error',
+      retryable: true,
+      suggestedBackoffMs: 10000,
+      patterns: [
+        'algo deu errado',
+        'something went wrong',
+        'erro ao gerar',
+        'error generating',
+        'ocorreu um erro',
+        'an error occurred',
+        'unable to generate',
+        'nao foi possivel gerar',
+        'nao foi possivel concluir',
+        'could not generate',
+        'stream interrupted',
+      ],
+    },
+  ];
+
+  function classifyErrorBanner({
+    bannerText = '',
+    snackbarText = '',
+    alertText = '',
+    retryButtonLabel = '',
+    lastTurnText = '',
+  } = {}) {
+    const primaryBanner = String(bannerText || snackbarText || '').trim();
+    const retryText = String(retryButtonLabel || '').trim();
+    const retryNorm = normalizeTextForMatch(retryText);
+    const retryButtonAvailable = Boolean(
+      retryNorm && /(?:tentar novamente|try again|retry|regenerar|regenerate)/i.test(retryNorm),
+    );
+    const sources = [
+      ['banner', primaryBanner],
+      ['alert', String(alertText || '').trim()],
+      ['lastTurn', String(lastTurnText || '').trim()],
+    ];
+
+    for (const [source, rawVal] of sources) {
+      const norm = normalizeTextForMatch(rawVal);
+      if (!norm) continue;
+      for (const rule of ERROR_BANNER_RULES) {
+        const patterns =
+          source === 'lastTurn' && rule.category === 'rate_limit'
+            ? rule.patterns.filter((p) => p !== '429')
+            : rule.patterns;
+        const hit = patterns.find((p) => norm.includes(p));
+        if (hit) {
+          return {
+            detected: true,
+            category: rule.category,
+            reason: rule.reason,
+            matchedPhrase: hit,
+            source,
+            retryable: rule.retryable,
+            retryButtonAvailable,
+            suggestedBackoffMs: rule.suggestedBackoffMs,
+            excerpt: rawVal.slice(0, 200),
+          };
+        }
+      }
+    }
+
+    if (retryButtonAvailable) {
+      return {
+        detected: true,
+        category: 'generation_error',
+        reason: 'retry_button_present',
+        matchedPhrase: retryNorm,
+        source: 'retryButton',
+        retryable: true,
+        retryButtonAvailable: true,
+        suggestedBackoffMs: 10000,
+        excerpt: retryText.slice(0, 200),
+      };
+    }
+
+    return {
+      detected: false,
+      category: null,
+      reason: null,
+      matchedPhrase: null,
+      source: null,
+      retryable: false,
+      retryButtonAvailable: false,
+      suggestedBackoffMs: 0,
+      excerpt: '',
+    };
+  }
+
+  const CONTINUE_BTN_TEXT_RE = /^(?:continuar gerando|continue generating|continuar resposta|continue)$/i;
+
+  function detectResponseTruncation(baseText = '', docOrOpts = null) {
+    let continueButtonFound = Boolean(docOrOpts && typeof docOrOpts === 'object' && docOrOpts.continueButtonFound);
+    if (!continueButtonFound && docOrOpts && typeof docOrOpts.querySelectorAll === 'function') {
+      try {
+        const btns = Array.from(docOrOpts.querySelectorAll('button, [role="button"]'));
+        for (const btn of btns) {
+          if (!btn || btn.closest?.('#agy-carbon-bridge-host')) continue;
+          const label = normalizeTextForMatch(btn.getAttribute?.('aria-label') || btn.textContent || '');
+          if (label && CONTINUE_BTN_TEXT_RE.test(label)) {
+            continueButtonFound = true;
+            break;
+          }
+        }
+      } catch {
+        // ignore selector failure
+      }
+    }
+    if (continueButtonFound) {
+      return { truncated: true, reason: 'continue_button_present', continueButtonFound: true };
+    }
+
+    const text = String(baseText || '').trim();
+    if (!text) {
+      return { truncated: false, reason: null, continueButtonFound: false };
+    }
+
+    const fenceLines = text.split(/\r?\n/).filter((line) => /^\s*```/.test(line));
+    if (fenceLines.length % 2 === 1) {
+      return { truncated: true, reason: 'unclosed_code_fence', continueButtonFound: false };
+    }
+
+    if (text.length >= 100) {
+      const lastLine = text.split(/\r?\n/).pop()?.trim() || '';
+      const hasDanglingSyntax = /(?:[,(\[{]|->|=>)$/.test(lastLine);
+      const hasDanglingWord =
+        /\b(?:and|or|because|with|from|into|como|para|com|que|em|de|ou|e)$/i.test(lastLine) &&
+        !/[.!?:)"'`\]]$/.test(lastLine);
+      if (lastLine && (hasDanglingSyntax || hasDanglingWord)) {
+        return { truncated: true, reason: 'mid_sentence_cutoff', continueButtonFound: false };
+      }
+    }
+
+    return { truncated: false, reason: null, continueButtonFound: false };
+  }
+
+  const MCP_TOOL_FAILURE_PATTERNS = [
+    'ferramenta nao respondeu',
+    'ferramenta indisponivel',
+    'falha ao chamar ferramenta',
+    'erro na ferramenta',
+    'extensao nao conectada',
+    'nao consegui acessar a extensao',
+    'extension not connected',
+    'extension is turned off',
+    'could not reach extension',
+    'unable to access agy',
+    'tool failed',
+    'tool execution failed',
+    'tool timed out',
+    'failed to invoke',
+    'mcp error',
+    'mcp server unavailable',
+    'mcp server offline',
+    'mcp disconnected',
+  ];
+
+  function detectMcpToolFailure(baseText = '', errorBanner = '') {
+    const sources = [
+      normalizeTextForMatch(errorBanner),
+      normalizeTextForMatch(baseText),
+    ];
+    for (const norm of sources) {
+      if (!norm) continue;
+      for (const phrase of MCP_TOOL_FAILURE_PATTERNS) {
+        if (norm.includes(phrase)) {
+          return { failed: true, reason: 'mcp_tool_failure', matchedPhrase: phrase };
+        }
+      }
+      if (
+        /mcp(?:\s+server)?\s+(?:disconnected|unavailable|offline|failed|timed out|error)/i.test(norm) ||
+        /(?:agy\s+gemini\s+orchestrator|orchestrator).{0,40}(?:nao respondeu|indisponivel|unavailable|offline|disconnected|timed out)/i.test(norm)
+      ) {
+        return { failed: true, reason: 'mcp_tool_failure', matchedPhrase: 'mcp_regex_match' };
+      }
+    }
+    return { failed: false, reason: null, matchedPhrase: null };
+  }
+
+  function normalizeRepoForCoordination(raw) {
+    return String(raw || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+  }
+
+  function shouldExtensionEnterMirrorMode({ coordination = null, chatId = '', cycle = null, boundRepo = '' } = {}) {
+    if (!coordination || !coordination.desktopOnline) {
+      return { mirror: false, reason: null };
+    }
+    const normChatId = String(chatId || '').trim();
+    const activeChats = Array.isArray(coordination.desktopActiveChatIds)
+      ? coordination.desktopActiveChatIds.map((c) => String(c || '').trim()).filter(Boolean)
+      : [];
+    if (normChatId && activeChats.includes(normChatId)) {
+      return { mirror: true, reason: 'desktop_active_chat' };
+    }
+    const targetRepo = normalizeRepoForCoordination(cycle?.repoPath || cycle?.repo || boundRepo || '');
+    const activeRepos = Array.isArray(coordination.desktopActiveRepos)
+      ? coordination.desktopActiveRepos.map(normalizeRepoForCoordination).filter(Boolean)
+      : [];
+    if (targetRepo && activeRepos.includes(targetRepo)) {
+      return { mirror: true, reason: 'desktop_active_repo' };
+    }
+    return { mirror: false, reason: null };
+  }
+
+  const EXPLICIT_QUESTION_TAG_RE = /\[agy_(?:question|wait_decision|awaiting_decision)\]/i;
+  const EXPLICIT_WAIT_TAG_RE = /\[agy_(?:wait_decision|awaiting_decision)\]/i;
+  const BULLET_OR_NUMBERED_LINE_RE = /^\s*(?:[-*•]|\d+[.)])\s+(.+)$/;
+
+  const RHETORICAL_HEADER_PATTERNS = [
+    /^(?:#{1,6}\s*)?por\s+que(?:\s+isso)?\s+(?:acontece|ocorreu|falhou|funciona|importa|e\s+necessario|mudou)\??$/i,
+    /^(?:#{1,6}\s*)?como(?:\s+isso)?\s+funciona\??$/i,
+    /^(?:#{1,6}\s*)?o\s+que(?:\s+isso)?\s+(?:significa|e|faz|muda|acontece|quer\s+dizer)\??$/i,
+    /^(?:#{1,6}\s*)?qual(?:\s+e)?\s+a\s+diferenca\??$/i,
+    /^(?:#{1,6}\s*)?(?:quando\s+usar|onde\s+fica|vale\s+a\s+pena|e\s+agora|mas\s+por\s+que)\??$/i,
+    /^(?:#{1,6}\s*)?why\s+(?:does\s+this|did\s+this|is\s+this|does\s+it|did\s+it|do\s+we)\s+(?:happen|occur|fail|matter|work|exist|change)\??$/i,
+    /^(?:#{1,6}\s*)?how\s+(?:does\s+(?:this|it)\s+work|it\s+works)\??$/i,
+    /^(?:#{1,6}\s*)?what\s+(?:does\s+(?:this|that|it)\s+mean|is\s+(?:this|that)|happened|changed|is\s+the\s+difference)\??$/i,
+    /^(?:#{1,6}\s*)?what'?s\s+the\s+difference\??$/i,
+    /^(?:#{1,6}\s*)?(?:when\s+to\s+use|what\s+next|why\s+now)\??$/i,
+  ];
+
+  const COURTESY_SIGNOFF_PATTERNS = [
+    /\bprecisa\s+de\s+mais\s+alguma\s+coisa\b/i,
+    /\bposso\s+(?:te\s+)?ajudar\s+(?:em|com)\s+(?:mais\s+)?alguma\s+coisa\b/i,
+    /\bposso\s+ajudar\s+em\s+algo\s+mais\b/i,
+    /\bem\s+que\s+mais\s+posso\s+ajudar\b/i,
+    /^(?:e\s+)?(?:mais\s+)?algo\s+mais\??$/i,
+    /^(?:mais\s+)?alguma\s+(?:coisa|duvida|pergunta)\??$/i,
+    /\b(?:tem|ficou|restou)\s+alguma\s+duvida\b/i,
+    /\b(?:deseja|quer|gostaria\s+de)\s+mais\s+alguma\s+coisa\b/i,
+    /\bse\s+precisar\s+de\s+(?:mais\s+)?(?:ajuda|alguma\s+coisa|algo)\b/i,
+    /\bqualquer\s+duvida\b/i,
+    /\bme\s+avise\s+se\s+precisar\b/i,
+    /\banything\s+else\s+(?:i\s+can\s+help(?:\s+you)?\s+with|you\s+need)\b/i,
+    /\bis\s+there\s+anything\s+else\b/i,
+    /\bcan\s+i\s+help(?:\s+you)?\s+with\s+anything\s+else\b/i,
+    /\bhow\s+else\s+can\s+i\s+help\b/i,
+    /\blet\s+me\s+know\s+if\s+you\s+(?:need\s+anything\s+else|have\s+any(?:\s+other)?\s+questions)\b/i,
+    /\b(?:do\s+you\s+have\s+)?any(?:\s+other)?\s+questions\b/i,
+    /^(?:need\s+)?anything\s+else\??$/i,
+    /\bfeel\s+free\s+to\s+ask\b/i,
+  ];
+
+  const CLARIFICATION_RULES = [
+    {
+      rule: 'clarification_pt_could_confirm',
+      re: /\bpod(?:e|eria)\s+(?:me\s+)?(?:confirmar|informar|esclarecer|enviar|dizer|especificar|detalhar|compartilhar)\b/i,
+    },
+    {
+      rule: 'clarification_pt_before_proceed',
+      re: /\bantes\s+de\s+(?:prosseguir|continuar|aplicar|avancar|seguir|executar|alterar|commitar)\b(?=[\s\S]*(?:\?|\b(?:preciso|confirme|informe|esclareca|envie|indique|diga|qual|quais|como|onde|quando)\b))/i,
+    },
+    {
+      rule: 'clarification_pt_need_info',
+      re: /\bpreciso\s+(?:saber|confirmar|entender|que\s+(?:voce\s+)?(?:confirme|informe|envie|esclareca|diga))\b/i,
+    },
+    {
+      rule: 'clarification_pt_which_what',
+      re: /\bqua(?:l|is)\s+(?:e|o|a|os|as|sao|seria|deve|devemos)\b[^.!?\n]{0,140}\?/i,
+    },
+    {
+      rule: 'clarification_en_could_clarify',
+      re: /\b(?:could|can|would)\s+you\s+(?:please\s+)?(?:clarify|confirm|provide|share|specify|tell\s+me|let\s+me\s+know|send)\b/i,
+    },
+    {
+      rule: 'clarification_en_before_proceed',
+      re: /\bbefore\s+(?:i|we)\s+(?:proceed|continue|apply|make\s+changes)\b(?=[\s\S]*(?:\?|\b(?:need|clarify|confirm|provide|share|specify|which|what|let\s+me\s+know|tell\s+me)\b))/i,
+    },
+    {
+      rule: 'clarification_en_which_should_i',
+      re: /\bwhich\b[^.!?\n]{1,120}\b(?:should|do\s+you\s+want\s+me\s+to|shall)\s+(?:i|we)\b/i,
+    },
+    {
+      rule: 'clarification_en_need_info',
+      re: /\b(?:i\s+need\s+to\s+know|need\s+you\s+to\s+(?:clarify|confirm|provide|specify)|please\s+(?:clarify|confirm|provide|specify))\b/i,
+    },
+  ];
+
+  const CONFIRMATION_RULES = [
+    {
+      rule: 'confirmation_pt_may_i',
+      re: /\bposso\s+(?:apagar|remover|deletar|excluir|alterar|modificar|aplicar|commitar|fazer\s+commit|continuar|prosseguir|executar|rodar|sobrescrever|substituir|criar|enviar|publicar|mesclar|mergear)\b[^.!?]{0,160}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_want_me_to',
+      re: /\b(?:deseja|quer|gostaria)\s+que\s+(?:eu|a\s+gente)\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_do_you_confirm',
+      re: /\b(?:voce\s+)?confirma\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_should_i',
+      re: /\bdevo\s+(?:usar|manter|remover|apagar|alterar|aplicar|continuar|prosseguir|seguir|ignorar|substituir|criar|rodar)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_prefer_that',
+      re: /\b(?:voce\s+)?prefere\s+que\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_en_should_i',
+      re: /\bshould\s+(?:i|we)\s+(?:delete|remove|apply|use|keep|update|modify|overwrite|commit|proceed|continue|run|create|replace)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_en_do_you_want',
+      re: /\bdo\s+you\s+want\s+(?:me|us)\s+to\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_en_would_you_like',
+      re: /\bwould\s+you\s+like\s+(?:me|us)\s+to\b[^.!?]{1,160}\?/i,
+    },
+    {
+      rule: 'confirmation_en_can_i',
+      re: /\b(?:can|may)\s+i\s+(?:go\s+ahead|proceed|delete|remove|apply|continue|commit|overwrite)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_en_shall_i',
+      re: /\bshall\s+(?:i|we)\b[^.!?]{1,160}\?/i,
+    },
+  ];
+
+  function stripExplicitQuestionTags(text) {
+    return String(text || '')
+      .replace(/\[agy_(?:question|wait_decision|awaiting_decision)\]/gi, ' ')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function stripNoiseForQuestionDetection(rawText) {
+    let s = String(rawText || '').replace(/\r\n/g, '\n');
+    if (!s.trim()) return '';
+    // Strip fenced code blocks (closed and unclosed trailing fences)
+    s = s.replace(/```[\s\S]*?```/g, '\n').replace(/```[\s\S]*$/g, '\n');
+    // Strip inline code spans
+    s = s.replace(/`[^`\n]*`/g, ' ');
+    // Strip URLs while keeping trailing sentence punctuation outside the URL
+    s = s.replace(/https?:\/\/[^\s<>()[\]"'`]+?(?=[.,;:!?]*(?:[\s)>\]"'`]|$))/gi, '');
+    // Strip markdown blockquotes
+    s = s.replace(/^\s*>.*$/gm, '');
+
+    // Strip unified diff lines block-by-block so markdown "- " bullet lists are preserved
+    const blocks = s.split(/\n{2,}/);
+    const cleanedBlocks = [];
+    for (const block of blocks) {
+      const lines = block.split('\n');
+      const hasDiffMarkers = lines.some((line) =>
+        /^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s+[ab]\/|\+\+\+\s+[ab]\/|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@|\+(?!\+).*$)/.test(
+          line,
+        ),
+      );
+      const kept = lines.filter((line) => {
+        if (
+          /^(?:diff --git\s|index\s+[0-9a-f]+\.\.[0-9a-f]+|---\s+[ab]\/|\+\+\+\s+[ab]\/|@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@)/.test(
+            line,
+          )
+        ) {
+          return false;
+        }
+        if (/^\+(?!\+).*$/.test(line)) return false;
+        if (/^-(?!-).*$/.test(line)) {
+          if (/^-\s+/.test(line) && !hasDiffMarkers) return true;
+          return false;
+        }
+        return true;
+      });
+      const joined = kept.map((l) => l.replace(/[ \t]+$/g, '')).join('\n').trim();
+      if (joined) cleanedBlocks.push(joined);
+    }
+    return cleanedBlocks.join('\n\n').trim();
+  }
+
+  function isRhetoricalOrCourtesySentence(sentence) {
+    const clean = String(sentence || '')
+      .replace(/^\s*(?:#{1,6}\s*|[-*•]\s*|\d+[.)]\s*)/, '')
+      .replace(/[*_~]+/g, '')
+      .trim();
+    const norm = normalizeTextForMatch(clean);
+    if (!norm) return true;
+    if (RHETORICAL_HEADER_PATTERNS.some((re) => re.test(norm))) return true;
+    if (COURTESY_SIGNOFF_PATTERNS.some((re) => re.test(norm))) return true;
+    return false;
+  }
+
+  function isBulletOrNumberedListBlock(blockText) {
+    const lines = String(blockText || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return lines.length > 0 && lines.every((l) => BULLET_OR_NUMBERED_LINE_RE.test(l));
+  }
+
+  function matchesClarificationOrConfirmation(normText) {
+    if (!normText) return false;
+    return (
+      CLARIFICATION_RULES.some((r) => r.re.test(normText)) ||
+      CONFIRMATION_RULES.some((r) => r.re.test(normText))
+    );
+  }
+
+  function trimExcerptToMax(text, maxLen = 320) {
+    const s = String(text || '').trim();
+    if (s.length <= maxLen) return s;
+    return `${s.slice(0, maxLen - 3).trimEnd()}...`;
+  }
+
+  function extractQuestionExcerpt(cleanedTail) {
+    const cleaned = stripExplicitQuestionTags(cleanedTail);
+    if (!cleaned) return '';
+    const lines = cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return '';
+
+    // Check trailing bulleted or numbered list at the end
+    let listStart = lines.length;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (BULLET_OR_NUMBERED_LINE_RE.test(lines[i])) {
+        listStart = i;
+      } else {
+        break;
+      }
+    }
+    if (listStart < lines.length) {
+      const trailingList = lines.slice(listStart);
+      const questionBullets = trailingList.filter((line) => {
+        const inner = line.replace(BULLET_OR_NUMBERED_LINE_RE, '$1').trim();
+        return inner.endsWith('?') && !isRhetoricalOrCourtesySentence(inner);
+      });
+      if (questionBullets.length > 0) {
+        return trimExcerptToMax(questionBullets.slice(-3).join('\n'), 320);
+      }
+    }
+
+    // Find the last line containing a non-rhetorical/non-courtesy question (or fallback to last line)
+    let targetLineIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].includes('?') && !isRhetoricalOrCourtesySentence(lines[i])) {
+        targetLineIdx = i;
+        break;
+      }
+    }
+    if (targetLineIdx === -1) {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!isRhetoricalOrCourtesySentence(lines[i])) {
+          targetLineIdx = i;
+          break;
+        }
+      }
+    }
+    if (targetLineIdx === -1) targetLineIdx = lines.length - 1;
+
+    const targetLine = lines[targetLineIdx];
+    const sentences = targetLine
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    let chosenSentence = '';
+    for (let i = sentences.length - 1; i >= 0; i--) {
+      if (sentences[i].includes('?') && !isRhetoricalOrCourtesySentence(sentences[i])) {
+        chosenSentence = sentences[i];
+        break;
+      }
+    }
+    if (!chosenSentence) {
+      for (let i = sentences.length - 1; i >= 0; i--) {
+        if (!isRhetoricalOrCourtesySentence(sentences[i])) {
+          chosenSentence = sentences[i];
+          break;
+        }
+      }
+    }
+    if (!chosenSentence) chosenSentence = targetLine;
+
+    if (targetLineIdx > 0 && /:\s*$/.test(lines[targetLineIdx - 1])) {
+      return trimExcerptToMax(`${lines[targetLineIdx - 1]}\n${chosenSentence}`, 320);
+    }
+    return trimExcerptToMax(chosenSentence, 320);
+  }
+
+  function stripTrailingRhetoricalAndCourtesy(text) {
+    const lines = String(text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const keptLines = [];
+    for (const line of lines) {
+      if (BULLET_OR_NUMBERED_LINE_RE.test(line)) {
+        const inner = line.replace(BULLET_OR_NUMBERED_LINE_RE, '$1').trim();
+        if (inner.endsWith('?') && isRhetoricalOrCourtesySentence(inner)) continue;
+        keptLines.push(line);
+        continue;
+      }
+      const sentences = line
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const keptSentences = sentences.filter((s) => !isRhetoricalOrCourtesySentence(s));
+      if (keptSentences.length > 0) {
+        keptLines.push(keptSentences.join(' '));
+      }
+    }
+    return keptLines.join('\n').trim();
+  }
+
+  function detectAssistantQuestion(
+    baseText,
+    { classification = undefined, hasDecisionCard = false, decisionCard = null, latestTurnRole = 'assistant' } = {},
+  ) {
+    if (latestTurnRole !== 'assistant') {
+      return null;
+    }
+    if (hasDecisionCard) {
+      const cardQuestion = String(decisionCard?.questionText || decisionCard?.promptExcerpt || '').trim();
+      return {
+        kind: 'decision_card',
+        questionText: cardQuestion,
+        confidence: 'high',
+        matchedRule: String(decisionCard?.reason || '').trim() || 'dom_decision_card',
+      };
+    }
+
+    const raw = String(baseText || '').trim();
+    if (!raw) return null;
+
+    const effectiveClassification =
+      classification !== undefined && classification !== null
+        ? classification
+        : classifyAssistantTurn(raw, { hasDecisionCard: false });
+
+    if (
+      effectiveClassification?.kind === 'ALL_COMPLETE' ||
+      effectiveClassification?.matchedRule === 'no_handoff_tag'
+    ) {
+      return null;
+    }
+
+    const strippedFull = stripNoiseForQuestionDetection(raw);
+    if (!strippedFull) return null;
+
+    const explicitTagMatch = strippedFull.match(EXPLICIT_QUESTION_TAG_RE);
+    const hasExplicitTag = Boolean(explicitTagMatch);
+
+    if (effectiveClassification?.kind === 'PHASE_HANDOFF' && !hasExplicitTag) {
+      return null;
+    }
+
+    const allParagraphs = strippedFull
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (allParagraphs.length === 0) return null;
+
+    // Positive Rule 1: Explicit tags or WAITING_USER_DECISION
+    if (hasExplicitTag || effectiveClassification?.kind === 'WAITING_USER_DECISION') {
+      let sourceBlock = '';
+      if (hasExplicitTag) {
+        const taggedIdx = allParagraphs.findIndex((p) => EXPLICIT_QUESTION_TAG_RE.test(p));
+        if (taggedIdx !== -1) {
+          sourceBlock = allParagraphs.slice(taggedIdx, taggedIdx + 2).join('\n\n');
+        }
+      }
+      if (!sourceBlock) {
+        const tailJoined = allParagraphs.slice(-2).join('\n\n');
+        sourceBlock = tailJoined.length > 700 ? tailJoined.slice(-700).trim() : tailJoined;
+      }
+      const excerpt = extractQuestionExcerpt(sourceBlock) || stripExplicitQuestionTags(sourceBlock) || 'Aguardando decisão do usuário.';
+      const matchedRule = hasExplicitTag
+        ? EXPLICIT_WAIT_TAG_RE.test(strippedFull)
+          ? 'explicit_wait_decision_tag'
+          : 'explicit_question_tag'
+        : effectiveClassification?.matchedRule || 'waiting_user_decision';
+      return {
+        kind: 'decision_prompt',
+        questionText: trimExcerptToMax(excerpt, 320),
+        confidence: 'high',
+        matchedRule,
+      };
+    }
+
+    // Safeguard 6: Inspect only the tail 2 paragraphs (capped at 700 chars)
+    let tailParagraphs = allParagraphs.slice(-2);
+    let tailText = tailParagraphs.join('\n\n');
+    if (tailText.length > 700) {
+      tailText = tailText.slice(-700).trim();
+      tailParagraphs = tailText
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+    }
+    if (tailParagraphs.length === 0) return null;
+
+    // Safeguard 7 (paragraph-level): Reject ? followed by a non-question explanatory paragraph
+    let activeParagraphs = tailParagraphs;
+    if (tailParagraphs.length >= 2) {
+      const lastPara = tailParagraphs[tailParagraphs.length - 1];
+      const normLast = normalizeTextForMatch(lastPara);
+      const lastHasQuestionOrRequest =
+        lastPara.includes('?') ||
+        matchesClarificationOrConfirmation(normLast) ||
+        isBulletOrNumberedListBlock(lastPara);
+      if (!lastHasQuestionOrRequest) {
+        activeParagraphs = [lastPara];
+      }
+    }
+
+    let activeText = activeParagraphs.join('\n\n').trim();
+    if (!activeText) return null;
+
+    // Safeguard 7 (inline self-answered): Reject ? followed by non-question explanatory text in the same block
+    if (activeText.includes('?') && !/\?\s*$/.test(activeText)) {
+      const afterLastQ = activeText.slice(activeText.lastIndexOf('?') + 1).trim();
+      if (
+        afterLastQ &&
+        !isBulletOrNumberedListBlock(afterLastQ) &&
+        !/^\([^)]{1,40}\)\.?$/.test(afterLastQ) &&
+        !matchesClarificationOrConfirmation(normalizeTextForMatch(afterLastQ))
+      ) {
+        return null;
+      }
+    }
+
+    // Safeguard 7 (rhetorical headers) & Safeguard 8 (courtesy sign-offs)
+    const candidateText = stripTrailingRhetoricalAndCourtesy(activeText);
+    if (!candidateText) return null;
+
+    const normCandidate = normalizeTextForMatch(candidateText);
+
+    // Positive Rule 2: Clarification / missing info
+    for (const { rule, re } of CLARIFICATION_RULES) {
+      if (re.test(normCandidate)) {
+        const questionText = extractQuestionExcerpt(candidateText) || trimExcerptToMax(candidateText, 320);
+        return {
+          kind: 'clarification',
+          questionText,
+          confidence: 'high',
+          matchedRule: rule,
+        };
+      }
+    }
+
+    // Positive Rule 3: Confirmation / permission
+    for (const { rule, re } of CONFIRMATION_RULES) {
+      if (re.test(normCandidate)) {
+        const questionText = extractQuestionExcerpt(candidateText) || trimExcerptToMax(candidateText, 320);
+        return {
+          kind: 'confirmation',
+          questionText,
+          confidence: 'high',
+          matchedRule: rule,
+        };
+      }
+    }
+
+    // Positive Rule 4: Direct trailing question (single trailing sentence OR trailing bulleted/numbered list)
+    const candidateLines = candidateText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (candidateLines.length === 0) return null;
+
+    let listStart = candidateLines.length;
+    for (let i = candidateLines.length - 1; i >= 0; i--) {
+      if (BULLET_OR_NUMBERED_LINE_RE.test(candidateLines[i])) {
+        listStart = i;
+      } else {
+        break;
+      }
+    }
+    if (listStart < candidateLines.length) {
+      const trailingList = candidateLines.slice(listStart);
+      const hasQuestionBullet = trailingList.some((line) => {
+        const inner = line.replace(BULLET_OR_NUMBERED_LINE_RE, '$1').trim();
+        const words = inner.split(/\s+/).filter(Boolean);
+        return inner.endsWith('?') && inner.length >= 8 && words.length >= 2 && !isRhetoricalOrCourtesySentence(inner);
+      });
+      if (hasQuestionBullet) {
+        return {
+          kind: 'direct_question',
+          questionText: extractQuestionExcerpt(candidateText),
+          confidence: 'medium',
+          matchedRule: 'trailing_question_list',
+        };
+      }
+    }
+
+    // Check final sentence (or line right before a non-question option list)
+    const proseLines = listStart < candidateLines.length ? candidateLines.slice(0, listStart) : candidateLines;
+    if (proseLines.length > 0) {
+      const lastProseLine = proseLines[proseLines.length - 1];
+      const sentences = lastProseLine
+        .split(/(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalSentence = sentences.length > 0 ? sentences[sentences.length - 1] : '';
+      const words = finalSentence.split(/\s+/).filter(Boolean);
+      if (
+        finalSentence.endsWith('?') &&
+        finalSentence.length >= 12 &&
+        finalSentence.length <= 360 &&
+        words.length >= 3 &&
+        !isRhetoricalOrCourtesySentence(finalSentence)
+      ) {
+        return {
+          kind: 'direct_question',
+          questionText: extractQuestionExcerpt(candidateText),
+          confidence: 'medium',
+          matchedRule: 'trailing_direct_question',
+        };
+      }
+    }
+
+    return null;
+  }
+
   function computeRecoveryBackoffMs(consecutiveCount, minCooldownMs = 25000, maxCooldownMs = 180000) {
     const count = Math.max(0, Number(consecutiveCount) || 0);
     return Math.min(maxCooldownMs, minCooldownMs * Math.pow(2, count));
@@ -1076,6 +1878,12 @@
     shouldKeepChatOpen,
     classifyAssistantTurn,
     detectDisconnectSignal,
+    classifyErrorBanner,
+    detectResponseTruncation,
+    detectMcpToolFailure,
+    shouldExtensionEnterMirrorMode,
+    detectAssistantQuestion,
+    extractQuestionExcerpt,
     normalizeDecisionCard,
     computeRecoveryBackoffMs,
     findRelevantCycle,

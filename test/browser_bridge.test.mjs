@@ -28,6 +28,7 @@ import { LoopExecutor } from '../src/executor.mjs';
 import { createOrchestratorHttpServer } from '../src/http_server.mjs';
 import {
   BridgeEventHub,
+  computeCycleProgress,
   detectDriveCandidates,
   detectDriveCandidatesAsync,
   generateRemoteBridgeToken,
@@ -2194,16 +2195,16 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   );
   assert.equal(insReply.ok, true);
   assert.equal(insReply.inserted, true);
+  assert.equal(insReply.twoPhaseMention, true);
   assert.equal(composerEl.classList.contains('ql-blank'), false);
-  assert.equal(composerEl.childNodes.length, 2);
-  assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator Linha 1');
-  assert.equal(composerEl.childNodes[1].textContent, 'Linha 2');
+  assert.equal(composerEl.childNodes.length, 1);
+  assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator');
   assert.ok(composerEl._dispatched.some((e) => e.type === 'beforeinput'));
   assert.ok(composerEl._dispatched.some((e) => e.type === 'input'));
   assert.ok(composerEl._dispatched.some((e) => e.type === 'change'));
   assert.ok(richTa._dispatched.some((e) => e.type === 'input'));
 
-  // STEP_RESOLVE_MENTION without overlay must be a zero-mutation no-op
+  // STEP_RESOLVE_MENTION without overlay appends pending body without clicking option
   let resolveNoopReply = null;
   assert.equal(
     listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
@@ -2214,9 +2215,12 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   assert.equal(resolveNoopReply.ok, true);
   assert.equal(resolveNoopReply.resolvedChip, false);
   assert.equal(mentionOptClicked, false);
-  assert.equal(composerEl.childNodes.length, 2);
+  assert.equal(composerEl.childNodes.length, 3);
+  assert.equal(composerEl.childNodes[1].textContent, ' Linha 1');
+  assert.equal(composerEl.childNodes[2].textContent, 'Linha 2');
 
   // STEP_RESOLVE_MENTION with visible .cdk-overlay-container option clicks it & preserves prompt body
+  listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2', force: true }, {}, () => {});
   mentionOverlayVisible = true;
   let resolveChipReply = null;
   assert.equal(
@@ -2269,7 +2273,8 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   assert.equal(staleCheckReply.resolvedChip, true);
   assert.equal(composerEl.textContent, '');
 
-  // Focused 2-part execCommand('insertText') path and partial-failure fallback
+  // Unconditional 2-phase execCommand('insertText') path and dom_direct fallback
+  mentionOverlayVisible = false;
   isDocHidden = false;
   isDocFocused = true;
   execCalls = [];
@@ -2283,25 +2288,31 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
     focusedReply = r;
   });
   assert.equal(focusedReply.ok, true);
+  assert.equal(focusedReply.insertionTier, 'execCommand');
+  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, () => {});
   assert.deepEqual(
     execCalls.map((c) => c.val),
-    ['@Agy Gemini Orchestrator ', 'Corpo focado'],
+    ['@Agy Gemini Orchestrator', ' Corpo focado'],
   );
 
   composerEl.textContent = '';
   execCalls = [];
-  execResultFn = (_cmd, val) => val === '@Agy Gemini Orchestrator ';
+  execResultFn = () => false;
   let partialFailReply = null;
   listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Fallback focado', force: true }, {}, (r) => {
     partialFailReply = r;
   });
   assert.equal(partialFailReply.ok, true);
-  assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator Fallback focado');
+  assert.equal(partialFailReply.insertionTier, 'dom_direct');
+  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, () => {});
+  assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator');
+  assert.equal(composerEl.childNodes[1].textContent, ' Fallback focado');
   isDocHidden = true;
   isDocFocused = false;
   execResultFn = null;
 
-  // TEXTAREA composer path for STEP_INSERT_PROMPT + STEP_RESOLVE_MENTION
+  // TEXTAREA composer path for STEP_INSERT_PROMPT + STEP_RESOLVE_MENTION (native textarea has no @ mention chip overlay)
+  mentionOverlayVisible = false;
   textareaActive = true;
   let taInsReply = null;
   listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Corpo textarea', force: true }, {}, (r) => {
@@ -2314,7 +2325,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
     taResReply = r;
   });
   assert.equal(taResReply.ok, true);
-  assert.equal(taResReply.resolvedChip, true);
+  assert.equal(taResReply.resolvedChip, false);
   assert.equal(textareaEl.value, '@Agy Gemini Orchestrator Corpo textarea');
   textareaActive = false;
   mentionOverlayVisible = false;
@@ -6340,5 +6351,771 @@ test('24. background.js re-seeds persisted runtime baseline when re-opening a pr
     globalThis.__AGY_BG_STOP_POLLER__?.();
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('25. POST /bridge/cycle-control supports continue, POST /bridge/tab-state tracks hibernation/questions + SSE, and /bridge/nb3/* routes delegate to nb3Service', async () => {
+  const tmp = makeTempDir('bridge-tab-nb3-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repo);
+
+  const mockAgy = path.join(tmp, 'mock-agy.mjs');
+  fs.writeFileSync(
+    mockAgy,
+    `console.log(JSON.stringify({ event: 'init', conversation_id: 'conv_bridge_cont', init: { model: 'gemini-4-neon-high' } }));
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv_bridge_cont', status: 'SUCCESS', response: 'Fixed on continue' } }));`,
+    'utf8',
+  );
+
+  let nb3Started = 0;
+  let nb3Stopped = 0;
+  const nb3Calls = [];
+  const mockNb3Service = {
+    onEvent: null,
+    start() {
+      nb3Started += 1;
+    },
+    stop() {
+      nb3Stopped += 1;
+    },
+    getStatus() {
+      return {
+        running: true,
+        paused: false,
+        pauseReason: null,
+        resumeAt: null,
+        concurrency: 4,
+        weeklyReservePct: 10,
+        legacyDir: 'C:\\src\\Arte 2D para upscale\\_gemini',
+        legacyActive: false,
+        legacyLockHeld: false,
+        legacyPendingCount: 0,
+        counts: { queued: 1, running: 0, validating: 0, completed: 2, failed: 0, cancelled: 0, paused: 0, total: 3 },
+        quota: { weeklyRemainingPct: 80, fiveHourRemainingPct: 95, checkedAt: null, resetAt: null },
+        activeItems: [],
+        recentItems: [],
+        batches: [],
+        updatedAt: '2026-12-26T12:00:00.000Z',
+      };
+    },
+    listItems(opts) {
+      nb3Calls.push({ op: 'listItems', opts });
+      return [{ id: 'nb3_1', batchId: opts?.batchId || 'batch_1', status: opts?.status || 'queued', repo: opts?.repo || 'repo' }];
+    },
+    enqueue(body) {
+      nb3Calls.push({ op: 'enqueue', body });
+      return { ok: true, batchId: 'batch_99', items: [{ id: 'nb3_99', status: 'queued' }] };
+    },
+    control(body) {
+      nb3Calls.push({ op: 'control', body });
+      if (body.action === 'supersede_legacy' && body.confirm !== true) {
+        return { ok: false, error: 'confirm: true is required to supersede legacy rodar.py' };
+      }
+      return { ok: true, action: body.action, paused: body.action === 'pause' };
+    },
+  };
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+    executionBackend: 'cli',
+    agyBin: [process.execPath, mockAgy],
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, bridgeEvents } = createOrchestratorHttpServer({
+    config,
+    store,
+    executor,
+    nb3Service: mockNb3Service,
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const getHeaders = { 'X-Agy-Bridge-Client': 'agy-local-test' };
+  const postHeaders = { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' };
+
+  const ac = new AbortController();
+  let sseReader = null;
+
+  try {
+    assert.equal(nb3Started, 1);
+
+    // 1. Seed initial tab state and open SSE stream to inspect bridge_hello
+    const initTabRes = await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({
+        source: 'desktop',
+        tabs: [
+          {
+            label: 'tab-1',
+            title: 'Repo Review',
+            url: 'https://gemini.google.com/app/chat1',
+            status: 'idle',
+            hibernated: false,
+            boundRepo: repo,
+            pendingQuestion: null,
+            mentionedCycleIds: ['cyc_demo'],
+            updatedAt: '2026-12-26T12:00:00.000Z',
+          },
+        ],
+      }),
+    });
+    assert.equal(initTabRes.status, 200);
+    const initTabJson = await initTabRes.json();
+    assert.equal(initTabJson.emittedCount, 0);
+    assert.equal(initTabJson.geminiTabs.length, 1);
+    assert.equal(initTabJson.pendingQuestions.length, 0);
+
+    const sseRes = await fetch(`${base}/bridge/events?stream=1`, {
+      headers: { Accept: 'text/event-stream', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      signal: ac.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    sseReader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const sseEvents = [];
+
+    const pumpSse = async (predicate) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate(sseEvents)) return;
+        const { value, done } = await Promise.race([
+          sseReader.read(),
+          new Promise((r) => setTimeout(() => r({ value: null, done: false }), 150)),
+        ]);
+        if (done) break;
+        if (value) {
+          sseBuf += decoder.decode(value, { stream: true });
+          const frames = sseBuf.split('\n\n');
+          sseBuf = frames.pop() || '';
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            let event = 'message';
+            let dataStr = '';
+            for (const line of lines) {
+              if (line.startsWith('event: ')) event = line.slice(7).trim();
+              else if (line.startsWith('data: ')) dataStr += line.slice(6);
+            }
+            if (dataStr) {
+              try {
+                sseEvents.push({ event, data: JSON.parse(dataStr) });
+              } catch {
+                // ignore malformed test frame
+              }
+            }
+          }
+        }
+      }
+      assert.ok(predicate(sseEvents), `Timed out waiting for SSE predicate. Got: ${sseEvents.map((e) => e.event).join(', ')}`);
+    };
+
+    await pumpSse((evs) => evs.some((e) => e.event === 'bridge_hello'));
+    const hello = sseEvents.find((e) => e.event === 'bridge_hello').data.data;
+    assert.equal(hello.geminiTabs.length, 1);
+    assert.equal(hello.pendingQuestions.length, 0);
+    assert.equal(hello.nb3Status.counts.total, 3);
+
+    // 2. Tab becomes hibernated and gets a pendingQuestion -> emits gemini_tab_updated SSE
+    const updateTabRes = await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({
+        source: 'desktop',
+        tabs: [
+          {
+            label: 'tab-1',
+            title: 'Repo Review',
+            url: 'https://gemini.google.com/app/chat1',
+            status: 'waiting_question',
+            hibernated: true,
+            boundRepo: repo,
+            pendingQuestion: {
+              kind: 'clarification',
+              questionText: 'Posso aplicar o patch agora?',
+              confidence: 0.92,
+              matchedRule: 'pt_confirmation',
+              turnHash: 'turn_abc_1',
+              detectedAt: '2026-12-26T12:01:00.000Z',
+            },
+            mentionedCycleIds: ['cyc_demo'],
+          },
+        ],
+      }),
+    });
+    assert.equal(updateTabRes.status, 200);
+    const updateTabJson = await updateTabRes.json();
+    assert.equal(updateTabJson.emittedCount, 1);
+    assert.equal(updateTabJson.pendingQuestions.length, 1);
+    assert.equal(updateTabJson.pendingQuestions[0].pendingQuestion.turnHash, 'turn_abc_1');
+
+    // Identical resend should emit 0 SSE events
+    const dupTabRes = await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({
+        source: 'desktop',
+        tabs: [
+          {
+            label: 'tab-1',
+            title: 'Repo Review',
+            url: 'https://gemini.google.com/app/chat1',
+            status: 'waiting_question',
+            hibernated: true,
+            boundRepo: repo,
+            pendingQuestion: {
+              kind: 'clarification',
+              questionText: 'Posso aplicar o patch agora?',
+              confidence: 0.92,
+              matchedRule: 'pt_confirmation',
+              turnHash: 'turn_abc_1',
+              detectedAt: '2026-12-26T12:01:00.000Z',
+            },
+            mentionedCycleIds: ['cyc_demo'],
+          },
+        ],
+      }),
+    });
+    assert.equal((await dupTabRes.json()).emittedCount, 0);
+
+    // Invalid tab-state payloads -> 400
+    const badSource = await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({ source: 'web', tabs: [] }),
+    });
+    assert.equal(badSource.status, 400);
+    const badTabs = await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({ source: 'extension', tabs: {} }),
+    });
+    assert.equal(badTabs.status, 400);
+
+    // S2: String confidence ('high'/'medium'/'low') in pendingQuestion is preserved (not coerced to null)
+    const strConfRes = await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({
+        source: 'extension',
+        clientInstanceId: 'ext_s2',
+        tabs: [
+          {
+            label: 'tab-ext-s2',
+            title: 'String Confidence Tab',
+            url: 'https://gemini.google.com/app/chat_s2',
+            status: 'waiting_question',
+            hibernated: false,
+            boundRepo: repo,
+            pendingQuestion: {
+              kind: 'clarification',
+              questionText: 'Confirmar execução?',
+              confidence: 'high',
+              matchedRule: 'pt_confirm',
+              turnHash: 'turn_s2_1',
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(strConfRes.status, 200);
+    const strConfJson = await strConfRes.json();
+    const s2QuestionTab = strConfJson.pendingQuestions.find((t) => t.chatId === 'chat_s2');
+    assert.ok(s2QuestionTab);
+    assert.equal(s2QuestionTab.pendingQuestion.confidence, 'high');
+
+    // Clear temporary extension tab state so subsequent GET /bridge/status asserts only desktop tab-1
+    await fetch(`${base}/bridge/tab-state`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({ source: 'extension', clientInstanceId: 'ext_s2', tabs: [] }),
+    });
+
+    // GET /bridge/status exposes geminiTabs, pendingQuestions, nb3Status, and stage progressPct/stageLabel
+    const statusJson = await (await fetch(`${base}/bridge/status`, { headers: getHeaders })).json();
+    assert.equal(statusJson.geminiTabs.length, 1);
+    assert.equal(statusJson.geminiTabs[0].hibernated, true);
+    assert.equal(statusJson.pendingQuestions.length, 1);
+    assert.equal(statusJson.pendingQuestions[0].label, 'tab-1');
+    assert.equal(statusJson.nb3Status.concurrency, 4);
+
+    // Stage-based progressPct & stageLabel unit checks (never iteration/maxIterations)
+    assert.deepEqual(computeCycleProgress({ status: 'planned', iteration: 1, maxIterations: 2 }), { progressPct: 10, stageLabel: 'Planejado' });
+    assert.deepEqual(computeCycleProgress({ status: 'executing', rounds: [] }), { progressPct: 20, stageLabel: 'Executando' });
+    assert.deepEqual(computeCycleProgress({ status: 'executing', rounds: [{ liveSteps: ['read_file src/a.js'] }] }), { progressPct: 25, stageLabel: 'Executando' });
+    assert.deepEqual(computeCycleProgress({ status: 'executing', rounds: [{ liveSteps: ['edit_file src/a.js'] }] }), { progressPct: 50, stageLabel: 'Executando' });
+    assert.deepEqual(computeCycleProgress({ status: 'executing', rounds: [{ liveSteps: ['build_and_test'] }] }), { progressPct: 70, stageLabel: 'Executando' });
+    assert.deepEqual(computeCycleProgress({ status: 'executing', rounds: [{ liveSteps: ['Running /analise'] }] }), { progressPct: 82, stageLabel: 'Executando' });
+    assert.deepEqual(computeCycleProgress({ status: 'awaiting_review', iteration: 1, maxIterations: 2 }), { progressPct: 90, stageLabel: 'Aguardando revisão' });
+    assert.deepEqual(computeCycleProgress({ status: 'changes_requested' }), { progressPct: 60, stageLabel: 'Ajustes solicitados' });
+    assert.deepEqual(computeCycleProgress({ status: 'paused', rounds: [{ status: 'completed' }] }), { progressPct: 90, stageLabel: 'Pausado' });
+    assert.deepEqual(computeCycleProgress({ status: 'approved' }), { progressPct: 100, stageLabel: 'Aprovado' });
+    assert.deepEqual(computeCycleProgress({ status: 'failed' }), { progressPct: null, stageLabel: 'Falhou' });
+    assert.deepEqual(computeCycleProgress({ status: 'stopped' }), { progressPct: null, stageLabel: 'Parado' });
+    assert.deepEqual(computeCycleProgress({ status: 'superseded' }), { progressPct: null, stageLabel: 'Substituído' });
+
+    // 3. POST /bridge/cycle-control action: 'continue' across states
+    const postCtrl = async (body) => {
+      const r = await fetch(`${base}/bridge/cycle-control`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify(body),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+
+    const cyc = store.createCycle({ title: 'Bridge Continue Test', repo, plan: 'Fix', maxIterations: 3 });
+    store.beginRound(cyc.id, { kind: 'implement', prompt: 'p', model: 'gemini-4-neon-high' });
+    store.finishRound(cyc.id, 1, { status: 'completed', response: 'Done' });
+
+    const cycStatusJson = await (await fetch(`${base}/bridge/status`, { headers: getHeaders })).json();
+    const cycSummary = cycStatusJson.activeCycles.find((c) => c.id === cyc.id);
+    assert.equal(cycSummary.progressPct, 90);
+    assert.equal(cycSummary.stageLabel, 'Aguardando revisão');
+
+    const contAwait = await postCtrl({ cycleId: cyc.id, action: 'continue' });
+    assert.equal(contAwait.status, 200);
+    assert.equal(contAwait.json.result.needsGeminiWake, true);
+    assert.equal(contAwait.json.result.status, 'awaiting_review');
+
+    await postCtrl({ cycleId: cyc.id, action: 'pause' });
+    const contPaused = await postCtrl({ cycleId: cyc.id, action: 'continue' });
+    assert.equal(contPaused.status, 200);
+    assert.equal(contPaused.json.result.status, 'awaiting_review');
+    assert.equal(contPaused.json.result.needsGeminiWake, true);
+
+    store.setCycleStatus(cyc.id, 'failed');
+    const contFailed = await postCtrl({ cycleId: cyc.id, action: 'continue' });
+    assert.equal(contFailed.status, 200);
+    assert.equal(contFailed.json.result.status, 'failed');
+    assert.equal(contFailed.json.result.needsGeminiWake, true);
+
+    // changes_requested -> dispatches fix round
+    store.setCycleStatus(cyc.id, 'awaiting_review');
+    store.recordReview(cyc.id, { verdict: 'changes_requested', summary: 'Fix it', feedback: 'Try again' });
+    const contFix = await postCtrl({ cycleId: cyc.id, action: 'continue' });
+    assert.equal(contFix.status, 200);
+    assert.equal(contFix.json.result.resumedExecution, true);
+    assert.equal(contFix.json.result.status, 'executing');
+    await executor.waitForCycle(cyc.id, 10);
+
+    // approved -> 409
+    store.recordReview(cyc.id, { verdict: 'approved', summary: 'Ship it' });
+    const contApproved = await postCtrl({ cycleId: cyc.id, action: 'continue' });
+    assert.equal(contApproved.status, 409);
+
+    // 4. NB3 routes + SSE forwarding
+    const nb3StatusRes = await (await fetch(`${base}/bridge/nb3/status`, { headers: getHeaders })).json();
+    assert.equal(nb3StatusRes.ok, true);
+    assert.equal(nb3StatusRes.counts.total, 3);
+
+    const nb3ItemsRes = await (
+      await fetch(`${base}/bridge/nb3/items?batchId=b_42&status=completed&repo=repo&limit=5`, { headers: getHeaders })
+    ).json();
+    assert.equal(nb3ItemsRes.ok, true);
+    assert.equal(nb3ItemsRes.count, 1);
+    assert.equal(nb3ItemsRes.items[0].batchId, 'b_42');
+
+    const nb3EnqRes = await (
+      await fetch(`${base}/bridge/nb3/enqueue`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({ repo: 'repo', inputPath: 'in.png', prompt: 'upscale 4x' }),
+      })
+    ).json();
+    assert.equal(nb3EnqRes.ok, true);
+    assert.equal(nb3EnqRes.batchId, 'batch_99');
+
+    const nb3CtrlRes = await (
+      await fetch(`${base}/bridge/nb3/control`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({ action: 'pause' }),
+      })
+    ).json();
+    assert.equal(nb3CtrlRes.ok, true);
+    assert.equal(nb3CtrlRes.paused, true);
+
+    const nb3RejectRes = await fetch(`${base}/bridge/nb3/control`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({ action: 'supersede_legacy', confirm: false }),
+    });
+    assert.equal(nb3RejectRes.status, 409);
+
+    // M5: legacyDir confinement rejects arbitrary paths with 403 on real Nb3QueueService
+    let confinedErrStatus = 0;
+    await handleBridgeRequest(
+      {
+        method: 'POST',
+        url: '/bridge/nb3/control',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:4877', 'x-agy-bridge-client': 'agy-tauri-app' },
+      },
+      {},
+      {
+        pathname: '/bridge/nb3/control',
+        config,
+        store,
+        executor,
+        nb3Service: {
+          control: async () => {
+            const e = new Error('Access to legacyDir outside configured directory or allowedRepos is forbidden.');
+            e.statusCode = 403;
+            throw e;
+          },
+        },
+        readBody: async () => JSON.stringify({ action: 'import_legacy', legacyDir: 'C:\\Windows\\Temp' }),
+        sendJson: (_res, s) => {
+          confinedErrStatus = s;
+        },
+        bridgeEvents,
+      },
+    );
+    assert.equal(confinedErrStatus, 403);
+
+    // Forwarded NB3 events from onEvent reach BridgeEventHub SSE stream
+    mockNb3Service.onEvent('nb3_job', { itemId: 'nb3_99', status: 'running' });
+    mockNb3Service.onEvent('nb3_batch_ready', { batchId: 'batch_99', completed: 1 });
+
+    await pumpSse(
+      (evs) =>
+        evs.some((e) => e.event === 'gemini_tab_updated' && e.data.data.hibernated === true) &&
+        evs.some((e) => e.event === 'nb3_job' && e.data.data.itemId === 'nb3_99') &&
+        evs.some((e) => e.event === 'nb3_batch_ready' && e.data.data.batchId === 'batch_99'),
+    );
+
+    // Direct handleBridgeRequest without nb3Service returns 503 for /bridge/nb3/*
+    let capturedStatus = 0;
+    let capturedBody = null;
+    await handleBridgeRequest(
+      {
+        method: 'GET',
+        url: '/bridge/nb3/status',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:4877', 'x-agy-bridge-client': 'agy-local-test' },
+      },
+      {},
+      {
+        pathname: '/bridge/nb3/status',
+        config,
+        store,
+        executor,
+        nb3Service: null,
+        readBody: async () => '',
+        sendJson: (_res, s, b) => {
+          capturedStatus = s;
+          capturedBody = b;
+        },
+        bridgeEvents,
+      },
+    );
+    assert.equal(capturedStatus, 503);
+    assert.equal(capturedBody.code, 'NB3_SERVICE_UNAVAILABLE');
+  } finally {
+    ac.abort();
+    await sseReader?.cancel?.().catch(() => {});
+    await executor.shutdown();
+    await new Promise((r) => server.close(r));
+    assert.ok(nb3Stopped >= 1, 'nb3Service.stop() must be called on server shutdown');
+    resetBridgeStatusCaches();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('26. Wave 2 Slice B: /bridge/mcp-health + mcp_health_changed SSE, coordination + /bridge/dispatch-lease, /bridge/context-snippet, and /bridge/handoff-pack', async () => {
+  const tmp = makeTempDir('bridge-10x-coord-');
+  const repoA = path.join(tmp, 'AlphaRepo');
+  const repoB = path.join(tmp, 'BetaRepo');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repoA, 'main');
+  initRepo(repoB, 'main');
+  fs.writeFileSync(path.join(repoA, 'package.json'), JSON.stringify({ name: 'alpha-repo', scripts: { test: 'node --test' } }), 'utf8');
+  fs.writeFileSync(path.join(repoA, 'index.js'), 'export const alpha = 1;\n', 'utf8');
+  git(repoA, ['add', 'package.json', 'index.js']);
+  git(repoA, ['commit', '-m', 'add alpha module']);
+
+  const config = loadConfig({
+    allowedRepos: [repoA, repoB],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const getHeaders = { 'X-Agy-Bridge-Client': 'agy-local-test' };
+  const desktopHeaders = { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' };
+  const extHeaders = { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-chrome-ext' };
+
+  const ac = new AbortController();
+  let sseReader = null;
+
+  try {
+    // 1. Open SSE stream first to observe mcp_health_changed
+    const sseRes = await fetch(`${base}/bridge/events?stream=1`, {
+      headers: { Accept: 'text/event-stream', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      signal: ac.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    sseReader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const sseEvents = [];
+
+    const pumpSse = async (predicate) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate(sseEvents)) return;
+        const { value, done } = await Promise.race([
+          sseReader.read(),
+          new Promise((r) => setTimeout(() => r({ value: null, done: false }), 100)),
+        ]);
+        if (done) break;
+        if (value) {
+          sseBuf += decoder.decode(value, { stream: true });
+          const frames = sseBuf.split('\n\n');
+          sseBuf = frames.pop() || '';
+          for (const frame of frames) {
+            const lines = frame.split('\n');
+            let event = 'message';
+            let dataStr = '';
+            for (const line of lines) {
+              if (line.startsWith('event: ')) event = line.slice(7).trim();
+              else if (line.startsWith('data: ')) dataStr += line.slice(6);
+            }
+            if (dataStr) {
+              try {
+                sseEvents.push({ event, data: JSON.parse(dataStr) });
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+      assert.ok(predicate(sseEvents), `Timed out waiting for SSE. Got: ${sseEvents.map((e) => e.event).join(', ')}`);
+    };
+
+    await pumpSse((evs) => evs.some((e) => e.event === 'bridge_hello'));
+
+    // Cold MCP health check
+    const coldHealth = await (await fetch(`${base}/bridge/mcp-health`, { headers: getHeaders })).json();
+    assert.equal(coldHealth.ok, true);
+    assert.equal(coldHealth.connectorWarm, false);
+    assert.equal(coldHealth.lastMcpError, null);
+
+    // Trigger MCP initialize -> warms connector and emits mcp_health_changed
+    const initRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+    });
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get('mcp-session-id');
+    assert.ok(sid);
+
+    // Trigger MCP 404 bad session error -> records lastMcpError and emits mcp_health_changed
+    const badSessRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'invalid-sid' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    assert.equal(badSessRes.status, 404);
+
+    await pumpSse(
+      (evs) =>
+        evs.some((e) => e.event === 'mcp_health_changed' && e.data.data.connectorWarm === true && !e.data.data.lastMcpError) &&
+        evs.some((e) => e.event === 'mcp_health_changed' && e.data.data.lastMcpError?.statusCode === 404),
+    );
+
+    const warmHealth = await (await fetch(`${base}/bridge/mcp-health`, { headers: getHeaders })).json();
+    assert.equal(warmHealth.connectorWarm, true);
+    assert.equal(warmHealth.activeSessionCount, 1);
+    assert.equal(warmHealth.lastMcpError.statusCode, 404);
+    assert.equal(warmHealth.lastMcpError.reason, 'invalid_session_id');
+
+    // 2. Client coordination + dispatch-lease arbitration
+    const desktopTabRes = await (
+      await fetch(`${base}/bridge/tab-state`, {
+        method: 'POST',
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          source: 'desktop',
+          clientInstanceId: 'desktop_win_1',
+          tabs: [
+            {
+              label: 'alpha-tab',
+              url: 'https://gemini.google.com/app/chat_alpha_99',
+              status: 'idle',
+              hibernated: false,
+              boundRepo: repoA,
+            },
+            {
+              label: 'hibernated-tab',
+              url: 'https://gemini.google.com/app/chat_hib_11',
+              status: 'hibernated',
+              hibernated: true,
+              boundRepo: repoB,
+            },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(desktopTabRes.ok, true);
+    assert.equal(desktopTabRes.coordination.desktopOnline, true);
+    assert.deepEqual(desktopTabRes.coordination.desktopActiveChatIds, ['chat_alpha_99']);
+    assert.deepEqual(desktopTabRes.coordination.desktopActiveRepos, [repoA]);
+
+    // Verify coordination in light=1 status too
+    const lightStatus = await (await fetch(`${base}/bridge/status?light=1`, { headers: getHeaders })).json();
+    assert.equal(lightStatus.coordination.desktopOnline, true);
+    assert.deepEqual(lightStatus.coordination.desktopActiveChatIds, ['chat_alpha_99']);
+    assert.equal(lightStatus.coordination.connectedClients.length, 1);
+
+    // Cycle on repoA
+    const cycA = store.createCycle({ title: 'Alpha Task', repo: repoA, plan: 'Work' });
+    const cycB = store.createCycle({ title: 'Beta Task', repo: repoB, plan: 'Work B' });
+
+    // Extension tries to lease chat_alpha_99 -> refused (desktop_is_leader)
+    const extChatRefused = await (
+      await fetch(`${base}/bridge/dispatch-lease`, {
+        method: 'POST',
+        headers: extHeaders,
+        body: JSON.stringify({
+          key: 'wake:chat_alpha_99',
+          source: 'extension',
+          clientInstanceId: 'ext_1',
+          chatId: 'chat_alpha_99',
+          reason: 'stall_recovery',
+        }),
+      })
+    ).json();
+    assert.equal(extChatRefused.granted, false);
+    assert.equal(extChatRefused.reason, 'desktop_is_leader');
+
+    // Extension tries to lease cycA (repoA active on desktop) -> refused (desktop_is_leader)
+    const extCycleRefused = await (
+      await fetch(`${base}/bridge/dispatch-lease`, {
+        method: 'POST',
+        headers: extHeaders,
+        body: JSON.stringify({
+          key: `cycle:${cycA.id}`,
+          source: 'extension',
+          clientInstanceId: 'ext_1',
+          cycleId: cycA.id,
+          reason: 'phase_handoff',
+        }),
+      })
+    ).json();
+    assert.equal(extCycleRefused.granted, false);
+    assert.equal(extCycleRefused.reason, 'desktop_is_leader');
+
+    // Desktop acquires lease -> granted; second client trying same key -> lease_held
+    const deskGrant = await (
+      await fetch(`${base}/bridge/dispatch-lease`, {
+        method: 'POST',
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          key: `cycle:${cycA.id}`,
+          source: 'desktop',
+          clientInstanceId: 'desktop_win_1',
+          chatId: 'chat_alpha_99',
+          cycleId: cycA.id,
+          reason: 'review_wake',
+          ttlSec: 30,
+        }),
+      })
+    ).json();
+    assert.equal(deskGrant.granted, true);
+    assert.ok(deskGrant.leaseId.startsWith('lease_'));
+
+    const dupeRefused = await (
+      await fetch(`${base}/bridge/dispatch-lease`, {
+        method: 'POST',
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          key: `cycle:${cycA.id}`,
+          source: 'desktop',
+          clientInstanceId: 'desktop_win_2',
+          reason: 'duplicate',
+        }),
+      })
+    ).json();
+    assert.equal(dupeRefused.granted, false);
+    assert.equal(dupeRefused.reason, 'lease_held');
+
+    // Extension can lease BetaRepo (hibernated on desktop, not active) -> granted
+    const extBetaGrant = await (
+      await fetch(`${base}/bridge/dispatch-lease`, {
+        method: 'POST',
+        headers: extHeaders,
+        body: JSON.stringify({
+          key: `cycle:${cycB.id}`,
+          source: 'extension',
+          clientInstanceId: 'ext_1',
+          chatId: 'chat_beta_22',
+          cycleId: cycB.id,
+          reason: 'phase_handoff',
+        }),
+      })
+    ).json();
+    assert.equal(extBetaGrant.granted, true);
+
+    // 3. GET /bridge/context-snippet & POST /bridge/handoff-pack
+    const snippetMissing = await fetch(`${base}/bridge/context-snippet`, { headers: getHeaders });
+    assert.equal(snippetMissing.status, 400);
+    const snippetForbidden = await fetch(`${base}/bridge/context-snippet?repo=UnknownRepo`, { headers: getHeaders });
+    assert.equal(snippetForbidden.status, 403);
+
+    const snippetRes = await (
+      await fetch(`${base}/bridge/context-snippet?repo=AlphaRepo&maxChars=1800`, { headers: getHeaders })
+    ).json();
+    assert.equal(snippetRes.ok, true);
+    assert.equal(snippetRes.repoName, 'AlphaRepo');
+    assert.equal(snippetRes.branch, 'main');
+    assert.ok(snippetRes.snippet.includes('add alpha module'));
+    assert.ok(snippetRes.snippet.includes(cycA.id));
+    assert.ok(snippetRes.snippet.length <= 1800);
+
+    const hugeCode = '```js\n' + Array.from({ length: 30 }, (_, i) => `const line${i} = ${i};`).join('\n') + '\n```';
+    const handoffRes = await (
+      await fetch(`${base}/bridge/handoff-pack`, {
+        method: 'POST',
+        headers: desktopHeaders,
+        body: JSON.stringify({
+          repo: 'AlphaRepo',
+          cycleId: cycA.id,
+          maxChars: 3500,
+          recentTurns: [
+            { role: 'user', text: 'Inspect index.js with token ghp_1234567890abcdefghij1234567890' },
+            { role: 'assistant', text: `Updated code:\n${hugeCode}\nReady for review.` },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(handoffRes.ok, true);
+    assert.ok(handoffRes.prompt.startsWith('@Agy Gemini Orchestrator '));
+    assert.ok(handoffRes.prompt.includes(cycA.id));
+    assert.ok(handoffRes.prompt.includes('[code block omitted]'));
+    assert.doesNotMatch(handoffRes.prompt, /ghp_1234567890/);
+    assert.equal(handoffRes.stats.repoName, 'AlphaRepo');
+    assert.equal(handoffRes.stats.includedTurns, 2);
+    assert.ok(handoffRes.prompt.length <= 3500);
+  } finally {
+    ac.abort();
+    await sseReader?.cancel?.().catch(() => {});
+    await executor.shutdown();
+    await new Promise((r) => server.close(r));
+    resetBridgeStatusCaches();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
