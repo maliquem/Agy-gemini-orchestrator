@@ -3,10 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveLiveAllowedRepos } from './config.mjs';
 import { TERMINAL_STATUSES, appendToolkitActivity, readJsonSafe, writeJsonAtomic } from './store.mjs';
-import { SECRET_FILE_RE, SKIP_DIRS, listAllowedReposInfo, redactSecrets, resolveAllowedRepo } from './workspace.mjs';
+import {
+  SECRET_FILE_RE,
+  SKIP_DIRS,
+  getGitSnapshot,
+  listAllowedReposInfo,
+  redactSecrets,
+  resolveAllowedRepo,
+} from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +38,17 @@ const SAFE_GIT_REF_RE = /^(?!-)(?!.*\.\.)(?!.*[\x00-\x1f\x7f ~^:?*\[\\])[^\s]+$/
 const SMALL_HASH_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const PARTIAL_HASH_CHUNK_BYTES = 64 * 1024;
 const SSE_BACKPRESSURE_LIMIT_BYTES = 64 * 1024;
+const MAX_VISUAL_ARTIFACTS = 4;
+const MAX_VISUAL_ARTIFACT_BYTES = 16 * 1024 * 1024;
+const VISUAL_ARTIFACT_STATUS_CACHE_TTL_MS = 5_000;
+const VISUAL_ARTIFACT_STATUS_CACHE_MAX = 64;
+const visualArtifactStatusCache = new Map();
+const VISUAL_ARTIFACT_MIME_BY_EXT = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+});
 const activeGitPipelines = new Set();
 const activeDriveBackups = new Set();
 const DRIVE_CANDIDATES_TTL_MS = 300_000;
@@ -479,6 +498,241 @@ function isInsideRoot(targetPath, rootPath) {
   const r = normCompare(rootPath);
   if (t === r) return true;
   return t.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+}
+
+export function summarizeDiffStat(diffStat) {
+  const raw = String(diffStat || '').trim();
+  if (!raw) return '';
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const mFiles = lines[i].match(/(\d+)\s+files?\s+changed/i);
+    if (!mFiles) continue;
+    const files = Number(mFiles[1]) || 0;
+    const mIns = lines[i].match(/(\d+)\s+insertions?\(\+\)/i);
+    const mDel = lines[i].match(/(\d+)\s+deletions?\(-\)/i);
+    const ins = mIns ? Number(mIns[1]) || 0 : 0;
+    const del = mDel ? Number(mDel[1]) || 0 : 0;
+    return `${files} ${files === 1 ? 'file' : 'files'}, +${ins} / -${del}`;
+  }
+  return '';
+}
+
+function extractRoundCombinedTokens(latestRound) {
+  const usage = latestRound?.usage;
+  if (!usage || typeof usage !== 'object') return null;
+  if (usage.combined_total_tokens != null && Number.isFinite(Number(usage.combined_total_tokens))) {
+    return Math.max(0, Math.round(Number(usage.combined_total_tokens)));
+  }
+  if (usage.combinedTotalTokens != null && Number.isFinite(Number(usage.combinedTotalTokens))) {
+    return Math.max(0, Math.round(Number(usage.combinedTotalTokens)));
+  }
+  const hasAny =
+    usage.input_tokens != null ||
+    usage.output_tokens != null ||
+    usage.cache_read_tokens != null ||
+    usage.subagent_tokens != null;
+  if (!hasAny) return null;
+  const sub = usage.subagent_tokens || {};
+  const total =
+    (Number(usage.input_tokens) || 0) +
+    (Number(usage.output_tokens) || 0) +
+    (Number(usage.cache_read_tokens) || 0) +
+    (Number(sub.input_tokens) || 0) +
+    (Number(sub.output_tokens) || 0) +
+    (Number(sub.cache_read_tokens) || 0);
+  return Math.max(0, Math.round(total));
+}
+
+function extractRoundDurationMs(latestRound) {
+  if (latestRound?.durationMs == null) return null;
+  const n = Number(latestRound.durationMs);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+function resolveTmpRealpath() {
+  try {
+    return fs.realpathSync(os.tmpdir()) || null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAllowedCycleRepoForVisuals(cycleRepo, liveAllowedRepos) {
+  if (!cycleRepo) return '';
+  try {
+    return resolveAllowedRepo(cycleRepo, liveAllowedRepos) || '';
+  } catch {
+    return '';
+  }
+}
+
+function getAllowedVisualRoots(cycle, tmpReal = undefined, { allowedRepo = undefined } = {}) {
+  const roots = [];
+  const repoPath = allowedRepo !== undefined ? allowedRepo : cycle?.repo;
+  if (repoPath) {
+    try {
+      const repoReal = fs.realpathSync(repoPath);
+      if (repoReal) roots.push(repoReal);
+    } catch {
+      // repo missing or inaccessible
+    }
+  }
+  const resolvedTmp = tmpReal === undefined ? resolveTmpRealpath() : tmpReal;
+  if (resolvedTmp) roots.push(resolvedTmp);
+  return roots;
+}
+
+function resolveCandidateImagePath(rawCandidate, cycleRepo) {
+  const trimmed = String(rawCandidate || '')
+    .trim()
+    .replace(/^[<("'`\[]+/, '')
+    .replace(/[>)"'`\],.;:!?]+$/, '');
+  if (!trimmed) return null;
+  if (/^(?:\\\\|\/\/)/.test(trimmed)) {
+    return null;
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = String(parsed.hostname || '').trim().toLowerCase();
+      if (host && host !== 'localhost') {
+        return null;
+      }
+      const localPath = fileURLToPath(parsed);
+      if (/^(?:\\\\|\/\/)/.test(localPath)) return null;
+      return localPath;
+    } catch {
+      return null;
+    }
+  }
+  if (path.isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  if (cycleRepo) {
+    const resolved = path.resolve(cycleRepo, trimmed);
+    if (/^(?:\\\\|\/\/)/.test(resolved)) return null;
+    return resolved;
+  }
+  return null;
+}
+
+function resolveCycleVisualArtifactsInternal(cycle, { tmpReal = undefined, allowedRepo = undefined } = {}) {
+  const latestRound =
+    Array.isArray(cycle?.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null;
+  if (!latestRound) return [];
+  const texts = [
+    typeof latestRound.response === 'string' ? latestRound.response : '',
+    typeof latestRound.verification?.summary === 'string' ? latestRound.verification.summary : '',
+  ].filter(Boolean);
+  if (texts.length === 0) return [];
+
+  const allowedRoots = getAllowedVisualRoots(cycle, tmpReal, { allowedRepo });
+  if (allowedRoots.length === 0) return [];
+  const repoForRelative = allowedRepo !== undefined ? allowedRepo : cycle?.repo || '';
+
+  const candidates = [];
+  const mdLinkRe = /!?\[([^\]\r\n]*)\]\(([^)\r\n]+?\.(?:png|jpe?g|webp))\)/gi;
+  const fileUrlRe = /file:\/\/\/[^\s"'`<>)\]]+?\.(?:png|jpe?g|webp)/gi;
+  const winPathRe = /[a-zA-Z]:[\\/][^\s"'`<>|)\]]+?\.(?:png|jpe?g|webp)/gi;
+  const posixPathRe = /(?:^|[\s(`"'\[])(\/(?:[^\s"'`<>|)\]]+?\.(?:png|jpe?g|webp)))/gi;
+  const relPathRe = /(?:^|[\s(`"'\[])((?:\.{1,2}[\\/])?[a-zA-Z0-9._-]+(?:[\\/][a-zA-Z0-9._-]+)*\.(?:png|jpe?g|webp))/gi;
+
+  for (const text of texts) {
+    let m;
+    mdLinkRe.lastIndex = 0;
+    while ((m = mdLinkRe.exec(text)) !== null) {
+      candidates.push({ rawPath: m[2], label: String(m[1] || '').trim() });
+    }
+    fileUrlRe.lastIndex = 0;
+    while ((m = fileUrlRe.exec(text)) !== null) {
+      candidates.push({ rawPath: m[0], label: '' });
+    }
+    winPathRe.lastIndex = 0;
+    while ((m = winPathRe.exec(text)) !== null) {
+      candidates.push({ rawPath: m[0], label: '' });
+    }
+    posixPathRe.lastIndex = 0;
+    while ((m = posixPathRe.exec(text)) !== null) {
+      candidates.push({ rawPath: m[1], label: '' });
+    }
+    relPathRe.lastIndex = 0;
+    while ((m = relPathRe.exec(text)) !== null) {
+      candidates.push({ rawPath: m[1], label: '' });
+    }
+  }
+
+  const seen = new Set();
+  const artifacts = [];
+  for (const cand of candidates) {
+    if (artifacts.length >= MAX_VISUAL_ARTIFACTS) break;
+    const resolvedInput = resolveCandidateImagePath(cand.rawPath, repoForRelative);
+    if (!resolvedInput) continue;
+    const ext = path.extname(resolvedInput).toLowerCase();
+    const mimeType = VISUAL_ARTIFACT_MIME_BY_EXT[ext];
+    if (!mimeType) continue;
+    let realPath;
+    let st;
+    try {
+      realPath = fs.realpathSync(resolvedInput);
+      st = fs.statSync(realPath);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_VISUAL_ARTIFACT_BYTES) continue;
+    if (!allowedRoots.some((root) => isInsideRoot(realPath, root))) continue;
+    const dedupeKey = normCompare(realPath);
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const fileName = path.basename(realPath);
+    const rawLabel = cand.label && !/^file:\/\//i.test(cand.label) ? cand.label : fileName;
+    const label = redactSecrets(rawLabel).slice(0, 80) || fileName;
+    artifacts.push({
+      index: artifacts.length,
+      fileName,
+      label,
+      realPath,
+      mimeType,
+      size: st.size,
+    });
+  }
+
+  return artifacts;
+}
+
+export function extractCycleVisualArtifacts(cycle, opts = {}) {
+  return resolveCycleVisualArtifactsInternal(cycle, opts).map(({ index, fileName, label }) => ({
+    index,
+    fileName,
+    label,
+  }));
+}
+
+function getCachedCycleVisualArtifactsForStatus(cycle, tmpReal, allowedRepo = undefined) {
+  const latestRound =
+    Array.isArray(cycle?.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null;
+  if (!latestRound) return [];
+  const resp = typeof latestRound.response === 'string' ? latestRound.response : '';
+  const summary = typeof latestRound.verification?.summary === 'string' ? latestRound.verification.summary : '';
+  if (!resp && !summary) return [];
+  const repoKey = allowedRepo === undefined ? cycle.repo || '' : allowedRepo || '';
+  const key = `${cycle.id || ''}|${repoKey}|${latestRound.iteration || 0}|${latestRound.finishedAt || ''}|${resp.length}|${summary.length}`;
+  const now = Date.now();
+  const cached = visualArtifactStatusCache.get(key);
+  if (cached && now - cached.ts < VISUAL_ARTIFACT_STATUS_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const value = extractCycleVisualArtifacts(cycle, { tmpReal, allowedRepo });
+  visualArtifactStatusCache.delete(key);
+  visualArtifactStatusCache.set(key, { ts: now, value });
+  while (visualArtifactStatusCache.size > VISUAL_ARTIFACT_STATUS_CACHE_MAX) {
+    const oldest = visualArtifactStatusCache.keys().next().value;
+    if (oldest === undefined) break;
+    visualArtifactStatusCache.delete(oldest);
+  }
+  return value;
 }
 
 export function verifyBridgeAccess(
@@ -1824,6 +2078,8 @@ export async function handleBridgeRequest(
     detectDriveFn,
     bridgeEvents = null,
     getMcpTelemetry = null,
+    getPublicTunnelTelemetry = null,
+    instanceId = null,
     server = null,
   },
 ) {
@@ -1865,6 +2121,24 @@ export async function handleBridgeRequest(
     if (typeof getMcpTelemetry !== 'function') return fallback;
     try {
       const raw = getMcpTelemetry();
+      return raw && typeof raw === 'object' ? { ...fallback, ...raw } : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const readPublicTunnelTelemetry = () => {
+    const publicUrl = String(config?.publicUrl || '').trim();
+    const fallback = {
+      configured: Boolean(publicUrl),
+      publicUrl,
+      healthy: Boolean(publicUrl),
+      lastCheckedAt: null,
+      consecutiveFailures: 0,
+    };
+    if (typeof getPublicTunnelTelemetry !== 'function') return fallback;
+    try {
+      const raw = getPublicTunnelTelemetry();
       return raw && typeof raw === 'object' ? { ...fallback, ...raw } : fallback;
     } catch {
       return fallback;
@@ -1941,6 +2215,7 @@ export async function handleBridgeRequest(
       activeCyclesCount,
       lsConnected: executor.hasConversationService(),
       mcpTelemetry: readMcpTelemetry(),
+      publicTunnel: readPublicTunnelTelemetry(),
       latestEventSeq: bridgeEvents.latestSeq,
     };
 
@@ -1959,7 +2234,8 @@ export async function handleBridgeRequest(
     const isLight =
       searchParams?.get('light') === '1' ||
       String(req.url || '').includes('light=1');
-    const allowedRepos = isLight ? [] : resolveLiveAllowedRepos(config);
+    const liveAllowedRepos = resolveLiveAllowedRepos(config);
+    const allowedRepos = isLight ? [] : liveAllowedRepos;
     const [repos, driveCandidates] = isLight
       ? [[], []]
       : await Promise.all([
@@ -1967,6 +2243,18 @@ export async function handleBridgeRequest(
           getCachedDriveCandidatesAsync({ budgetMs: 150, detectDriveFn }),
         ]);
     const allCycles = store.listCycles(30);
+    const tmpRealForStatus = resolveTmpRealpath();
+    const cycleById = new Map();
+    const artifactsByCycleId = new Map();
+    const getStatusArtifacts = (cycle) => {
+      if (!cycle?.id) return [];
+      if (artifactsByCycleId.has(cycle.id)) return artifactsByCycleId.get(cycle.id);
+      const allowedRepo = resolveAllowedCycleRepoForVisuals(cycle.repo, liveAllowedRepos);
+      const list = getCachedCycleVisualArtifactsForStatus(cycle, tmpRealForStatus, allowedRepo);
+      artifactsByCycleId.set(cycle.id, list);
+      return list;
+    };
+
     const activeCycles = allCycles
       .filter((c) => !TERMINAL_STATUSES.has(c.status))
       .map((c) => {
@@ -1988,13 +2276,19 @@ export async function handleBridgeRequest(
           latestStep: latestRound?.liveSteps?.at(-1) || null,
           verificationPassed: latestRound?.verification?.passed ?? null,
           testsAfterLastEdit: latestRound?.verification?.testsAfterLastEdit ?? null,
+          diffStatShort: summarizeDiffStat(latestRound?.diffStat),
+          durationMs: extractRoundDurationMs(latestRound),
+          combinedTotalTokens: extractRoundCombinedTokens(latestRound),
+          visualArtifacts: getStatusArtifacts(c),
         };
       });
     const seenIds = new Set();
     const merged = [];
     for (const c of allCycles) {
       if (!c?.id || seenIds.has(c.id)) continue;
+      if (isLight && !TERMINAL_STATUSES.has(c.status)) continue;
       seenIds.add(c.id);
+      cycleById.set(c.id, c);
       const latestRound = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
       merged.push({
         id: c.id,
@@ -2010,6 +2304,10 @@ export async function handleBridgeRequest(
         conversationIds: Array.isArray(c.conversationIds) ? c.conversationIds.slice(-6) : [],
         verdict: latestRound?.review?.verdict || null,
         verificationPassed: latestRound?.verification?.passed ?? null,
+        diffStatShort: summarizeDiffStat(latestRound?.diffStat),
+        durationMs: extractRoundDurationMs(latestRound),
+        combinedTotalTokens: extractRoundCombinedTokens(latestRound),
+        visualArtifacts: [],
       });
     }
     const cleanedHistory =
@@ -2036,6 +2334,10 @@ export async function handleBridgeRequest(
         conversationIds: Array.isArray(e.conversationIds) ? e.conversationIds.slice(-6) : [],
         verdict: e.status === 'approved' ? 'approved' : null,
         verificationPassed: e.status === 'approved' ? true : null,
+        diffStatShort: '',
+        durationMs: null,
+        combinedTotalTokens: null,
+        visualArtifacts: [],
       });
     }
     merged.sort((a, b) => {
@@ -2045,6 +2347,10 @@ export async function handleBridgeRequest(
     });
     const recentCycles = isLight ? [] : merged.slice(0, 12);
     const recentTerminalCycles = merged.filter((item) => TERMINAL_STATUSES.has(item.status)).slice(0, 12);
+    for (const item of [...recentCycles, ...recentTerminalCycles]) {
+      const srcCycle = cycleById.get(item.id);
+      if (srcCycle) item.visualArtifacts = getStatusArtifacts(srcCycle);
+    }
 
     const lsConnected = executor.hasConversationService();
     return respond(200, {
@@ -2056,6 +2362,8 @@ export async function handleBridgeRequest(
       server: {
         host: config.host,
         port: config.port,
+        pid: process.pid,
+        instanceId: instanceId || null,
         execBackend: lsConnected ? 'conversation' : 'cli',
         lsConnected,
         activeRuns: executor.activeRuns.size,
@@ -2068,6 +2376,7 @@ export async function handleBridgeRequest(
         remoteUrl: bridgeConfig.antigravityRemoteUrl,
       },
       mcpTelemetry: readMcpTelemetry(),
+      publicTunnel: readPublicTunnelTelemetry(),
       latestEventSeq: bridgeEvents ? bridgeEvents.latestSeq : 0,
       recentEvents: isLight ? [] : bridgeEvents ? bridgeEvents.getRecent(25) : [],
       repos,
@@ -2081,6 +2390,119 @@ export async function handleBridgeRequest(
         effectiveToken: effectiveRemoteToken,
       }),
     });
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/cycle-diff') {
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+    const cycleId = String(queryParams.get('cycleId') ?? queryParams.get('cycle_id') ?? '').trim();
+    if (!cycleId) {
+      return respond(400, { ok: false, code: 'INVALID_CYCLE_ID', message: 'cycleId is required.' });
+    }
+    const cycle = store.getCycle(cycleId, { fresh: true });
+    if (!cycle) {
+      return respond(404, { ok: false, code: 'CYCLE_NOT_FOUND', message: `Cycle not found: ${cycleId}` });
+    }
+    const latestRound = Array.isArray(cycle.rounds) && cycle.rounds.length > 0 ? cycle.rounds[cycle.rounds.length - 1] : null;
+    let gitStatus = String(latestRound?.gitStatus || '');
+    let diffStat = String(latestRound?.diffStat || '');
+    let diffPreview = String(latestRound?.diffPreview || '');
+
+    if (!diffPreview && cycle.repo) {
+      try {
+        const allowedRepo = resolveAllowedRepo(cycle.repo, resolveLiveAllowedRepos(config));
+        const liveSnap = await getGitSnapshot(allowedRepo);
+        if (liveSnap && liveSnap.isGit !== false) {
+          if (!gitStatus && liveSnap.status) gitStatus = redactSecrets(String(liveSnap.status));
+          if (!diffStat && liveSnap.diffStat) diffStat = redactSecrets(String(liveSnap.diffStat));
+          const liveDiff = liveSnap.diff ?? liveSnap.diffPreview ?? '';
+          if (!diffPreview && liveDiff) diffPreview = redactSecrets(String(liveDiff));
+        }
+      } catch {
+        // non-fatal if repo is not allowed or git unavailable
+      }
+    }
+
+    return respond(200, {
+      ok: true,
+      cycleId: cycle.id,
+      title: cycle.title,
+      repoName: cycle.repoName,
+      status: cycle.status,
+      iteration: cycle.iteration,
+      gitStatus,
+      diffStat,
+      diffStatShort: summarizeDiffStat(diffStat),
+      diffPreview,
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/cycle-artifact') {
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+    const cycleId = String(queryParams.get('cycleId') ?? queryParams.get('cycle_id') ?? '').trim();
+    if (!cycleId) {
+      return respond(400, { ok: false, code: 'INVALID_CYCLE_ID', message: 'cycleId is required.' });
+    }
+    const rawIdx = String(queryParams.get('index') ?? '').trim();
+    if (!/^\d+$/.test(rawIdx)) {
+      return respond(400, { ok: false, code: 'INVALID_ARTIFACT_INDEX', message: 'index must be an integer 0..3.' });
+    }
+    const idx = Number.parseInt(rawIdx, 10);
+    if (idx < 0 || idx >= MAX_VISUAL_ARTIFACTS) {
+      return respond(400, { ok: false, code: 'INVALID_ARTIFACT_INDEX', message: 'index must be in range 0..3.' });
+    }
+    const cycle = store.getCycle(cycleId, { fresh: true });
+    if (!cycle) {
+      return respond(404, { ok: false, code: 'CYCLE_NOT_FOUND', message: `Cycle not found: ${cycleId}` });
+    }
+    const allowedRepo = resolveAllowedCycleRepoForVisuals(cycle.repo, resolveLiveAllowedRepos(config));
+    const artifacts = resolveCycleVisualArtifactsInternal(cycle, { allowedRepo });
+    const artifact = artifacts.find((a) => a.index === idx);
+    if (!artifact) {
+      return respond(404, { ok: false, code: 'ARTIFACT_NOT_FOUND', message: `Artifact index ${idx} not found for cycle ${cycleId}.` });
+    }
+    const allowedRoots = getAllowedVisualRoots(cycle, undefined, { allowedRepo });
+    let verifiedPath;
+    let st;
+    try {
+      verifiedPath = fs.realpathSync(artifact.realPath);
+      st = fs.statSync(verifiedPath);
+    } catch {
+      return respond(404, { ok: false, code: 'ARTIFACT_NOT_FOUND', message: 'Artifact file is no longer available.' });
+    }
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_VISUAL_ARTIFACT_BYTES || !allowedRoots.some((root) => isInsideRoot(verifiedPath, root))) {
+      return respond(403, { ok: false, code: 'ARTIFACT_FORBIDDEN', message: 'Artifact path failed confinement or size check.' });
+    }
+
+    res.writeHead(200, {
+      'Content-Type': artifact.mimeType,
+      'Content-Length': String(st.size),
+      'Cache-Control': 'private, max-age=60',
+      'X-Content-Type-Options': 'nosniff',
+      ...access.corsHeaders,
+    });
+    const stream = fs.createReadStream(verifiedPath, { start: 0, end: st.size - 1 });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        respond(500, { ok: false, code: 'ARTIFACT_READ_ERROR', message: 'Failed reading artifact.' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+    return;
   }
 
   if (req.method === 'GET' && pathname === '/bridge/config') {
@@ -2219,6 +2641,8 @@ export async function handleBridgeRequest(
       '/bridge/drive-backup',
       '/bridge/events',
       '/bridge/cycle-control',
+      '/bridge/cycle-diff',
+      '/bridge/cycle-artifact',
     ]);
     if (knownRoutes.has(pathname)) {
       return respond(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed for ${pathname}.` });

@@ -74,6 +74,7 @@ import {
   isQueueWaitStep,
   markRouterClaudeQuotaExhausted,
   nextQuotaFallbackModel,
+  planInstructsRemotePush,
   readBuildQueueSnapshot,
   readTranscriptProgress,
   recoverFullFinalResponse,
@@ -83,9 +84,16 @@ import {
   MAX_JSON_POLL_WAIT_SEC,
   MAX_SSE_POLL_WAIT_SEC,
   SUPPORTED_PROTOCOL_VERSIONS,
+  TOOLS,
   createMcpDispatcher,
+  defaultReviewSummary,
+  normalizeReviewVerdict,
   summarizeCycleForPoll,
 } from '../src/mcp.mjs';
+import {
+  extractCycleVisualArtifacts,
+  summarizeDiffStat,
+} from '../src/browser_bridge.mjs';
 import { DEFAULT_REFRESH_GRACE_MS, OAuth2Server } from '../src/oauth.mjs';
 import {
   MAX_READ_LINES,
@@ -8222,9 +8230,627 @@ test('readLsBridge falls back to live primary ~/.gemini/antigravity/daemon/hub_*
     const aliveDefaultRes = readLsBridge(defaultDataDir, { homeDir: fakeHome });
     assert.equal(aliveDefaultRes?.lsAddress, '127.0.0.1:61234');
     assert.equal(aliveDefaultRes?.csrfToken, 'live_bridge_tok');
+
+    // 6. Default dataDir with PID-less ls-bridge.json pointing at a dead hub_<port>.json falls back to live daemon hub
+    fs.writeFileSync(
+      getLsBridgePath(defaultDataDir),
+      JSON.stringify({
+        lsAddress: '127.0.0.1:55001',
+        csrfToken: 'dead_pidless_tok',
+        projectId: '',
+        updatedAt: '2026-12-25T10:00:00Z',
+      }),
+      'utf8',
+    );
+    const pidlessFallback = readLsBridge(defaultDataDir, { homeDir: fakeHome });
+    assert.equal(pidlessFallback?.lsAddress, '127.0.0.1:64612');
+    assert.equal(pidlessFallback?.csrfToken, 'live_primary_tok');
   } finally {
     if (prevDataDir === undefined) delete process.env.AGY_ORCHESTRATOR_DATA_DIR;
     else process.env.AGY_ORCHESTRATOR_DATA_DIR = prevDataDir;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('publicTunnel telemetry in /bridge/status, bridge_hello, heartbeat, and instanceId+pid in /health and /bridge/status', async () => {
+  const tmp = makeTempDir('orch-tunnel-telemetry-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(repo, { recursive: true });
+  initGitRepo(repo);
+
+  let failTunnel = false;
+  const mockTunnel = http.createServer((req, res) => {
+    if (failTunnel) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'tunnel_down' }));
+      return;
+    }
+    if (req.url === '/.well-known/oauth-authorization-server' || req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockTunnel.listen(0, '127.0.0.1', r));
+  const publicUrl = `http://127.0.0.1:${mockTunnel.address().port}`;
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    publicUrl,
+    selfKeepaliveMs: 50,
+    bridgeHeartbeatMs: 60,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server, instanceId } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. /health exposes instanceId and pid
+    const healthJson = await (await fetch(`${base}/health`)).json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.instanceId, instanceId);
+    assert.equal(healthJson.pid, process.pid);
+
+    // Wait for >= 1 healthy keepalive check
+    await new Promise((r) => setTimeout(r, 120));
+    const statusHealthy = await (
+      await fetch(`${base}/bridge/status`, {
+        headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      })
+    ).json();
+    assert.equal(statusHealthy.server.instanceId, instanceId);
+    assert.equal(statusHealthy.server.pid, process.pid);
+    assert.equal(statusHealthy.publicTunnel.configured, true);
+    assert.equal(statusHealthy.publicTunnel.publicUrl, publicUrl);
+    assert.equal(statusHealthy.publicTunnel.healthy, true);
+    assert.equal(statusHealthy.publicTunnel.consecutiveFailures, 0);
+    assert.ok(statusHealthy.publicTunnel.lastCheckedAt);
+
+    // 2. Simulate Tailscale Funnel outage -> healthy flips false and consecutiveFailures increments
+    failTunnel = true;
+    await new Promise((r) => setTimeout(r, 160));
+    const statusDown = await (
+      await fetch(`${base}/bridge/status`, {
+        headers: { 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      })
+    ).json();
+    assert.equal(statusDown.publicTunnel.configured, true);
+    assert.equal(statusDown.publicTunnel.healthy, false);
+    assert.ok(statusDown.publicTunnel.consecutiveFailures >= 1);
+
+    // 3. bridge_hello and heartbeat SSE frames include publicTunnel telemetry
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${base}/bridge/events?stream=1`, {
+      headers: {
+        Accept: 'text/event-stream',
+        'X-Agy-Bridge-Client': 'agy-tauri-app',
+      },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && (!buf.includes('event: bridge_hello') || !buf.includes('event: heartbeat'))) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+    }
+    sseAbort.abort();
+    await reader.cancel().catch(() => {});
+
+    assert.ok(buf.includes('event: bridge_hello'));
+    assert.ok(buf.includes('event: heartbeat'));
+    assert.ok(buf.includes('"publicTunnel"'));
+    assert.ok(buf.includes('"healthy":false'));
+  } finally {
+    executor.shutdown();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    mockTunnel.closeAllConnections?.();
+    await new Promise((r) => mockTunnel.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('Phase 3: multi-process OrchestratorStore read-merge-write preserves concurrent cycles and respects deletions', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-p3-merge-'));
+  const dataDir = path.join(tmp, 'data');
+  const repoA = path.join(tmp, 'repo-a');
+  const repoB = path.join(tmp, 'repo-b');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+
+  try {
+    const storeA = new OrchestratorStore(dataDir);
+    const storeB = new OrchestratorStore(dataDir);
+
+    // 1. Both stores concurrently create distinct cycles without reloading first
+    const cycA = storeA.createCycle({
+      title: 'Cycle A',
+      repo: repoA,
+      plan: 'Implement A',
+      executorModel: 'gemini-hydrogen-high',
+    });
+    const cycB = storeB.createCycle({
+      title: 'Cycle B',
+      repo: repoB,
+      plan: 'Implement B',
+      executorModel: 'gemini-4-neon-high',
+    });
+
+    // Both cycles must be preserved on disk and in storeB after storeB's write
+    assert.ok(storeB.getCycle(cycA.id), 'storeB must preserve cycA created by storeA');
+    assert.ok(storeB.getCycle(cycB.id), 'storeB must contain its own cycB');
+
+    // 2. Interleaved round updates from both stores
+    storeA.beginRound(cycA.id, { kind: 'implement', prompt: 'run A', model: cycA.executorModel });
+    await new Promise((r) => setTimeout(r, 15));
+    storeB.beginRound(cycB.id, { kind: 'implement', prompt: 'run B', model: cycB.executorModel });
+    storeB.pushLiveStep(cycB.id, 1, 'Reading target files', { forceFlush: true });
+    await new Promise((r) => setTimeout(r, 15));
+    storeA.finishRound(cycA.id, 1, {
+      status: 'completed',
+      response: 'Done A',
+      diffStat: '1 file changed, 10 insertions(+)',
+    });
+
+    // Fresh store & both existing stores see BOTH latest states
+    const freshStore = new OrchestratorStore(dataDir);
+    assert.equal(freshStore.getCycle(cycA.id)?.status, 'awaiting_review');
+    assert.equal(freshStore.getCycle(cycB.id)?.status, 'executing');
+    assert.equal(freshStore.getCycle(cycB.id)?.rounds?.[0]?.totalSteps, 1);
+
+    // Default getCycle(id) (fresh=true) picks up cycB in storeA and cycA's awaiting_review in storeB
+    assert.equal(storeA.getCycle(cycB.id)?.status, 'executing');
+    assert.equal(storeB.getCycle(cycA.id)?.status, 'awaiting_review');
+
+    // 3. storeA approves and cleans cycA; storeB subsequently persists an update to cycB -> cycA must NOT resurrect
+    storeA.recordReview(cycA.id, { verdict: 'approved', summary: 'Approved.' });
+    const pruned = storeA.pruneCompletedCycles({ policy: 'immediate', approvedCycleId: cycA.id });
+    assert.equal(pruned.removed, 1);
+    assert.equal(storeA.getCycle(cycA.id), null);
+
+    // storeB still has cycA in its stale in-memory array before persisting cycB
+    storeB.pushLiveStep(cycB.id, 1, 'Running verification', { forceFlush: true });
+    assert.equal(storeB.getCycle(cycA.id), null, 'cleaned cycA must not be resurrected by storeB persist');
+    assert.equal(storeB.getCycle(cycB.id)?.rounds?.[0]?.totalSteps, 2);
+
+    const verifyDisk = new OrchestratorStore(dataDir);
+    assert.equal(verifyDisk.getCycle(cycA.id), null);
+    assert.equal(verifyDisk.getCycle(cycB.id)?.rounds?.[0]?.totalSteps, 2);
+    assert.ok(verifyDisk.state.cleanedTotal >= 1);
+    assert.ok(verifyDisk.listCleanedHistory(10).some((h) => h.id === cycA.id));
+
+    // 4. Same-millisecond lifecycle progression: reviewed/terminal copy on disk must beat unreviewed inMemory copy even when preferMemoryOnTie=true
+    const sameTs = '2026-12-26T05:00:00.000Z';
+    const memStale = {
+      version: 1,
+      updatedAt: sameTs,
+      cycles: [
+        {
+          id: 'cyc_samems_1',
+          status: 'awaiting_review',
+          createdAt: sameTs,
+          updatedAt: sameTs,
+          rounds: [{ iteration: 1, totalSteps: 3, liveSteps: ['a', 'b', 'c'], finishedAt: sameTs, review: null }],
+        },
+      ],
+      cleanedTotal: 0,
+      cleanedHistory: [],
+    };
+    const diskReviewed = {
+      version: 1,
+      updatedAt: sameTs,
+      cycles: [
+        {
+          id: 'cyc_samems_1',
+          status: 'approved',
+          createdAt: sameTs,
+          updatedAt: sameTs,
+          rounds: [
+            {
+              iteration: 1,
+              totalSteps: 3,
+              liveSteps: ['a', 'b', 'c'],
+              finishedAt: sameTs,
+              review: { verdict: 'approved', summary: 'Approved.', reviewedAt: sameTs },
+            },
+          ],
+        },
+      ],
+      cleanedTotal: 0,
+      cleanedHistory: [],
+    };
+    const mergedSameMs = storeA._mergeStates(memStale, diskReviewed, { preferMemoryOnTie: true });
+    assert.equal(mergedSameMs.cycles[0].status, 'approved');
+    assert.equal(mergedSameMs.cycles[0].rounds[0].review?.verdict, 'approved');
+
+    // 5. Cross-process clearTerminalCycles reloads from disk first so Process B clears terminal cycles written by Process A
+    const cycC = storeA.createCycle({
+      title: 'Cycle C',
+      repo: repoA,
+      plan: 'Implement C',
+      executorModel: 'gemini-hydrogen-high',
+    });
+    storeA.setCycleStatus(cycC.id, 'failed');
+    const cleared = storeB.clearTerminalCycles({ reason: 'manual' });
+    assert.equal(cleared.removed, 1);
+    assert.equal(new OrchestratorStore(dataDir).getCycle(cycC.id), null);
+
+    // 6. Transient Windows EBUSY / torn-read contention during _persist() retries and preserves concurrent disk writes
+    const cycD = storeA.createCycle({
+      title: 'Cycle D',
+      repo: repoA,
+      plan: 'Written concurrently by Process A',
+      executorModel: 'gemini-hydrogen-high',
+    });
+    const origReadFileSync = fs.readFileSync;
+    let transientFailures = 0;
+    fs.readFileSync = function patchedRead(target, ...rest) {
+      if (target === storeB.statePath && transientFailures < 2) {
+        transientFailures += 1;
+        if (transientFailures === 1) {
+          const e = new Error('resource busy');
+          e.code = 'EBUSY';
+          throw e;
+        }
+        return '{truncated json';
+      }
+      return origReadFileSync.call(this, target, ...rest);
+    };
+    try {
+      const cycE = storeB.createCycle({
+        title: 'Cycle E',
+        repo: repoB,
+        plan: 'Written by Process B during transient contention',
+        executorModel: 'gemini-hydrogen-high',
+      });
+      assert.equal(transientFailures, 2);
+      const afterContention = new OrchestratorStore(dataDir);
+      assert.ok(afterContention.getCycle(cycD.id), 'Process A cycle must survive transient EBUSY/torn read during Process B _persist');
+      assert.ok(afterContention.getCycle(cycE.id), 'Process B cycle must also be persisted');
+    } finally {
+      fs.readFileSync = origReadFileSync;
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('Phase 3: compact submit_review optional summary + verdict aliases and sync-aware remote push prompt wrapper', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-p3-mcp-'));
+  const dataDir = path.join(tmp, 'data');
+  const repo = path.join(tmp, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+
+  try {
+    // 1. Schema check: submit_review requires only cycle_id and verdict
+    const submitTool = TOOLS.find((t) => t.name === 'submit_review');
+    assert.ok(submitTool);
+    assert.deepEqual(submitTool.inputSchema.required, ['cycle_id', 'verdict']);
+
+    // Pure alias & default helpers
+    assert.equal(normalizeReviewVerdict('OK'), 'approved');
+    assert.equal(normalizeReviewVerdict('pass'), 'approved');
+    assert.equal(normalizeReviewVerdict('Approve'), 'approved');
+    assert.equal(normalizeReviewVerdict('fix'), 'changes_requested');
+    assert.equal(normalizeReviewVerdict('CHANGES'), 'changes_requested');
+    assert.equal(normalizeReviewVerdict('reject'), 'rejected');
+    assert.equal(normalizeReviewVerdict('constructor'), 'constructor');
+    assert.equal(normalizeReviewVerdict('toString'), 'tostring');
+    assert.equal(defaultReviewSummary('approved'), 'Approved.');
+    assert.equal(defaultReviewSummary('changes_requested'), 'Changes requested.');
+    assert.equal(defaultReviewSummary('rejected'), 'Rejected.');
+
+    const config = loadConfig({
+      allowedRepos: [repo],
+      autoCleanPolicy: 'manual',
+      autoCleanCompleted: false,
+      ignoreConfigFile: true,
+      ignoreLsBridge: true,
+    });
+    const store = new OrchestratorStore(dataDir);
+    const executor = new LoopExecutor({ store, config });
+    const mcp = createMcpDispatcher({ config, store, executor });
+
+    const makeReadyCycle = (title) => {
+      const c = store.createCycle({
+        title,
+        repo,
+        plan: 'Test plan',
+        executorModel: 'gemini-hydrogen-high',
+      });
+      store.beginRound(c.id, { kind: 'implement', prompt: 'p', model: c.executorModel });
+      store.finishRound(c.id, 1, { status: 'completed', response: 'ok' });
+      return c;
+    };
+
+    // Alias "ok" without summary -> approved + "Approved."
+    const c1 = makeReadyCycle('Alias OK');
+    const r1 = await mcp.callTool('submit_review', { cycle_id: c1.id, verdict: 'ok' });
+    assert.notEqual(r1.isError, true);
+    assert.equal(r1.structuredContent.status, 'approved');
+    assert.equal(store.getCycle(c1.id).rounds[0].review.verdict, 'approved');
+    assert.equal(store.getCycle(c1.id).rounds[0].review.summary, 'Approved.');
+
+    // Alias "PASS" with whitespace summary -> approved + "Approved."
+    const c2 = makeReadyCycle('Alias PASS');
+    const r2 = await mcp.callTool('submit_review', { cycle_id: c2.id, verdict: 'PASS', summary: '   ' });
+    assert.notEqual(r2.isError, true);
+    assert.equal(store.getCycle(c2.id).rounds[0].review.summary, 'Approved.');
+
+    // Alias "fix" without summary (auto_fix=false) -> changes_requested + "Changes requested."
+    const c3 = makeReadyCycle('Alias FIX');
+    const r3 = await mcp.callTool('submit_review', {
+      cycle_id: c3.id,
+      verdict: 'fix',
+      feedback: 'Fix edge case',
+      auto_fix: false,
+    });
+    assert.notEqual(r3.isError, true);
+    assert.equal(r3.structuredContent.status, 'changes_requested');
+    assert.equal(store.getCycle(c3.id).rounds[0].review.verdict, 'changes_requested');
+    assert.equal(store.getCycle(c3.id).rounds[0].review.summary, 'Changes requested.');
+
+    // Alias "reject" without summary -> rejected + "Rejected." (status stopped)
+    const c4 = makeReadyCycle('Alias REJECT');
+    const r4 = await mcp.callTool('submit_review', { cycle_id: c4.id, verdict: 'REJECT' });
+    assert.notEqual(r4.isError, true);
+    assert.equal(r4.structuredContent.status, 'stopped');
+    assert.equal(store.getCycle(c4.id).rounds[0].review.verdict, 'rejected');
+    assert.equal(store.getCycle(c4.id).rounds[0].review.summary, 'Rejected.');
+
+    // 2. Sync-aware prompt wrapper omits "Do NOT push to remote." ONLY on explicit remote push plans
+    const normalCycle = {
+      title: 'Add helper',
+      repo,
+      repoName: 'repo',
+      executorModel: 'gemini-hydrogen-high',
+      plan: 'Implement helper and run tests.',
+      acceptanceCriteria: [],
+      rounds: [],
+    };
+    assert.equal(planInstructsRemotePush(normalCycle), false);
+    assert.match(buildImplementPrompt(normalCycle, { enableRepoBrain: false, enablePreFlightPack: false }), /Do NOT push to remote\./);
+
+    const negatedCycle = {
+      ...normalCycle,
+      title: 'Local commit only',
+      plan: 'Commit locally. Do NOT push to remote origin/main.',
+    };
+    assert.equal(planInstructsRemotePush(negatedCycle), false);
+    assert.match(buildImplementPrompt(negatedCycle, { enableRepoBrain: false, enablePreFlightPack: false }), /Do NOT push to remote\./);
+
+    for (const negatedPlan of [
+      'Do NOT commit or push to remote.',
+      'Do NOT run git commit or git push.',
+      'Avoid committing and pushing changes to origin/main.',
+      'Do NOT touch desktop/ui/app.js or push to remote.',
+      'Never modify src/store.mjs or git push to origin/main.',
+    ]) {
+      const cNeg = { ...normalCycle, plan: negatedPlan };
+      assert.equal(planInstructsRemotePush(cNeg), false, `Expected negated plan to keep guardrail: ${negatedPlan}`);
+      assert.match(buildImplementPrompt(cNeg, { enableRepoBrain: false, enablePreFlightPack: false }), /Do NOT push to remote\./);
+    }
+
+    const mixedSentencePush = {
+      ...normalCycle,
+      plan: 'Do not touch desktop/ui. Commit and push changes to origin/main.',
+    };
+    assert.equal(planInstructsRemotePush(mixedSentencePush), true);
+
+    const pushCycle = {
+      ...normalCycle,
+      title: 'Sync and push to origin/main',
+      plan: 'Commit changes and git push origin main.',
+    };
+    assert.equal(planInstructsRemotePush(pushCycle), true);
+    assert.doesNotMatch(
+      buildImplementPrompt(pushCycle, { enableRepoBrain: false, enablePreFlightPack: false }),
+      /Do NOT push to remote\./,
+    );
+    assert.doesNotMatch(
+      buildFixPrompt(pushCycle, { verdict: 'changes_requested', summary: 'Fix', feedback: 'Retry push' }, false, {
+        enableRepoBrain: false,
+        enablePreFlightPack: false,
+      }),
+      /Do NOT push to remote\./,
+    );
+
+    executor.shutdown();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test('Phase 3: /bridge/status enriched metrics, /bridge/cycle-diff, and /bridge/cycle-artifact realpath sandboxing', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-p3-bridge-'));
+  const dataDir = path.join(tmp, 'data');
+  const repo = path.join(tmp, 'repo');
+  fs.mkdirSync(path.join(repo, 'qa'), { recursive: true });
+
+  // Initialize git repo for live diff fallback check
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 'p3@example.com'], { cwd: repo, windowsHide: true });
+  execFileSync('git', ['config', 'user.name', 'Phase3 Test'], { cwd: repo, windowsHide: true });
+  fs.writeFileSync(path.join(repo, 'app.txt'), 'hello\n', 'utf8');
+  execFileSync('git', ['add', 'app.txt'], { cwd: repo, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, windowsHide: true });
+  fs.writeFileSync(path.join(repo, 'app.txt'), 'hello\nworld\n', 'utf8');
+
+  // Create allowed repo PNG + allowed tmpdir WebP
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const webpBytes = Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'latin1');
+  const repoPng = path.join(repo, 'qa', 'capture.png');
+  const tmpWebp = path.join(tmp, 'qa_tmp_shot.webp');
+  fs.writeFileSync(repoPng, pngBytes);
+  fs.writeFileSync(tmpWebp, webpBytes);
+
+  // Existing real PNG strictly OUTSIDE both `repo` and `os.tmpdir()`
+  const outsidePng = path.resolve('extension/icons/icon-128.png');
+  assert.ok(fs.existsSync(outsidePng), 'expected extension/icons/icon-128.png to exist outside repo/tmpdir');
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    ignoreConfigFile: true,
+    ignoreLsBridge: true,
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { 'X-Agy-Bridge-Client': 'agy-tauri-app' };
+
+  try {
+    // Pure diffStat summarizer checks
+    assert.equal(summarizeDiffStat(' a.mjs | 5 +++--\n 11 files changed, 2516 insertions(+), 336 deletions(-)'), '11 files, +2516 / -336');
+    assert.equal(summarizeDiffStat(' 1 file changed, 42 insertions(+)'), '1 file, +42 / -0');
+    assert.equal(summarizeDiffStat(''), '');
+
+    const c = store.createCycle({
+      title: 'Visual QA Bridge Cycle',
+      repo,
+      plan: 'Inspect artifacts and diff',
+      executorModel: 'gemini-4-neon-high',
+    });
+    store.beginRound(c.id, { kind: 'implement', prompt: 'run', model: c.executorModel });
+    const repoPngUrl = `file:///${repoPng.replace(/\\/g, '/')}`;
+    const outsidePngUrl = `file:///${outsidePng.replace(/\\/g, '/')}`;
+    const remoteFileUrl = 'file://10.0.0.1/share/evil.png';
+    const uncPath = '\\\\10.0.0.1\\share\\evil2.png';
+    store.finishRound(c.id, 1, {
+      status: 'completed',
+      response: `Captured [Repo Shot](${repoPngUrl}), tried forbidden [Outside Icon](${outsidePngUrl}), [Remote](${remoteFileUrl}), and [UNC](${uncPath}).`,
+      diffStat: ' app.txt | 1 +\n 1 file changed, 1 insertion(+)',
+      diffPreview: '', // intentionally empty to exercise live getGitSnapshot fallback
+      gitStatus: '',
+      usage: { input_tokens: 1200, output_tokens: 300, cache_read_tokens: 500, combined_total_tokens: 2500 },
+      verification: {
+        profile: 'desktop_ui',
+        enforced: true,
+        passed: true,
+        filesTouched: true,
+        testsRan: true,
+        testsAfterLastEdit: true,
+        agyVisionRan: false,
+        multimodalVisualInspected: true,
+        summary: `Tmp capture saved at ${tmpWebp} and forbidden ${outsidePng}`,
+      },
+    });
+
+    // 1. Pure extractCycleVisualArtifacts admits ONLY repo + tmpdir files (rejecting outsidePng)
+    const extracted = extractCycleVisualArtifacts(store.getCycle(c.id));
+    assert.equal(extracted.length, 2);
+    assert.equal(extracted[0].index, 0);
+    assert.equal(extracted[0].fileName, 'capture.png');
+    assert.equal(extracted[0].label, 'Repo Shot');
+    assert.equal(extracted[1].index, 1);
+    assert.equal(extracted[1].fileName, 'qa_tmp_shot.webp');
+    assert.equal('realPath' in extracted[0], false, 'public artifact metadata must not leak raw paths');
+
+    // 2. /bridge/status exposes diffStatShort, durationMs, combinedTotalTokens, and visualArtifacts
+    const statusJson = await (await fetch(`${base}/bridge/status`, { headers })).json();
+    const active = statusJson.activeCycles.find((x) => x.id === c.id);
+    assert.ok(active);
+    assert.equal(active.diffStatShort, '1 file, +1 / -0');
+    assert.equal(typeof active.durationMs, 'number');
+    assert.equal(active.combinedTotalTokens, 2500);
+    assert.equal(active.visualArtifacts.length, 2);
+    assert.equal(active.visualArtifacts[0].fileName, 'capture.png');
+
+    // 3. GET /bridge/cycle-diff falls back to live getGitSnapshot when diffPreview is empty
+    const diffRes = await fetch(`${base}/bridge/cycle-diff?cycleId=${encodeURIComponent(c.id)}`, { headers });
+    assert.equal(diffRes.status, 200);
+    const diffJson = await diffRes.json();
+    assert.equal(diffJson.ok, true);
+    assert.equal(diffJson.cycleId, c.id);
+    assert.equal(diffJson.diffStatShort, '1 file, +1 / -0');
+    assert.match(diffJson.diffPreview, /\+world/);
+    assert.match(diffJson.gitStatus, /app\.txt/);
+
+    // 4. GET /bridge/cycle-artifact streams allowed repo PNG (index=0) and tmpdir WebP (index=1), rejects index=2 & unauth
+    const art0 = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(c.id)}&index=0`, { headers });
+    assert.equal(art0.status, 200);
+    assert.equal(art0.headers.get('content-type'), 'image/png');
+    assert.equal(art0.headers.get('cache-control'), 'private, max-age=60');
+    const buf0 = Buffer.from(await art0.arrayBuffer());
+    assert.deepEqual(buf0, pngBytes);
+
+    const art1 = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(c.id)}&index=1`, { headers });
+    assert.equal(art1.status, 200);
+    assert.equal(art1.headers.get('content-type'), 'image/webp');
+    const buf1 = Buffer.from(await art1.arrayBuffer());
+    assert.deepEqual(buf1, webpBytes);
+
+    // Outside PNG was rejected -> index 2 must return 404
+    const art2 = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(c.id)}&index=2`, { headers });
+    assert.equal(art2.status, 404);
+
+    // Out-of-range index returns 400
+    const artBad = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(c.id)}&index=9`, { headers });
+    assert.equal(artBad.status, 400);
+
+    // Missing bridge client header returns 403
+    const artUnauth = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(c.id)}&index=0`);
+    assert.equal(artUnauth.status, 403);
+
+    // Revoking a non-tmpdir repo from allowedRepos restricts /bridge/status and /bridge/cycle-artifact to tmpdir-only
+    const externalRepoDir = path.resolve('extension');
+    config.allowedRepos = [repo, externalRepoDir];
+    const cExt = store.createCycle({
+      title: 'Revocable External Repo Cycle',
+      repo: externalRepoDir,
+      plan: 'Inspect external repo artifact',
+      executorModel: 'gemini-4-neon-high',
+    });
+    store.beginRound(cExt.id, { kind: 'implement', prompt: 'run', model: cExt.executorModel });
+    store.finishRound(cExt.id, 1, {
+      status: 'completed',
+      response: `Repo icon [Icon](${outsidePngUrl}) and tmp shot ${tmpWebp}`,
+      diffStat: '',
+      diffPreview: '',
+      gitStatus: '',
+    });
+
+    const allowedExtStatus = await (await fetch(`${base}/bridge/status`, { headers })).json();
+    const allowedExtActive = allowedExtStatus.activeCycles.find((x) => x.id === cExt.id);
+    assert.ok(allowedExtActive);
+    assert.equal(allowedExtActive.visualArtifacts.length, 2);
+    assert.equal(allowedExtActive.visualArtifacts[0].fileName, 'icon-128.png');
+
+    // Now revoke externalRepoDir from allowedRepos
+    config.allowedRepos = [repo];
+    const revokedStatus = await (await fetch(`${base}/bridge/status`, { headers })).json();
+    const revokedActive = revokedStatus.activeCycles.find((x) => x.id === cExt.id);
+    assert.ok(revokedActive);
+    assert.equal(revokedActive.visualArtifacts.length, 1);
+    assert.equal(revokedActive.visualArtifacts[0].fileName, 'qa_tmp_shot.webp');
+
+    const revokedArt0 = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(cExt.id)}&index=0`, { headers });
+    assert.equal(revokedArt0.status, 200);
+    assert.equal(revokedArt0.headers.get('content-type'), 'image/webp');
+    assert.deepEqual(Buffer.from(await revokedArt0.arrayBuffer()), webpBytes);
+
+    const revokedArt1 = await fetch(`${base}/bridge/cycle-artifact?cycleId=${encodeURIComponent(cExt.id)}&index=1`, { headers });
+    assert.equal(revokedArt1.status, 404);
+  } finally {
+    executor.shutdown();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

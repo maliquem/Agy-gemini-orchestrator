@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "child-hotkeys",
+  "description": "Least-privilege capability enabling global keyboard shortcut relay on local loopback and remote Antigravity child WebViews.",
+  "local": false,
+  "webviews": ["agy-*", "toolkit-*", "usage-*"],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/*",
+      "http://localhost:*/*",
+      "https://antigravity.google.com/*"
+    ]
+  },
+  "permissions": [
+    "core:default"
+  ]
+}

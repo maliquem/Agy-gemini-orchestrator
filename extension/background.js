@@ -47,6 +47,7 @@ const swTurnObservation = new Map();
 const keepAlivePorts = new Set();
 const injectedTabOnce = new Set();
 const pinnedAutoDiscardableTabs = new Set();
+const seededSessionChatTabs = new Map(); // chatId -> tabId seeded during current SW session
 const inFlightHealth = new Map();
 const resolvedBridgeBases = new Map();
 let isPollingMonitoredTabs = false;
@@ -798,6 +799,9 @@ function createDefaultRuntime(chatId) {
     lastPipelineErrorCode: '',
     lastPipelineSummary: '',
     pendingNextPhasePrompt: null,
+    baselineSeeded: false,
+    baselineSeededAt: 0,
+    baselineCycleStamps: [],
   };
 }
 
@@ -1322,8 +1326,33 @@ async function applyTabStateToRuntime({
     const nextDisconnect = disconnectSignal?.detected ? disconnectSignal : null;
     const nextSelectorAudit = selectorAudit || prev.selectorAudit;
 
+    const sessionTabMatched =
+      tabId != null
+        ? seededSessionChatTabs.get(chatId) === tabId
+        : seededSessionChatTabs.has(chatId);
+    const tabChanged = Boolean(tabId != null && prev.tabId != null && prev.tabId !== tabId);
+    const shouldSeedBaseline = Boolean(
+      health.bridgeReachable &&
+        health.bridgeStatus &&
+        (!prev.baselineSeeded || !sessionTabMatched || tabChanged),
+    );
+    const nowBaselineMs = Date.now();
+    const nextBaselineSeeded = shouldSeedBaseline ? true : Boolean(prev.baselineSeeded);
+    const nextBaselineSeededAt = shouldSeedBaseline ? nowBaselineMs : Number(prev.baselineSeededAt) || 0;
+    let nextBaselineCycleStamps = Array.isArray(prev.baselineCycleStamps) ? prev.baselineCycleStamps : [];
+    if (shouldSeedBaseline) {
+      const freshStamps = Logic.seedBaselineCycleStamps(health.bridgeStatus, nowBaselineMs);
+      const merged = [...nextBaselineCycleStamps];
+      for (const s of freshStamps) {
+        if (!merged.includes(s)) merged.push(s);
+      }
+      nextBaselineCycleStamps = merged.slice(-40);
+      seededSessionChatTabs.set(chatId, tabId ?? '__no_tab__');
+    }
+
     if (
       existing &&
+      !shouldSeedBaseline &&
       !streamEnded &&
       !isStaleDecisionClass &&
       prev.tabId === tabId &&
@@ -1368,6 +1397,9 @@ async function applyTabStateToRuntime({
       disconnectSignal: nextDisconnect,
       lastStreamEndAt: streamEnded ? Date.now() : prev.lastStreamEndAt,
       trackedCycleId: nextTrackedCycleId,
+      baselineSeeded: nextBaselineSeeded,
+      baselineSeededAt: nextBaselineSeededAt,
+      baselineCycleStamps: nextBaselineCycleStamps,
     };
     runtimes[chatId] = next;
     pruneRuntimes(runtimes, chatId);

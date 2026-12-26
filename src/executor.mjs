@@ -1112,6 +1112,28 @@ function extractMainAnaliseSection(mainResponse) {
   return { section, fixSummary: body || section };
 }
 
+const NEGATED_REMOTE_PUSH_RE =
+  /\b(?:do\s+not|don't|never|not|avoid|without|no)\b(?:[^.;!?\n]|\.(?!\s|$)){0,96}\b(?:git\s+)?push(?:ing)?\b/i;
+const EXPLICIT_REMOTE_PUSH_RE =
+  /(?:^|[\s,;:\-*(`"'])(?:git\s+push\b|push(?:ing)?\s+(?:(?:the|all|local|new|current|release|feature)\s+)?(?:(?:commits?|changes?|branch(?:es)?|tags?|head)\s+)?(?:to|onto)\s+(?:the\s+)?(?:remote\b|origin\b|upstream\b|github\b|gitlab\b|bitbucket\b|main\b|master\b|[a-z0-9._-]+\/[a-z0-9._-]+))/i;
+
+export function planInstructsRemotePush(cycle) {
+  const combined = `${String(cycle?.title || '')}\n${String(cycle?.plan || '')}`;
+  for (const line of combined.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    for (const clause of line.split(/(?:\.(?=\s|$)|[;!?]+)/)) {
+      if (!clause.trim()) continue;
+      const match = EXPLICIT_REMOTE_PUSH_RE.exec(clause);
+      if (!match) continue;
+      const uptoMatch = clause.slice(0, match.index + match[0].length);
+      if (!NEGATED_REMOTE_PUSH_RE.test(uptoMatch)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function buildWorkerReportingInstruction(focus) {
   return `- Machine-to-machine reporting rule (Orchestrator <-> Worker): this session reports directly to Carbon/Orchestrator (NOT directly to the end user), so override interactive user-chat mode and reply strictly in precise technical English listing: (a) all modified/created files, (b) ${focus}, (c) anything not fixed/out-of-scope and items needing a separate follow-up session, plus \`Verification:\` and \`/analise:\` sections so Carbon can audit rigorously and translate into a humanized report for the user.`;
 }
@@ -1142,6 +1164,7 @@ export function buildImplementPrompt(
     `You are executing an implementation plan authored by Carbon (architect/reviewer) in repository "${cycle.repoName}" (${cycle.repo}).\n` +
     `Task: ${cycle.title}\n\n` +
     `Plan:\n`;
+  const allowRemotePush = planInstructsRemotePush(cycle);
   const mid =
     `${criteria}\n\n` +
     `Instructions:\n` +
@@ -1149,7 +1172,7 @@ export function buildImplementPrompt(
     `- Run relevant build/tests to verify your changes.\n` +
     `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
     `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
-    `- Do NOT push to remote.\n` +
+    (allowRemotePush ? '' : `- Do NOT push to remote.\n`) +
     buildWorkerReportingInstruction('what was implemented, exact root causes fixed, and test results');
   const repoBrainPack = enableRepoBrain
     ? buildRepoBrainPromptBlock({
@@ -1219,13 +1242,14 @@ export function buildFixPrompt(
   const header = isResume
     ? `Carbon reviewed your previous round (#${cycle.iteration}) and requested fixes.`
     : `You are continuing task "${cycle.title}" in repository "${cycle.repoName}" (${cycle.repo}). Carbon reviewed round #${cycle.iteration} and requested fixes.`;
+  const allowRemotePush = planInstructsRemotePush(cycle);
   const instructions =
     `\n\nInstructions:\n` +
     `- Fix every confirmed issue above cleanly in "${cycle.repo}".\n` +
     `- Re-run relevant build/tests to verify.\n` +
     `- Never emit an intermediate text-only message while a command is still running (emitting text without a tool call terminates the session immediately); prefer synchronous agy-toolkit_lab/build_and_test or poll command_status until completion.\n` +
     `- Execute autonomously: avoid interactive terminal commands or run_command calls that block waiting for manual UI approval (such as git commit unless explicitly requested); prefer non-interactive MCP tools.\n` +
-    `- Do NOT push to remote.\n` +
+    (allowRemotePush ? '' : `- Do NOT push to remote.\n`) +
     buildWorkerReportingInstruction('exact root causes fixed and verification/test results');
   const rawSummary = review.summary ? clipSection(review.summary, 2_000, 'summary truncated') : '';
   const rawFeedback = review.feedback ? clipSection(review.feedback, 14_000, 'feedback truncated') : '';

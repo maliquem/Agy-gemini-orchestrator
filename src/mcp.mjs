@@ -212,24 +212,25 @@ export const TOOLS = [
   {
     name: 'submit_review',
     description:
-      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues. All outbound summary and feedback fields sent to Antigravity MUST be written 100% in English (never mix Portuguese and English). When verdict="approved" and the user’s plan has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without asking permission to continue.',
+      'Submits Carbon’s review of the latest execution round. Displayed live in AGY Toolkit. If verdict="changes_requested" (or alias "fix"/"changes") and auto_fix=true (default), automatically resumes Neon/Helium to fix the issues. `summary` is optional and defaults cleanly by verdict. All outbound summary and feedback fields sent to Antigravity MUST be written 100% in English (never mix Portuguese and English). When verdict="approved" (or alias "ok"/"pass"/"approve") and the user’s plan has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop in the same turn without asking permission to continue.',
     inputSchema: {
       type: 'object',
       properties: {
         cycle_id: { type: 'string', description: 'Cycle ID being reviewed.' },
         verdict: {
           type: 'string',
-          enum: ['approved', 'changes_requested', 'rejected'],
-          description: 'Carbon review verdict.',
+          enum: ['approved', 'changes_requested', 'rejected', 'ok', 'pass', 'approve', 'fix', 'changes', 'reject'],
+          description:
+            'Carbon review verdict (canonical: "approved", "changes_requested", "rejected"; compact aliases: "ok"/"pass"/"approve" -> "approved", "fix"/"changes" -> "changes_requested", "reject" -> "rejected").',
         },
-        summary: { type: 'string', description: 'Short review summary shown in AGY Toolkit.' },
+        summary: { type: 'string', description: 'Optional short review summary shown in AGY Toolkit (defaults cleanly by verdict).' },
         feedback: { type: 'string', description: 'Detailed required fixes when verdict is changes_requested.' },
         auto_fix: {
           type: 'boolean',
           description: 'Automatically trigger Neon/Helium fix round when changes_requested (default true).',
         },
       },
-      required: ['cycle_id', 'verdict', 'summary'],
+      required: ['cycle_id', 'verdict'],
     },
   },
   {
@@ -315,6 +316,38 @@ function errText(message) {
     isError: true,
     content: [{ type: 'text', text: String(message) }],
   };
+}
+
+const VERDICT_ALIAS_MAP = Object.freeze(
+  Object.assign(Object.create(null), {
+    approved: 'approved',
+    ok: 'approved',
+    pass: 'approved',
+    approve: 'approved',
+    changes_requested: 'changes_requested',
+    fix: 'changes_requested',
+    changes: 'changes_requested',
+    rejected: 'rejected',
+    reject: 'rejected',
+  }),
+);
+
+export function normalizeReviewVerdict(raw) {
+  const key = String(raw || '').trim().toLowerCase();
+  return Object.hasOwn(VERDICT_ALIAS_MAP, key) ? VERDICT_ALIAS_MAP[key] : key;
+}
+
+export function defaultReviewSummary(verdict) {
+  switch (verdict) {
+    case 'approved':
+      return 'Approved.';
+    case 'changes_requested':
+      return 'Changes requested.';
+    case 'rejected':
+      return 'Rejected.';
+    default:
+      return '';
+  }
 }
 
 const APPROVED_CYCLE_NEXT_ACTION =
@@ -714,19 +747,22 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           if (executor.isRunning(cycleId)) {
             return errText('Cannot submit review while an execution round is still running.');
           }
+          const normVerdict = normalizeReviewVerdict(args.verdict);
+          const rawSummary = String(args.summary ?? '').trim();
+          const summary = rawSummary || defaultReviewSummary(normVerdict);
           const updated = store.recordReview(cycleId, {
-            verdict: args.verdict,
-            summary: args.summary,
+            verdict: normVerdict,
+            summary,
             feedback: args.feedback,
           });
-          if (args.verdict === 'changes_requested') {
+          if (normVerdict === 'changes_requested') {
             try {
               recordCycleLessonsInRepoBrain({
                 repo: updated.repo,
                 cycleId,
                 review: {
-                  verdict: args.verdict,
-                  summary: args.summary,
+                  verdict: normVerdict,
+                  summary,
                   feedback: args.feedback,
                 },
                 dataDir: store?.dataDir || null,
@@ -737,7 +773,7 @@ export function createMcpDispatcher({ config, store, executor, readOnly = false 
           }
 
           let fixLaunch = null;
-          if (args.verdict === 'changes_requested' && args.auto_fix !== false) {
+          if (normVerdict === 'changes_requested' && args.auto_fix !== false) {
             const latest = updated.rounds[updated.rounds.length - 1];
             fixLaunch = executor.startFix(cycleId, latest.review);
           }

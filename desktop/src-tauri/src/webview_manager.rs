@@ -114,6 +114,10 @@ pub struct TabEntry {
     #[serde(default)]
     pub mentioned_conversation_ids: Vec<String>,
     pub updated_at: String,
+    #[serde(default)]
+    pub last_active_unix_secs: u64,
+    #[serde(default)]
+    pub plugin_slug: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,6 +236,38 @@ pub fn validate_child_url(raw: &str, allow_file: bool) -> Result<Url, String> {
     }
 }
 
+/// Build a tiny Trusted-Types-safe initialization script injected into child WebViews
+/// (`Gemini`, `AgyHub`, `AgyRemote`, `AgyToolkit`, `UsagePanel`) that relays global desktop
+/// shell hotkeys (`Ctrl/Cmd+K`, `Ctrl/Cmd+\`, `Ctrl/Cmd+Shift+\`) to `child_hotkey_event`.
+pub fn build_child_hotkey_relay_script() -> &'static str {
+    r#"(function () {
+  if (window.__AGY_HOTKEY_RELAY_INSTALLED__) return;
+  window.__AGY_HOTKEY_RELAY_INSTALLED__ = true;
+  window.addEventListener('keydown', function (e) {
+    try {
+      if (!e || e.repeat || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+      var code = String(e.code || '');
+      var key = String(e.key || '');
+      var action = null;
+      if (!e.shiftKey && (code === 'KeyK' || key.toLowerCase() === 'k')) {
+        action = 'command_palette';
+      } else if (!e.shiftKey && (code === 'Backslash' || key === '\\')) {
+        action = 'toggle_split';
+      } else if (e.shiftKey && (code === 'Backslash' || key === '|' || key === '\\')) {
+        action = 'swap_split';
+      }
+      if (!action) return;
+      var internals = window.__TAURI_INTERNALS__;
+      if (!internals || typeof internals.invoke !== 'function') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      Promise.resolve(internals.invoke('child_hotkey_event', { action: action })).catch(function () {});
+    } catch (_err) {}
+  }, true);
+})();"#
+}
+
 /// Build the initialization script injected into every `gemini-*` child WebView.
 /// Wraps `desktop/shared/gemini_dom_bridge.js` with `__AGY_WEBVIEW_LABEL__` and `__AGY_DESKTOP_EMIT__`.
 pub fn build_gemini_init_script(label: &str) -> String {
@@ -329,6 +365,64 @@ pub fn build_hub_csrf_init_script(expected_origin: &str, csrf_token: &str) -> St
   }} catch (_e) {{}}
 }})();"#
     )
+}
+
+/// Build a gentle CSRF + soft-reconnect helper evaluated in the live `agy-hub` WebView after
+/// hot-failover swaps the gateway's upstream backend on the exact same origin.
+pub fn build_hub_failover_sync_script(expected_origin: &str, csrf_token: Option<&str>) -> String {
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into());
+    let token_json = csrf_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|t| serde_json::to_string(t).ok())
+        .unwrap_or_else(|| "null".into());
+    format!(
+        r#"(function () {{
+  try {{
+    if (!window.location || window.location.origin !== {origin_json}) return;
+    var nextTok = {token_json};
+    if (nextTok && window.localStorage) {{
+      window.sessionStorage.setItem('__agy_hub_csrf_seeded', '1');
+      window.localStorage.setItem('agy_session_csrf_token', nextTok);
+      if (window.__APP_CONFIG__) {{
+        window.__APP_CONFIG__.csrfToken = nextTok;
+      }}
+    }}
+    try {{ window.dispatchEvent(new Event('online')); }} catch (_e) {{}}
+    window.setTimeout(function () {{
+      try {{
+        var bodyText = (document.body && document.body.innerText) ? document.body.innerText.toLowerCase() : '';
+        var disconnected = bodyText.indexOf('connection lost') !== -1 || bodyText.indexOf('lost connection') !== -1;
+        if (disconnected) {{
+          var now = Date.now();
+          var last = Number(window.sessionStorage.getItem('__agy_hub_last_heal_reload') || '0');
+          if (now - last > 8000) {{
+            window.sessionStorage.setItem('__agy_hub_last_heal_reload', String(now));
+            window.location.reload();
+          }}
+        }}
+      }} catch (_e) {{}}
+    }}, 900);
+  }} catch (_e) {{}}
+}})();"#
+    )
+}
+
+/// Sync updated CSRF token and trigger a gentle soft-reconnect on a live `agy-hub` WebView after gateway failover.
+pub fn sync_hub_webview_after_failover(
+    app: &AppHandle,
+    label: &str,
+    gateway_url: &str,
+    csrf_token: Option<&str>,
+) -> Result<(), String> {
+    let Some(wv) = app.get_webview(label) else {
+        return Ok(());
+    };
+    let parsed = Url::parse(gateway_url).map_err(|e| format!("Invalid gateway URL: {e}"))?;
+    let expected_origin = parsed.origin().ascii_serialization();
+    let script = build_hub_failover_sync_script(&expected_origin, csrf_token);
+    wv.eval(&script)
+        .map_err(|e| format!("Failed syncing Hub WebView '{label}' after failover: {e}"))
 }
 
 /// Open (or focus if already live) a native child WebView inside window `"main"`.
@@ -468,6 +562,17 @@ pub fn open_or_focus_child_webview_in_bounds(
         builder = builder.additional_browser_args(ANTI_THROTTLE_BROWSER_ARGS);
     }
 
+    if matches!(
+        kind,
+        TabKind::Gemini
+            | TabKind::AgyHub
+            | TabKind::AgyRemote
+            | TabKind::AgyToolkit
+            | TabKind::UsagePanel
+    ) {
+        builder = builder.initialization_script(build_child_hotkey_relay_script());
+    }
+
     if kind == TabKind::Gemini {
         builder = builder.initialization_script(&build_gemini_init_script(label));
     } else if kind == TabKind::AgyHub {
@@ -557,22 +662,85 @@ pub fn close_child_webview(app: &AppHandle, label: &str) {
     }
 }
 
+/// Build a JS actuation script that executes `window.__AGY_GEMINI_BRIDGE__.actuateDecision(...)`
+/// immediately when ready, or polls every 250ms up to `max_wait_ms` until bridge + target DOM exist.
+pub fn build_actuate_decision_script(
+    request: &DecisionActuationRequest,
+    max_wait_ms: u64,
+) -> Result<String, String> {
+    let payload_json =
+        serde_json::to_string(request).map_err(|e| format!("Failed serializing request: {e}"))?;
+    Ok(format!(
+        r#"(function(){{
+  try {{
+    var payload = {payload_json};
+    var maxWait = {max_wait_ms};
+    var start = Date.now();
+    var done = false;
+    function hasTargetDom() {{
+      if (!document || !document.querySelectorAll) return false;
+      if (payload && payload.mode === 'card_option') {{
+        var cards = document.querySelectorAll('clarification-card, ask-question, ask-question-card, question-card, elicitation-card, elicitations-group, structured-question, multiple-choice-card, confirmation-card, tool-confirmation, action-confirmation, mat-radio-button, mat-checkbox, input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"]');
+        for (var c = 0; c < cards.length; c++) {{
+          if (!cards[c].closest || !cards[c].closest('#agy-carbon-bridge-host')) return true;
+        }}
+        return false;
+      }}
+      var sels = ['div.ql-editor[contenteditable="true"]', 'rich-textarea div[contenteditable="true"]', 'div[contenteditable="true"][role="textbox"]', 'textarea[aria-label]', 'div[contenteditable="true"]'];
+      for (var i = 0; i < sels.length; i++) {{
+        var nodes = document.querySelectorAll(sels[i]);
+        for (var j = 0; j < nodes.length; j++) {{
+          if (!nodes[j].closest || !nodes[j].closest('#agy-carbon-bridge-host')) return true;
+        }}
+      }}
+      return false;
+    }}
+    function attempt(forceNow) {{
+      if (done) return true;
+      var b = window.__AGY_GEMINI_BRIDGE__;
+      var ready = Boolean(b && typeof b.actuateDecision === 'function' && hasTargetDom());
+      if (ready || (forceNow && b && typeof b.actuateDecision === 'function')) {{
+        done = true;
+        Promise.resolve(b.actuateDecision(payload)).catch(function(){{}});
+        return true;
+      }}
+      return false;
+    }}
+    if (attempt(maxWait <= 0)) return;
+    var timer = setInterval(function(){{
+      var expired = (Date.now() - start) >= maxWait;
+      if (attempt(expired) || expired) {{
+        clearInterval(timer);
+      }}
+    }}, 250);
+  }} catch(_e) {{}}
+}})();"#
+    ))
+}
+
+/// Dispatch an actuation payload to `window.__AGY_GEMINI_BRIDGE__?.actuateDecision(...)` inside a live Gemini child WebView,
+/// optionally waiting boundedly in JS up to `max_wait_ms` for bridge and composer DOM readiness.
+pub fn eval_actuate_decision_with_wait(
+    app: &AppHandle,
+    label: &str,
+    request: &DecisionActuationRequest,
+    max_wait_ms: u64,
+) -> Result<(), String> {
+    let wv = app
+        .get_webview(label)
+        .ok_or_else(|| format!("Gemini WebView '{label}' is not active (hibernated or closed)."))?;
+    let script = build_actuate_decision_script(request, max_wait_ms)?;
+    wv.eval(&script)
+        .map_err(|e| format!("Failed evaluating decision actuation in '{label}': {e}"))
+}
+
 /// Dispatch an actuation payload to `window.__AGY_GEMINI_BRIDGE__?.actuateDecision(...)` inside a live Gemini child WebView.
 pub fn eval_actuate_decision(
     app: &AppHandle,
     label: &str,
     request: &DecisionActuationRequest,
 ) -> Result<(), String> {
-    let wv = app
-        .get_webview(label)
-        .ok_or_else(|| format!("Gemini WebView '{label}' is not active (hibernated or closed)."))?;
-    let payload_json =
-        serde_json::to_string(request).map_err(|e| format!("Failed serializing request: {e}"))?;
-    let script = format!(
-        "(function(){{ try {{ var b = window.__AGY_GEMINI_BRIDGE__; if (b && typeof b.actuateDecision === 'function') {{ Promise.resolve(b.actuateDecision({payload_json})).catch(function(){{}}); }} }} catch(_e) {{}} }})();"
-    );
-    wv.eval(&script)
-        .map_err(|e| format!("Failed evaluating decision actuation in '{label}': {e}"))
+    eval_actuate_decision_with_wait(app, label, request, 0)
 }
 
 #[cfg(test)]
@@ -657,5 +825,62 @@ mod tests {
         assert_eq!(clamp_split_ratio(0.05), MIN_SPLIT_RATIO);
         assert_eq!(clamp_split_ratio(0.95), MAX_SPLIT_RATIO);
         assert_eq!(clamp_split_ratio(f64::NAN), DEFAULT_SPLIT_RATIO);
+    }
+
+    #[test]
+    fn builds_hub_failover_sync_script_with_origin_token_and_online_event() {
+        let script = build_hub_failover_sync_script("http://127.0.0.1:4400", Some("token_b"));
+        assert!(script.contains("\"http://127.0.0.1:4400\""));
+        assert!(script.contains("\"token_b\""));
+        assert!(script.contains("agy_session_csrf_token"));
+        assert!(script.contains("new Event('online')"));
+        assert!(script.contains("connection lost"));
+    }
+
+    #[test]
+    fn builds_actuate_decision_script_immediate_and_bounded_wait() {
+        let req = DecisionActuationRequest {
+            mode: "composer_prompt".into(),
+            option_indices: vec![],
+            option_labels: vec![],
+            free_text: String::new(),
+            prompt_text: "hello".into(),
+            ensure_mention: true,
+            force: true,
+        };
+        let immediate = build_actuate_decision_script(&req, 0).expect("immediate script");
+        assert!(immediate.contains("var maxWait = 0;"));
+        assert!(immediate.contains("b.actuateDecision(payload)"));
+
+        let waited = build_actuate_decision_script(&req, 6000).expect("waited script");
+        assert!(waited.contains("var maxWait = 6000;"));
+        assert!(waited.contains("setInterval"));
+        assert!(waited.contains("250"));
+    }
+
+    #[test]
+    fn builds_trusted_types_safe_child_hotkey_relay_script() {
+        let script = build_child_hotkey_relay_script();
+        assert!(script.contains("__AGY_HOTKEY_RELAY_INSTALLED__"));
+        assert!(script.contains("window.addEventListener('keydown'"));
+        assert!(script.contains("}, true);"));
+        assert!(script.contains("'command_palette'"));
+        assert!(script.contains("'toggle_split'"));
+        assert!(script.contains("'swap_split'"));
+        assert!(script.contains("Backslash"));
+        assert!(script.contains("e.preventDefault()"));
+        assert!(script.contains("e.stopPropagation()"));
+        assert!(script.contains("child_hotkey_event"));
+        let internals_pos = script.find("window.__TAURI_INTERNALS__").unwrap();
+        let prevent_pos = script.find("e.preventDefault()").unwrap();
+        assert!(
+            internals_pos < prevent_pos,
+            "hotkey relay must check __TAURI_INTERNALS__ before calling preventDefault()"
+        );
+        // Trusted-Types safety: no HTML/eval sinks
+        assert!(!script.contains("innerHTML"));
+        assert!(!script.contains("outerHTML"));
+        assert!(!script.contains("eval("));
+        assert!(!script.contains("new Function"));
     }
 }

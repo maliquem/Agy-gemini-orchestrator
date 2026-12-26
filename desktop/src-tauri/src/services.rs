@@ -1,12 +1,14 @@
 use crate::telemetry::{local_app_data_dir, user_home_dir};
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex, RwLock};
 use url::Url;
 
 const TOOLKIT_HOST_SERVER_SOURCE: &str = include_str!("../../shared/toolkit_host_server.mjs");
@@ -420,6 +422,61 @@ pub fn locate_node_cli() -> PathBuf {
     )
 }
 
+fn locate_tailscale_cli_in(
+    env_override: Option<&Path>,
+    local_app_data: Option<&Path>,
+    path_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(explicit) = env_override {
+        if explicit.is_file() {
+            return Some(explicit.to_path_buf());
+        }
+    }
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "tailscale.exe"
+    } else {
+        "tailscale"
+    };
+    for dir in path_dirs {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let mut deterministic: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        deterministic.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+        deterministic.push(PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"));
+        if let Some(lad) = local_app_data {
+            deterministic.push(lad.join("Tailscale").join("tailscale.exe"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = local_app_data;
+        deterministic.push(PathBuf::from("/usr/local/bin/tailscale"));
+        deterministic.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+        deterministic.push(PathBuf::from("/usr/bin/tailscale"));
+    }
+
+    deterministic.into_iter().find(|p| p.is_file())
+}
+
+/// Deterministically resolve the `tailscale` CLI binary for Funnel auto-recovery.
+pub fn locate_tailscale_cli() -> Option<PathBuf> {
+    let env_override = std::env::var_os("TAILSCALE_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let lad = local_app_data_dir();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    locate_tailscale_cli_in(env_override.as_deref(), lad.as_deref(), &path_dirs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubLaunchTarget {
     pub url: String,
@@ -601,21 +658,28 @@ fn discover_primary_candidates_in(home: &Path) -> Vec<PrimaryHubCandidate> {
                 None
             };
             if let Some(port) = parsed_port.filter(|&p| p > 0) {
-                if let Some(existing) = out.iter_mut().find(|c| c.port == port) {
-                    if existing.csrf_token.is_none() {
-                        existing.csrf_token = csrf;
+                let bridge_pid_dead = pid.is_some_and(|p| !is_pid_alive(p));
+                let daemon_pid_dead = pid.is_none()
+                    && read_hub_discovery_in_dir(&daemon_dir, port)
+                        .and_then(|d| d.pid)
+                        .is_some_and(|p| !is_pid_alive(p));
+                if !bridge_pid_dead && !daemon_pid_dead {
+                    if let Some(existing) = out.iter_mut().find(|c| c.port == port) {
+                        if existing.csrf_token.is_none() {
+                            existing.csrf_token = csrf;
+                        }
+                    } else {
+                        let mtime = std::fs::metadata(&bridge_path)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
+                        out.push(PrimaryHubCandidate {
+                            port,
+                            pid,
+                            csrf_token: csrf,
+                            bootstrap_url: None,
+                            mtime,
+                        });
                     }
-                } else {
-                    let mtime = std::fs::metadata(&bridge_path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    out.push(PrimaryHubCandidate {
-                        port,
-                        pid,
-                        csrf_token: csrf,
-                        bootstrap_url: None,
-                        mtime,
-                    });
                 }
             }
         }
@@ -698,6 +762,21 @@ async fn probe_ls_rpc(client: &reqwest::Client, port: u16, csrf_token: Option<&s
         if resp.status().is_success() {
             return true;
         }
+        let code = resp.status().as_u16();
+        if matches!(code, 400 | 401 | 403 | 415) {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ct.contains("application/json")
+                || ct.contains("application/grpc")
+                || ct.contains("application/connect")
+            {
+                return true;
+            }
+        }
     }
     if let Ok(resp) = client
         .get(format!("http://127.0.0.1:{port}/healthz"))
@@ -709,11 +788,182 @@ async fn probe_ls_rpc(client: &reqwest::Client, port: u16, csrf_token: Option<&s
             return true;
         }
     }
-    is_port_open("127.0.0.1", port).await
+    false
 }
 
-/// Rewrite static Hub HTML served through the Tier-2 loopback proxy so `window.__APP_CONFIG__`
-/// carries `"productName":"antigravity"` and the live primary `csrfToken`.
+/// Upstream topology fronted by the persistent in-process `HubGateway`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveHubBackend {
+    /// Upstream serves both Hub HTML/static assets and Connect/gRPC-Web/WebSocket RPCs
+    /// (Tier 1 external primary Hub HTML daemon or Tier 3 standalone `agy --hub --app_data_dir=antigravity`).
+    FullHub {
+        port: u16,
+        csrf_token: Option<String>,
+        managed_by_us: bool,
+    },
+    /// Upstream `ls_port` serves RPC/WebSocket calls while isolated static UI server `ui_port` serves HTML/assets.
+    SplitLsAndUi {
+        ls_port: u16,
+        ui_port: u16,
+        csrf_token: Option<String>,
+    },
+}
+
+impl ActiveHubBackend {
+    pub fn rpc_port(&self) -> u16 {
+        match self {
+            Self::FullHub { port, .. } => *port,
+            Self::SplitLsAndUi { ls_port, .. } => *ls_port,
+        }
+    }
+
+    pub fn ui_port(&self) -> u16 {
+        match self {
+            Self::FullHub { port, .. } => *port,
+            Self::SplitLsAndUi { ui_port, .. } => *ui_port,
+        }
+    }
+
+    pub fn csrf_token(&self) -> Option<&str> {
+        match self {
+            Self::FullHub { csrf_token, .. } | Self::SplitLsAndUi { csrf_token, .. } => {
+                csrf_token.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+        }
+    }
+
+    pub fn managed_by_us(&self) -> bool {
+        match self {
+            Self::FullHub { managed_by_us, .. } => *managed_by_us,
+            Self::SplitLsAndUi { .. } => false,
+        }
+    }
+
+    pub fn with_csrf_token(self, next_csrf: Option<String>) -> Self {
+        match self {
+            Self::FullHub {
+                port,
+                managed_by_us,
+                ..
+            } => Self::FullHub {
+                port,
+                csrf_token: next_csrf,
+                managed_by_us,
+            },
+            Self::SplitLsAndUi {
+                ls_port, ui_port, ..
+            } => Self::SplitLsAndUi {
+                ls_port,
+                ui_port,
+                csrf_token: next_csrf,
+            },
+        }
+    }
+}
+
+/// Event emitted whenever `HubGateway` hot-swaps its upstream backend after failover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubFailoverEvent {
+    pub gateway_url: String,
+    pub new_csrf_token: Option<String>,
+    pub previous_port: u16,
+    pub new_port: u16,
+    pub managed_by_us: bool,
+}
+
+type HubHealFuture = Pin<Box<dyn Future<Output = Result<ActiveHubBackend, String>> + Send>>;
+type HubHealCallback = Arc<dyn Fn() -> HubHealFuture + Send + Sync>;
+
+/// Persistent local Tokio HTTP/WebSocket gateway bound once for the lifetime of `AGY Desktop`.
+/// Hot-swaps upstream ports and CSRF tokens behind the exact same loopback origin.
+pub struct HubGateway {
+    pub port: u16,
+    pub backend: Arc<RwLock<ActiveHubBackend>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HubGateway {
+    fn start_on_listener(
+        listener: TcpListener,
+        initial_backend: ActiveHubBackend,
+        on_heal: Option<HubHealCallback>,
+    ) -> Result<Self, String> {
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed reading Hub gateway address: {e}"))?
+            .port();
+        let backend = Arc::new(RwLock::new(initial_backend));
+        let backend_task = Arc::clone(&backend);
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(800))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let backend_conn = Arc::clone(&backend_task);
+                let client = http_client.clone();
+                let heal_cb = on_heal.clone();
+                tokio::spawn(async move {
+                    handle_hub_proxy_connection(stream, backend_conn, client, heal_cb).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            port,
+            backend,
+            task,
+        })
+    }
+
+    pub async fn start(
+        preferred_port: u16,
+        initial_backend: ActiveHubBackend,
+        on_heal: Option<HubHealCallback>,
+    ) -> Result<Self, String> {
+        let listener = match TcpListener::bind(("127.0.0.1", preferred_port)).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|e| format!("Failed binding Hub gateway: {e}"))?,
+        };
+        Self::start_on_listener(listener, initial_backend, on_heal)
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub async fn current_backend(&self) -> ActiveHubBackend {
+        self.backend.read().await.clone()
+    }
+
+    pub async fn swap_backend(&self, next: ActiveHubBackend) -> ActiveHubBackend {
+        let mut guard = self.backend.write().await;
+        std::mem::replace(&mut *guard, next)
+    }
+
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+}
+
+async fn is_hub_backend_healthy(backend: &ActiveHubBackend) -> bool {
+    match backend {
+        ActiveHubBackend::FullHub { port, .. } => is_port_open("127.0.0.1", *port).await,
+        ActiveHubBackend::SplitLsAndUi {
+            ls_port, ui_port, ..
+        } => is_port_open("127.0.0.1", *ls_port).await && is_port_open("127.0.0.1", *ui_port).await,
+    }
+}
+
+/// Rewrite Hub HTML served through the persistent local gateway so `window.__APP_CONFIG__`
+/// carries `"productName":"antigravity"` and the active `csrfToken`, plus a Trusted-Types-safe
+/// inline bootstrap sync updating `localStorage['agy_session_csrf_token']` on token rotation.
 pub fn rewrite_hub_html_config(html: &str, csrf_token: Option<&str>) -> String {
     let mut out = html
         .replace(
@@ -726,7 +976,9 @@ pub fn rewrite_hub_html_config(html: &str, csrf_token: Option<&str>) -> String {
         );
 
     if let Some(tok) = csrf_token.map(str::trim).filter(|s| !s.is_empty()) {
-        let tok_json = serde_json::to_string(tok).unwrap_or_else(|_| "\"\"".into());
+        let tok_json = serde_json::to_string(tok)
+            .unwrap_or_else(|_| "\"\"".into())
+            .replace("</", "<\\/");
         if let Some(key_pos) = out.find("\"csrfToken\"") {
             if let Some(colon_rel) = out[key_pos + "\"csrfToken\"".len()..].find(':') {
                 let after_colon = key_pos + "\"csrfToken\"".len() + colon_rel + 1;
@@ -751,12 +1003,45 @@ pub fn rewrite_hub_html_config(html: &str, csrf_token: Option<&str>) -> String {
                         }
                         i += 1;
                     }
+                } else if out[val_start..].starts_with("null") {
+                    let after_null = val_start + 4;
+                    let next_is_ident = out[after_null..]
+                        .bytes()
+                        .next()
+                        .map(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        .unwrap_or(false);
+                    if !next_is_ident {
+                        out.replace_range(val_start..after_null, &tok_json);
+                    }
                 }
             }
         } else if let Some(cfg_pos) = out.find("window.__APP_CONFIG__") {
             if let Some(brace_rel) = out[cfg_pos..].find('{') {
                 let insert_at = cfg_pos + brace_rel + 1;
                 out.insert_str(insert_at, &format!("\"csrfToken\":{tok_json},"));
+            }
+        }
+
+        // Inject Trusted-Types-safe localStorage sync snippet (leading newline prevents trailing // comment hazards;
+        // inherits any CSP nonce on the existing config <script>).
+        if !out.contains("__agySyncTok") {
+            let sync_stmt = format!(
+                "\n;try{{var __agySyncTok={tok_json};if(window.localStorage&&window.localStorage.getItem(\"agy_session_csrf_token\")!==__agySyncTok){{window.localStorage.setItem(\"agy_session_csrf_token\",__agySyncTok);}}}}catch(_e){{}}"
+            );
+            if let Some(cfg_pos) = out.find("window.__APP_CONFIG__") {
+                if let Some(close_rel) = out[cfg_pos..].to_ascii_lowercase().find("</script>") {
+                    let insert_at = cfg_pos + close_rel;
+                    out.insert_str(insert_at, &sync_stmt);
+                } else {
+                    out.push_str(&format!("<script>(function(){{{sync_stmt}}})();</script>"));
+                }
+            } else if let Some(head_close) = out.to_ascii_lowercase().find("</head>") {
+                out.insert_str(
+                    head_close,
+                    &format!("<script>(function(){{{sync_stmt}}})();</script>"),
+                );
+            } else {
+                out.push_str(&format!("<script>(function(){{{sync_stmt}}})();</script>"));
             }
         }
     }
@@ -799,12 +1084,40 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
+async fn connect_rpc_with_failover(
+    backend: &Arc<RwLock<ActiveHubBackend>>,
+    on_heal: &Option<HubHealCallback>,
+) -> Option<(TcpStream, ActiveHubBackend)> {
+    let active = backend.read().await.clone();
+    let addr = format!("127.0.0.1:{}", active.rpc_port());
+    if let Ok(Ok(stream)) =
+        tokio::time::timeout(Duration::from_millis(800), TcpStream::connect(&addr)).await
+    {
+        return Some((stream, active));
+    }
+
+    // Upstream RPC/WS port failed — trigger single-flight heal and retry once only if heal succeeded
+    if let Some(heal_cb) = on_heal {
+        if heal_cb().await.is_ok() {
+            let healed = backend.read().await.clone();
+            let healed_addr = format!("127.0.0.1:{}", healed.rpc_port());
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(&healed_addr))
+                    .await
+            {
+                return Some((stream, healed));
+            }
+        }
+    }
+
+    None
+}
+
 async fn handle_hub_proxy_connection(
     mut client: TcpStream,
-    ls_port: u16,
-    ui_port: u16,
-    csrf_token: Option<String>,
+    backend: Arc<RwLock<ActiveHubBackend>>,
     http_client: reqwest::Client,
+    on_heal: Option<HubHealCallback>,
 ) {
     const MAX_HEAD: usize = 64 * 1024;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
@@ -853,21 +1166,33 @@ async fn handle_hub_proxy_connection(
 
     if is_hub_rpc_or_ws_request(method, path, &headers) {
         let is_ws = is_websocket_upgrade(&headers);
-        let ls_addr = format!("127.0.0.1:{ls_port}");
-        let Ok(mut upstream) = TcpStream::connect(&ls_addr).await else {
+        let Some((mut upstream, active)) = connect_rpc_with_failover(&backend, &on_heal).await
+        else {
             let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return;
         };
 
+        let ls_addr = format!("127.0.0.1:{}", active.rpc_port());
+        let active_csrf = active.csrf_token().map(str::to_string);
+        let overwrite_csrf = active_csrf.is_some();
+
         let mut rebuilt = format!("{method} {path} {version}\r\n");
         let mut has_host = false;
-        let mut has_codeium_csrf = false;
-        let mut has_agy_csrf = false;
         for (k, v) in &headers {
             if !is_ws
                 && (k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("keep-alive"))
+            {
+                continue;
+            }
+            // Strip stale client CSRF headers whenever ActiveHubBackend carries an active token
+            // so hot-failover immediately authenticates in-flight RPC/WS requests against the new backend.
+            if overwrite_csrf
+                && (k.eq_ignore_ascii_case("x-codeium-csrf-token")
+                    || k.eq_ignore_ascii_case("x-antigravity-csrf-token"))
             {
                 continue;
             }
@@ -886,27 +1211,15 @@ async fn handle_hub_proxy_connection(
                     rebuilt.push_str(&format!("{k}: {v}\r\n"));
                 }
             } else {
-                if k.eq_ignore_ascii_case("x-codeium-csrf-token") && !v.is_empty() {
-                    has_codeium_csrf = true;
-                }
-                if k.eq_ignore_ascii_case("x-antigravity-csrf-token") && !v.is_empty() {
-                    has_agy_csrf = true;
-                }
                 rebuilt.push_str(&format!("{k}: {v}\r\n"));
             }
         }
         if !has_host {
             rebuilt.push_str(&format!("Host: {ls_addr}\r\n"));
         }
-        if let Some(ref tok) = csrf_token {
-            if !tok.is_empty() {
-                if !has_codeium_csrf {
-                    rebuilt.push_str(&format!("x-codeium-csrf-token: {tok}\r\n"));
-                }
-                if !has_agy_csrf {
-                    rebuilt.push_str(&format!("x-antigravity-csrf-token: {tok}\r\n"));
-                }
-            }
+        if let Some(ref tok) = active_csrf {
+            rebuilt.push_str(&format!("x-codeium-csrf-token: {tok}\r\n"));
+            rebuilt.push_str(&format!("x-antigravity-csrf-token: {tok}\r\n"));
         }
         if !is_ws {
             rebuilt.push_str("Connection: close\r\n");
@@ -921,27 +1234,55 @@ async fn handle_hub_proxy_connection(
         }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     } else {
-        // Static UI asset branch (GET / HEAD) forwarded to isolated static UI server
+        // Static UI / HTML asset branch (GET / HEAD) forwarded to active UI port with single-flight failover retry
         let req_method = if method.eq_ignore_ascii_case("HEAD") {
             reqwest::Method::HEAD
         } else {
             reqwest::Method::GET
         };
-        let target_url = format!("http://127.0.0.1:{ui_port}{path}");
-        let mut req_builder = http_client
-            .request(req_method.clone(), &target_url)
-            .timeout(Duration::from_secs(10));
-        for (k, v) in &headers {
-            if k.eq_ignore_ascii_case("accept") || k.eq_ignore_ascii_case("range") {
-                req_builder = req_builder.header(k.as_str(), v.as_str());
-            }
-        }
 
-        let Ok(resp) = req_builder.send().await else {
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
-            return;
+        let send_ui_req = |ui_port: u16| {
+            let target_url = format!("http://127.0.0.1:{ui_port}{path}");
+            let mut req_builder = http_client
+                .request(req_method.clone(), &target_url)
+                .timeout(Duration::from_secs(10));
+            for (k, v) in &headers {
+                if k.eq_ignore_ascii_case("accept") || k.eq_ignore_ascii_case("range") {
+                    req_builder = req_builder.header(k.as_str(), v.as_str());
+                }
+            }
+            req_builder.send()
+        };
+
+        let mut active = backend.read().await.clone();
+        let resp = match send_ui_req(active.ui_port()).await {
+            Ok(r) => r,
+            Err(_) => {
+                if let Some(ref heal_cb) = on_heal {
+                    if heal_cb().await.is_ok() {
+                        active = backend.read().await.clone();
+                        match send_ui_req(active.ui_port()).await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                let _ = client
+                                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+                        }
+                    } else {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                } else {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+            }
         };
 
         let status = resp.status();
@@ -964,9 +1305,20 @@ async fn handle_hub_proxy_connection(
             ) {
                 continue;
             }
+            if is_html
+                && matches!(
+                    lower.as_str(),
+                    "cache-control" | "etag" | "last-modified" | "pragma"
+                )
+            {
+                continue;
+            }
             if let Ok(vs) = value.to_str() {
                 resp_headers.push((name.as_str().to_string(), vs.to_string()));
             }
+        }
+        if is_html {
+            resp_headers.push(("Cache-Control".into(), "no-store".into()));
         }
 
         let body_bytes = if req_method == reqwest::Method::HEAD {
@@ -975,7 +1327,7 @@ async fn handle_hub_proxy_connection(
             let raw = resp.bytes().await.unwrap_or_default().to_vec();
             if is_html {
                 let text = String::from_utf8_lossy(&raw);
-                rewrite_hub_html_config(&text, csrf_token.as_deref()).into_bytes()
+                rewrite_hub_html_config(&text, active.csrf_token()).into_bytes()
             } else {
                 raw
             }
@@ -993,43 +1345,6 @@ async fn handle_hub_proxy_connection(
         }
         let _ = client.shutdown().await;
     }
-}
-
-async fn spawn_hub_loopback_proxy(
-    preferred_port: u16,
-    ls_port: u16,
-    ui_port: u16,
-    csrf_token: Option<String>,
-) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
-    let listener = match TcpListener::bind(("127.0.0.1", preferred_port)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(|e| format!("Failed binding Hub loopback proxy: {e}"))?,
-    };
-    let actual_port = listener
-        .local_addr()
-        .map_err(|e| format!("Failed reading Hub proxy address: {e}"))?
-        .port();
-    let http_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let csrf = csrf_token.clone();
-            let client = http_client.clone();
-            tokio::spawn(async move {
-                handle_hub_proxy_connection(stream, ls_port, ui_port, csrf, client).await;
-            });
-        }
-    });
-
-    Ok((actual_port, handle))
 }
 
 async fn allocate_free_loopback_port(preferred: Option<u16>) -> Result<u16, String> {
@@ -1125,6 +1440,40 @@ pub fn locate_orchestrator_cli() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn normalize_loopback_probe_url(base_url: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(base_url.trim()) {
+        if parsed
+            .host_str()
+            .map(|h| h.eq_ignore_ascii_case("localhost"))
+            .unwrap_or(false)
+        {
+            let _ = parsed.set_host(Some("127.0.0.1"));
+            return parsed.as_str().trim_end_matches('/').to_string();
+        }
+    }
+    base_url.trim().trim_end_matches('/').to_string()
+}
+
+async fn is_local_orchestrator_healthy(client: &reqwest::Client, base_url: &str) -> bool {
+    let trimmed = normalize_loopback_probe_url(base_url);
+    let Ok(resp) = client
+        .get(format!("{trimmed}/health"))
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && val.get("service").and_then(|v| v.as_str()) == Some("agy-gemini-orchestrator")
+}
+
 #[derive(Default)]
 struct ManagedProcesses {
     orchestrator: Option<Child>,
@@ -1133,21 +1482,40 @@ struct ManagedProcesses {
     antigravity_hub_csrf: Option<String>,
     hub_static_ui_child: Option<Child>,
     hub_static_ui_port: Option<u16>,
-    hub_proxy_task: Option<tokio::task::JoinHandle<()>>,
-    hub_proxy_port: Option<u16>,
-    hub_proxy_upstream_port: Option<u16>,
+    hub_gateway: Option<HubGateway>,
+    hub_configured_url: Option<String>,
     toolkit_host: Option<Child>,
     toolkit_host_url: Option<String>,
     usage_panel: Option<Child>,
     usage_panel_url: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ServiceManager {
     inner: Arc<Mutex<ManagedProcesses>>,
+    orchestrator_launch_lock: Arc<Mutex<()>>,
     hub_launch_lock: Arc<Mutex<()>>,
+    hub_failover_lock: Arc<Mutex<()>>,
     toolkit_launch_lock: Arc<Mutex<()>>,
     usage_launch_lock: Arc<Mutex<()>>,
+    tunnel_repair_lock: Arc<Mutex<()>>,
+    hub_failover_tx: broadcast::Sender<HubFailoverEvent>,
+}
+
+impl Default for ServiceManager {
+    fn default() -> Self {
+        let (hub_failover_tx, _) = broadcast::channel(16);
+        Self {
+            inner: Arc::new(Mutex::new(ManagedProcesses::default())),
+            orchestrator_launch_lock: Arc::new(Mutex::new(())),
+            hub_launch_lock: Arc::new(Mutex::new(())),
+            hub_failover_lock: Arc::new(Mutex::new(())),
+            toolkit_launch_lock: Arc::new(Mutex::new(())),
+            usage_launch_lock: Arc::new(Mutex::new(())),
+            tunnel_repair_lock: Arc::new(Mutex::new(())),
+            hub_failover_tx,
+        }
+    }
 }
 
 impl ServiceManager {
@@ -1155,15 +1523,25 @@ impl ServiceManager {
         Self::default()
     }
 
-    /// Ensure the local `Agy-gemini-orchestrator` (`node src/cli.mjs serve`) is listening when in Local Mode.
+    pub fn subscribe_hub_failover(&self) -> broadcast::Receiver<HubFailoverEvent> {
+        self.hub_failover_tx.subscribe()
+    }
+
+    /// Ensure the local `Agy-gemini-orchestrator` (`node src/cli.mjs serve`) is healthy via `GET /health` when in Local Mode.
     pub async fn ensure_local_orchestrator(&self, base_url: &str) -> Result<bool, String> {
+        let _single_flight = self.orchestrator_launch_lock.lock().await;
         let Some((host, port, is_loopback)) = parse_host_port(base_url, 4877) else {
             return Err(format!("Invalid orchestrator URL: {base_url}"));
         };
         if !is_loopback {
             return Ok(false);
         }
-        if is_port_open(&host, port).await {
+
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        if is_local_orchestrator_healthy(&http, base_url).await {
             return Ok(false);
         }
 
@@ -1174,6 +1552,11 @@ impl ServiceManager {
             .and_then(Path::parent)
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        let bind_host = if host == "::1" || host == "[::1]" {
+            "::1"
+        } else {
+            "127.0.0.1"
+        };
 
         {
             let mut guard = self.inner.lock().await;
@@ -1187,7 +1570,7 @@ impl ServiceManager {
                 cmd.arg(&cli_path)
                     .arg("serve")
                     .arg("--host")
-                    .arg("127.0.0.1")
+                    .arg(bind_host)
                     .arg("--port")
                     .arg(port.to_string())
                     .current_dir(&work_dir)
@@ -1203,18 +1586,71 @@ impl ServiceManager {
         }
 
         for _ in 0..24 {
-            if is_port_open(&host, port).await {
+            if is_local_orchestrator_healthy(&http, base_url).await {
                 return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Err(format!(
-            "Local orchestrator did not bind {host}:{port} within 6s"
+            "Local orchestrator did not pass GET /health at {base_url} within 6s"
         ))
     }
 
+    /// Re-arm Tailscale Funnel for `http://localhost:<local_port>` with a bounded 10s timeout.
+    pub async fn repair_tailscale_funnel(&self, local_port: u16) -> Result<String, String> {
+        let _single_flight = self.tunnel_repair_lock.lock().await;
+        let tailscale_bin = locate_tailscale_cli().ok_or_else(|| {
+            "CLI 'tailscale' não encontrado (C:\\Program Files\\Tailscale\\tailscale.exe ou PATH)."
+                .to_string()
+        })?;
+        let target = format!("http://localhost:{local_port}");
+        let mut cmd = build_cli_command(&tailscale_bin);
+        cmd.arg("funnel")
+            .arg("--bg")
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+            .await
+            .map_err(|_| {
+                format!(
+                    "Tempo limite (10s) excedido ao executar `tailscale funnel --bg {target}`."
+                )
+            })?
+            .map_err(|e| format!("Falha ao executar `{}`: {e}", tailscale_bin.display()))?;
+
+        let stdout = strip_ansi_codes(&String::from_utf8_lossy(&output.stdout))
+            .trim()
+            .to_string();
+        let stderr = strip_ansi_codes(&String::from_utf8_lossy(&output.stderr))
+            .trim()
+            .to_string();
+        if output.status.success() {
+            if !stdout.is_empty() {
+                Ok(stdout)
+            } else {
+                Ok(format!("Tailscale Funnel reativado para {target}."))
+            }
+        } else {
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("exit {}", output.status)
+            };
+            Err(format!("tailscale funnel falhou: {detail}"))
+        }
+    }
+
     /// Ensure an isolated static-UI `agy --hub` process (WITHOUT `--app_data_dir=antigravity`) is running for Tier-2 proxying.
-    async fn ensure_isolated_static_ui_hub(&self, http: &reqwest::Client) -> Result<u16, String> {
+    async fn ensure_isolated_static_ui_hub(
+        &self,
+        http: &reqwest::Client,
+        exclude_port: Option<u16>,
+    ) -> Result<u16, String> {
         let existing_port = {
             let mut guard = self.inner.lock().await;
             let alive = match guard.hub_static_ui_child.as_mut() {
@@ -1222,7 +1658,7 @@ impl ServiceManager {
                 None => false,
             };
             if alive {
-                guard.hub_static_ui_port
+                guard.hub_static_ui_port.filter(|&p| Some(p) != exclude_port)
             } else {
                 None
             }
@@ -1240,7 +1676,12 @@ impl ServiceManager {
             "CLI 'agy' não encontrado (%LOCALAPPDATA%\\agy\\bin, ~/.gemini/bin ou PATH)."
                 .to_string()
         })?;
-        let ui_port = allocate_free_loopback_port(Some(4419)).await?;
+        let preferred_ui = if exclude_port == Some(4419) {
+            None
+        } else {
+            Some(4419)
+        };
+        let ui_port = allocate_free_loopback_port(preferred_ui).await?;
         let mut cmd = build_cli_command(&agy_bin);
         configure_agy_hub_env(&mut cmd);
         cmd.arg("--hub")
@@ -1281,96 +1722,45 @@ impl ServiceManager {
         ))
     }
 
-    /// 3-Tier Primary Antigravity Hub resolution:
-    /// - Tier 1: Direct Primary Hub UI (live `~/.gemini/antigravity` daemon serving non-CLI HTML).
-    /// - Tier 2: In-process Tokio HTTP + WebSocket loopback proxy to live primary `language_server` + isolated static UI.
-    /// - Tier 3: Standalone `agy --hub --app_data_dir=antigravity` when Desktop IDE is closed.
-    /// Always sets `AGY_TOOLKIT_DISABLE_LS_BRIDGE=1` and isolated `AGY_ORCHESTRATOR_DATA_DIR` on spawned `agy --hub`.
-    pub async fn ensure_antigravity_hub(&self, configured_url: &str) -> Result<HubLaunchTarget, String> {
-        let _single_flight = self.hub_launch_lock.lock().await;
-
-        let Some((host, configured_port, is_loopback)) = parse_host_port(configured_url, 4400)
-        else {
-            return Err(format!("Invalid Antigravity Hub URL: {configured_url}"));
+    /// Resolve the best live upstream backend (Tier 1 -> Tier 2 -> Tier 3), strictly excluding
+    /// `gateway_port` so the persistent `HubGateway` can never proxy back to itself.
+    async fn resolve_hub_backend(
+        &self,
+        configured_url: &str,
+        gateway_port: Option<u16>,
+    ) -> Result<ActiveHubBackend, String> {
+        let Some((host, configured_port, true)) = parse_host_port(configured_url, 4400) else {
+            return Err(format!("Invalid local Antigravity Hub URL: {configured_url}"));
         };
-
-        if !is_loopback {
-            return Ok(HubLaunchTarget {
-                url: configured_url.to_string(),
-                csrf_token: None,
-            });
-        }
 
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(500))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        // Validate cached Hub target first: must still be alive AND NOT serving `"productName":"antigravity-cli"`.
-        let cached = {
-            let guard = self.inner.lock().await;
-            (
-                guard.antigravity_hub_url.clone(),
-                guard.antigravity_hub_csrf.clone(),
-                guard.hub_proxy_port,
-                guard.hub_proxy_upstream_port,
-                guard.hub_static_ui_port,
-            )
-        };
-        if let Some(cached_url) = cached.0 {
-            if let Some((_, cached_port, true)) = parse_host_port(&cached_url, configured_port) {
-                let upstream_ok = match (cached.2, cached.3, cached.4) {
-                    (Some(pp), Some(up), Some(uip)) if pp == cached_port => {
-                        is_port_open("127.0.0.1", up).await && is_port_open("127.0.0.1", uip).await
-                    }
-                    _ => true,
-                };
-                if upstream_ok
-                    && probe_hub_html(&http, cached_port).await == HubHtmlProbe::PrimaryHubHtml
-                {
-                    let fresh_csrf = read_primary_hub_discovery_for_port(cached_port)
-                        .and_then(|d| d.csrf_token)
-                        .or(cached.1);
-                    let mut guard = self.inner.lock().await;
-                    guard.antigravity_hub_csrf = fresh_csrf.clone();
-                    return Ok(HubLaunchTarget {
-                        url: cached_url,
-                        csrf_token: fresh_csrf,
-                    });
-                }
-            }
-            // Invalidate stale cache before re-resolving
-            let mut guard = self.inner.lock().await;
-            guard.antigravity_hub_url = None;
-            guard.antigravity_hub_csrf = None;
-        }
-
         // Discover primary `~/.gemini/antigravity` candidates (daemon/hub_*.json + ls-bridge.json)
-        let primary_candidates = user_home_dir()
+        let primary_candidates: Vec<PrimaryHubCandidate> = user_home_dir()
             .map(|h| discover_primary_candidates_in(&h))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| Some(c.port) != gateway_port)
+            .collect();
 
-        // Tier 1: Direct Primary Hub UI (serving non-CLI HTML directly from the live primary daemon)
+        // Tier 1: Direct Primary Hub UI (live primary daemon serving non-CLI HTML)
         for cand in &primary_candidates {
             if !is_port_open("127.0.0.1", cand.port).await {
                 continue;
             }
             if probe_hub_html(&http, cand.port).await == HubHtmlProbe::PrimaryHubHtml {
-                let url = cand
-                    .bootstrap_url
-                    .clone()
-                    .unwrap_or_else(|| format!("http://127.0.0.1:{}", cand.port));
-                let mut guard = self.inner.lock().await;
-                guard.antigravity_hub_url = Some(url.clone());
-                guard.antigravity_hub_csrf = cand.csrf_token.clone();
-                return Ok(HubLaunchTarget {
-                    url,
+                return Ok(ActiveHubBackend::FullHub {
+                    port: cand.port,
                     csrf_token: cand.csrf_token.clone(),
+                    managed_by_us: false,
                 });
             }
         }
 
-        // Tier 2: Live Primary `language_server` (RPC reachable, no Hub HTML) -> Tokio HTTP+WS Loopback Proxy + isolated static UI
+        // Tier 2: Live Primary `language_server` (RPC reachable, no Hub HTML) -> SplitLsAndUi
         for cand in &primary_candidates {
             if !is_port_open("127.0.0.1", cand.port).await {
                 continue;
@@ -1378,75 +1768,47 @@ impl ServiceManager {
             if !probe_ls_rpc(&http, cand.port, cand.csrf_token.as_deref()).await {
                 continue;
             }
-
-            let ui_port = self.ensure_isolated_static_ui_hub(&http).await?;
-            // Prefer configured_port if free; if occupied by stale antigravity-cli or another service, pick a free loopback port.
-            let desired_proxy_port = if is_port_open("127.0.0.1", configured_port).await {
-                0
-            } else {
-                configured_port
-            };
-            {
-                let mut guard = self.inner.lock().await;
-                if let Some(old_task) = guard.hub_proxy_task.take() {
-                    old_task.abort();
-                }
-            }
-            let (proxy_port, proxy_handle) = spawn_hub_loopback_proxy(
-                desired_proxy_port,
-                cand.port,
+            let ui_port = self
+                .ensure_isolated_static_ui_hub(&http, gateway_port)
+                .await?;
+            return Ok(ActiveHubBackend::SplitLsAndUi {
+                ls_port: cand.port,
                 ui_port,
-                cand.csrf_token.clone(),
-            )
-            .await?;
-            let url = format!("http://127.0.0.1:{proxy_port}");
-            {
-                let mut guard = self.inner.lock().await;
-                guard.hub_proxy_task = Some(proxy_handle);
-                guard.hub_proxy_port = Some(proxy_port);
-                guard.hub_proxy_upstream_port = Some(cand.port);
-                guard.antigravity_hub_url = Some(url.clone());
-                guard.antigravity_hub_csrf = cand.csrf_token.clone();
-            }
-            return Ok(HubLaunchTarget {
-                url,
                 csrf_token: cand.csrf_token.clone(),
             });
         }
 
         // Tier 3: Standalone Primary Store Hub (`agy --hub --hub-port <port> --app_data_dir=antigravity`)
-        let mut target_port = configured_port;
-        if is_port_open(&host, configured_port).await {
-            match probe_hub_html(&http, configured_port).await {
+        let mut target_port = if Some(configured_port) == gateway_port {
+            allocate_free_loopback_port(None).await?
+        } else {
+            configured_port
+        };
+
+        if Some(target_port) != gateway_port && is_port_open(&host, target_port).await {
+            match probe_hub_html(&http, target_port).await {
                 HubHtmlProbe::PrimaryHubHtml => {
-                    let discovery = read_primary_hub_discovery_for_port(configured_port);
-                    let url = discovery
-                        .as_ref()
-                        .and_then(|d| d.bootstrap_url.clone())
-                        .unwrap_or_else(|| format!("http://127.0.0.1:{configured_port}"));
-                    let csrf = discovery.and_then(|d| d.csrf_token);
-                    let mut guard = self.inner.lock().await;
-                    guard.antigravity_hub_url = Some(url.clone());
-                    guard.antigravity_hub_csrf = csrf.clone();
-                    return Ok(HubLaunchTarget {
-                        url,
+                    let csrf = read_primary_hub_discovery_for_port(target_port)
+                        .and_then(|d| d.csrf_token);
+                    return Ok(ActiveHubBackend::FullHub {
+                        port: target_port,
                         csrf_token: csrf,
+                        managed_by_us: false,
                     });
                 }
                 HubHtmlProbe::CliHubHtml => {
-                    // Reclaim port from stale `antigravity-cli` hub if its PID is listed in `~/.gemini/antigravity-cli/daemon/hub_<port>.json`
-                    if let Some(cli_info) = read_cli_hub_discovery_for_port(configured_port) {
+                    if let Some(cli_info) = read_cli_hub_discovery_for_port(target_port) {
                         if let Some(cli_pid) = cli_info.pid {
                             kill_pid_tree(cli_pid);
                             for _ in 0..10 {
-                                if !is_port_open(&host, configured_port).await {
+                                if !is_port_open(&host, target_port).await {
                                     break;
                                 }
                                 tokio::time::sleep(Duration::from_millis(120)).await;
                             }
                         }
                     }
-                    if is_port_open(&host, configured_port).await {
+                    if is_port_open(&host, target_port).await {
                         target_port = allocate_free_loopback_port(None).await?;
                     }
                 }
@@ -1456,6 +1818,16 @@ impl ServiceManager {
             }
         }
 
+        self.spawn_standalone_primary_hub(&host, target_port).await
+    }
+
+    /// Spawn a standalone primary-store Hub daemon (`agy --hub --hub-port <port> --app_data_dir=antigravity`)
+    /// with isolated bridge environment and tight 50ms readiness polling.
+    async fn spawn_standalone_primary_hub(
+        &self,
+        host: &str,
+        target_port: u16,
+    ) -> Result<ActiveHubBackend, String> {
         let Some(agy_bin) = locate_agy_cli() else {
             return Err(
                 "CLI 'agy' não encontrado (%LOCALAPPDATA%\\agy\\bin, ~/.gemini/bin ou PATH)."
@@ -1471,7 +1843,7 @@ impl ServiceManager {
             .arg(target_port.to_string())
             .arg("--app_data_dir=antigravity")
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -1482,32 +1854,15 @@ impl ServiceManager {
         })?;
         let spawned_pid = child.id();
 
-        let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
         let stderr_tail: Arc<Mutex<VecDeque<String>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(12)));
 
-        if let Some(out) = stdout {
-            let tx_out = tx.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(url) = extract_hub_bootstrap_url(&line) {
-                        let _ = tx_out.try_send(url);
-                    }
-                }
-            });
-        }
         let mut stderr_task = stderr.map(|err| {
-            let tx_err = tx.clone();
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(url) = extract_hub_bootstrap_url(&line) {
-                        let _ = tx_err.try_send(url);
-                    }
                     let cleaned = strip_ansi_codes(&line).trim().to_string();
                     if !cleaned.is_empty() {
                         let mut buf = tail.lock().await;
@@ -1519,7 +1874,6 @@ impl ServiceManager {
                 }
             })
         });
-        drop(tx);
 
         {
             let mut guard = self.inner.lock().await;
@@ -1529,51 +1883,22 @@ impl ServiceManager {
             guard.antigravity_hub = Some(child);
         }
 
-        let mut captured_url: Option<String> = None;
         let mut captured_csrf: Option<String> = None;
         let mut port_open_since: Option<tokio::time::Instant> = None;
-        let mut rx_closed = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
 
         while tokio::time::Instant::now() < deadline {
-            if rx_closed {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            } else {
-                match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                    Ok(Some(found)) => {
-                        let is_token_url = found.contains("#t=");
-                        if is_token_url || captured_url.is_none() {
-                            captured_url = Some(found);
-                        }
-                    }
-                    Ok(None) => {
-                        rx_closed = true;
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    Err(_) => {}
-                }
-            }
-
-            if is_port_open(&host, target_port).await {
+            if is_port_open(host, target_port).await {
                 let opened_at = *port_open_since.get_or_insert_with(tokio::time::Instant::now);
                 if let Some(info) = read_primary_hub_discovery_for_port(target_port) {
                     if is_fresh_hub_discovery(&info, spawn_time, spawned_pid) {
                         if let Some(tok) = info.csrf_token {
                             captured_csrf = Some(tok);
                         }
-                        if !captured_url.as_deref().map(|u| u.contains("#t=")).unwrap_or(false) {
-                            if let Some(burl) = info.bootstrap_url {
-                                captured_url = Some(burl);
-                            }
-                        }
                     }
                 }
 
-                let has_token_url = captured_url.as_deref().map(|u| u.contains("#t=")).unwrap_or(false);
-                if has_token_url
-                    || (captured_csrf.is_some() && opened_at.elapsed() >= Duration::from_millis(400))
-                    || opened_at.elapsed() >= Duration::from_secs(2)
-                {
+                if captured_csrf.is_some() || opened_at.elapsed() >= Duration::from_secs(2) {
                     break;
                 }
             } else {
@@ -1591,7 +1916,7 @@ impl ServiceManager {
                     }
                 };
                 if let Some(status) = early_exit {
-                    if !is_port_open(&host, target_port).await {
+                    if !is_port_open(host, target_port).await {
                         if let Some(handle) = stderr_task.take() {
                             let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
                         }
@@ -1607,16 +1932,15 @@ impl ServiceManager {
                     }
                 }
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        if !is_port_open(&host, target_port).await {
+        if !is_port_open(host, target_port).await {
             {
                 let mut guard = self.inner.lock().await;
                 if let Some(mut hung) = guard.antigravity_hub.take() {
                     kill_process_tree(&mut hung);
                 }
-                guard.antigravity_hub_url = None;
-                guard.antigravity_hub_csrf = None;
             }
             if let Some(handle) = stderr_task.take() {
                 let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
@@ -1632,28 +1956,208 @@ impl ServiceManager {
             ));
         }
 
-        if let Some(info) = read_primary_hub_discovery_for_port(target_port) {
-            if is_fresh_hub_discovery(&info, spawn_time, spawned_pid) {
-                if let Some(tok) = info.csrf_token {
-                    captured_csrf = Some(tok);
-                }
-                if !captured_url.as_deref().map(|u| u.contains("#t=")).unwrap_or(false) {
-                    if let Some(burl) = info.bootstrap_url {
-                        captured_url = Some(burl);
+        if captured_csrf.is_none() {
+            if let Some(info) = read_primary_hub_discovery_for_port(target_port) {
+                if is_fresh_hub_discovery(&info, spawn_time, spawned_pid) {
+                    if let Some(tok) = info.csrf_token {
+                        captured_csrf = Some(tok);
                     }
                 }
             }
         }
 
-        let final_url = captured_url.unwrap_or_else(|| format!("http://127.0.0.1:{target_port}"));
+        Ok(ActiveHubBackend::FullHub {
+            port: target_port,
+            csrf_token: captured_csrf,
+            managed_by_us: true,
+        })
+    }
+
+    /// Single-flight self-healing failover for the persistent `HubGateway`.
+    /// Re-discovers a live primary daemon or spawns a standalone `agy --hub --app_data_dir=antigravity`,
+    /// hot-swaps `ActiveHubBackend` on the exact same gateway port, and broadcasts `HubFailoverEvent`.
+    pub async fn heal_antigravity_hub_backend(
+        &self,
+        configured_url: &str,
+    ) -> Result<ActiveHubBackend, String> {
+        let _failover_guard = self.hub_failover_lock.lock().await;
+
+        let (gateway_port, gateway_url, backend_arc, fallback_cfg_url) = {
+            let guard = self.inner.lock().await;
+            let Some(ref gw) = guard.hub_gateway else {
+                return Err("Hub gateway has not been initialized yet.".into());
+            };
+            (
+                gw.port,
+                gw.url(),
+                Arc::clone(&gw.backend),
+                guard
+                    .hub_configured_url
+                    .clone()
+                    .unwrap_or_else(|| configured_url.to_string()),
+            )
+        };
+
+        let current = backend_arc.read().await.clone();
+        if is_hub_backend_healthy(&current).await {
+            return Ok(current);
+        }
+
+        let effective_cfg_url = if configured_url.trim().is_empty() {
+            fallback_cfg_url.as_str()
+        } else {
+            configured_url
+        };
+
+        let next_backend = self
+            .resolve_hub_backend(effective_cfg_url, Some(gateway_port))
+            .await?;
+        let previous_port = current.rpc_port();
+        let new_port = next_backend.rpc_port();
+        let new_csrf = next_backend.csrf_token().map(str::to_string);
+        let managed_by_us = next_backend.managed_by_us();
+
+        {
+            let mut bw = backend_arc.write().await;
+            *bw = next_backend.clone();
+        }
+        let retired_static_ui = {
+            let mut guard = self.inner.lock().await;
+            guard.antigravity_hub_url = Some(gateway_url.clone());
+            guard.antigravity_hub_csrf = new_csrf.clone();
+            if matches!(next_backend, ActiveHubBackend::FullHub { .. }) {
+                guard.hub_static_ui_port = None;
+                guard.hub_static_ui_child.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut old_ui) = retired_static_ui {
+            kill_process_tree(&mut old_ui);
+        }
+
+        let _ = self.hub_failover_tx.send(HubFailoverEvent {
+            gateway_url,
+            new_csrf_token: new_csrf,
+            previous_port,
+            new_port,
+            managed_by_us,
+        });
+
+        Ok(next_backend)
+    }
+
+    /// Fast-path health check invoked by the 2s background Hub Supervisor.
+    /// Returns `Ok(true)` if failover ran and healed the backend, `Ok(false)` if already healthy or no gateway active.
+    pub async fn check_and_heal_hub_if_needed(&self, configured_url: &str) -> Result<bool, String> {
+        let current_opt = {
+            let guard = self.inner.lock().await;
+            guard.hub_gateway.as_ref().map(|gw| Arc::clone(&gw.backend))
+        };
+        let Some(backend_arc) = current_opt else {
+            return Ok(false);
+        };
+        let current = backend_arc.read().await.clone();
+        if is_hub_backend_healthy(&current).await {
+            return Ok(false);
+        }
+        self.heal_antigravity_hub_backend(configured_url).await?;
+        Ok(true)
+    }
+
+    /// Persistent Local Hub Gateway resolution:
+    /// Always routes local `agy-hub` WebViews through a single persistent `HubGateway` port bound once
+    /// for the lifetime of `AGY Desktop`, fronting Tier 1 / Tier 2 / Tier 3 backends seamlessly.
+    pub async fn ensure_antigravity_hub(&self, configured_url: &str) -> Result<HubLaunchTarget, String> {
+        let _single_flight = self.hub_launch_lock.lock().await;
+
+        let Some((_, configured_port, is_loopback)) = parse_host_port(configured_url, 4400) else {
+            return Err(format!("Invalid Antigravity Hub URL: {configured_url}"));
+        };
+
+        if !is_loopback {
+            return Ok(HubLaunchTarget {
+                url: configured_url.to_string(),
+                csrf_token: None,
+            });
+        }
+
+        // Reuse existing persistent HubGateway if already bound
+        let existing_gw = {
+            let mut guard = self.inner.lock().await;
+            guard.hub_configured_url = Some(configured_url.to_string());
+            guard
+                .hub_gateway
+                .as_ref()
+                .map(|gw| (gw.url(), Arc::clone(&gw.backend)))
+        };
+        if let Some((gw_url, backend_arc)) = existing_gw {
+            let current = backend_arc.read().await.clone();
+            if is_hub_backend_healthy(&current).await {
+                let fresh_csrf = read_primary_hub_discovery_for_port(current.rpc_port())
+                    .and_then(|d| d.csrf_token)
+                    .or_else(|| current.csrf_token().map(str::to_string));
+                if fresh_csrf.as_deref() != current.csrf_token() {
+                    let mut bw = backend_arc.write().await;
+                    *bw = bw.clone().with_csrf_token(fresh_csrf.clone());
+                }
+                let mut guard = self.inner.lock().await;
+                guard.antigravity_hub_url = Some(gw_url.clone());
+                guard.antigravity_hub_csrf = fresh_csrf.clone();
+                return Ok(HubLaunchTarget {
+                    url: gw_url,
+                    csrf_token: fresh_csrf,
+                });
+            }
+
+            let healed = self.heal_antigravity_hub_backend(configured_url).await?;
+            return Ok(HubLaunchTarget {
+                url: gw_url,
+                csrf_token: healed.csrf_token().map(str::to_string),
+            });
+        }
+
+        // Bind the persistent gateway listener first so its port is reserved and excluded from upstream resolution.
+        let desired_gateway_port = if is_port_open("127.0.0.1", configured_port).await {
+            0
+        } else {
+            configured_port
+        };
+        let listener = match TcpListener::bind(("127.0.0.1", desired_gateway_port)).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|e| format!("Failed binding persistent Hub gateway: {e}"))?,
+        };
+        let gateway_port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed reading persistent Hub gateway address: {e}"))?
+            .port();
+
+        let initial_backend = self
+            .resolve_hub_backend(configured_url, Some(gateway_port))
+            .await?;
+        let initial_csrf = initial_backend.csrf_token().map(str::to_string);
+
+        let mgr_for_heal = self.clone();
+        let on_heal: HubHealCallback = Arc::new(move || {
+            let mgr = mgr_for_heal.clone();
+            Box::pin(async move { mgr.heal_antigravity_hub_backend("").await })
+        });
+
+        let gateway = HubGateway::start_on_listener(listener, initial_backend, Some(on_heal))?;
+        let gw_url = gateway.url();
         {
             let mut guard = self.inner.lock().await;
-            guard.antigravity_hub_url = Some(final_url.clone());
-            guard.antigravity_hub_csrf = captured_csrf.clone();
+            guard.hub_gateway = Some(gateway);
+            guard.hub_configured_url = Some(configured_url.to_string());
+            guard.antigravity_hub_url = Some(gw_url.clone());
+            guard.antigravity_hub_csrf = initial_csrf.clone();
         }
+
         Ok(HubLaunchTarget {
-            url: final_url,
-            csrf_token: captured_csrf,
+            url: gw_url,
+            csrf_token: initial_csrf,
         })
     }
 
@@ -1884,12 +2388,13 @@ impl ServiceManager {
 
     pub async fn shutdown_all(&self) {
         let mut guard = self.inner.lock().await;
-        if let Some(task) = guard.hub_proxy_task.take() {
-            task.abort();
+        if let Some(gw) = guard.hub_gateway.take() {
+            gw.abort();
         }
-        guard.hub_proxy_port = None;
-        guard.hub_proxy_upstream_port = None;
+        guard.hub_configured_url = None;
         guard.hub_static_ui_port = None;
+        guard.antigravity_hub_url = None;
+        guard.antigravity_hub_csrf = None;
         let children = [
             guard.antigravity_hub.take(),
             guard.hub_static_ui_child.take(),
@@ -2043,6 +2548,13 @@ mod tests {
         let missing_csrf = r#"<script>window.__APP_CONFIG__ = {"productName":"antigravity-cli"};</script>"#;
         let rewritten2 = rewrite_hub_html_config(missing_csrf, Some("tok_abc"));
         assert!(rewritten2.contains("\"csrfToken\":\"tok_abc\""));
+
+        // Handles `"csrfToken": null` and trailing `//` comment before `</script>`
+        let null_and_comment = "<script>window.__APP_CONFIG__ = {\"productName\":\"antigravity-cli\",\"csrfToken\": null}; // end</script>";
+        let rewritten3 = rewrite_hub_html_config(null_and_comment, Some("tok_null"));
+        assert!(rewritten3.contains("\"csrfToken\": \"tok_null\""));
+        assert!(!rewritten3.contains("\"csrfToken\": null"));
+        assert!(rewritten3.contains("\n;try{var __agySyncTok=\"tok_null\""));
     }
 
     #[tokio::test]
@@ -2094,14 +2606,18 @@ mod tests {
             let _ = s.write_all(resp.as_bytes()).await;
         });
 
-        let (proxy_port, proxy_handle) = spawn_hub_loopback_proxy(
+        let gateway = HubGateway::start(
             0,
-            ls_port,
-            ui_port,
-            Some("secret-primary-csrf".to_string()),
+            ActiveHubBackend::SplitLsAndUi {
+                ls_port,
+                ui_port,
+                csrf_token: Some("secret-primary-csrf".to_string()),
+            },
+            None,
         )
         .await
         .unwrap();
+        let proxy_port = gateway.port;
 
         let client = reqwest::Client::new();
         let html_resp = client
@@ -2114,6 +2630,7 @@ mod tests {
         assert!(html_body.contains("\"productName\":\"antigravity\""));
         assert!(!html_body.contains("antigravity-cli"));
         assert!(html_body.contains("\"csrfToken\":\"secret-primary-csrf\""));
+        assert!(html_body.contains("agy_session_csrf_token"));
 
         let rpc_resp = client
             .post(format!(
@@ -2131,7 +2648,7 @@ mod tests {
             .and_then(|v| v.get("conv-1"))
             .is_some());
 
-        proxy_handle.abort();
+        gateway.abort();
         ui_task.abort();
         ls_task.abort();
     }
@@ -2256,6 +2773,317 @@ mod tests {
                 "Live primary Antigravity Hub must expose > 0 real user trajectories (got {count})"
             );
         }
+
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn hub_gateway_hot_failover_overwrites_stale_csrf_and_heals_on_same_port() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Helper mock FullHub server that serves both HTML and Connect-RPC verifying an exact CSRF token
+        async fn spawn_mock_hub(
+            expected_token: &'static str,
+            tag: &'static str,
+        ) -> (u16, tokio::sync::oneshot::Sender<()>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        res = listener.accept() => {
+                            let Ok((mut s, _)) = res else { break };
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                let n = s.read(&mut buf).await.unwrap_or(0);
+                                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                                if req_text.starts_with("GET / ") {
+                                    let body = format!(
+                                        r#"<!doctype html><html><head><script>window.__APP_CONFIG__ = {{"productName":"antigravity-cli","csrfToken":"{expected_token}"}};</script></head><body>{tag}</body></html>"#
+                                    );
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = s.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let lower = req_text.to_ascii_lowercase();
+                                    let expected_hdr = format!("x-codeium-csrf-token: {}", expected_token.to_ascii_lowercase());
+                                    let has_only_expected = lower.contains(&expected_hdr)
+                                        && lower.matches("x-codeium-csrf-token:").count() == 1;
+                                    let (status, body) = if has_only_expected {
+                                        ("200 OK", format!(r#"{{"ok":true,"upstream":"{tag}","token":"{expected_token}"}}"#))
+                                    } else {
+                                        ("403 Forbidden", r#"{"error":"stale csrf"}"#.to_string())
+                                    };
+                                    let resp = format!(
+                                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = s.write_all(resp.as_bytes()).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            (port, stop_tx)
+        }
+
+        let (port_a, stop_a) = spawn_mock_hub("token_a", "hub_a").await;
+        let (port_b, stop_b) = spawn_mock_hub("token_b", "hub_b").await;
+
+        let heal_calls = Arc::new(AtomicUsize::new(0));
+        let backend_holder: Arc<Mutex<Option<Arc<RwLock<ActiveHubBackend>>>>> =
+            Arc::new(Mutex::new(None));
+        let heal_calls_cb = Arc::clone(&heal_calls);
+        let holder_cb = Arc::clone(&backend_holder);
+        let on_heal: HubHealCallback = Arc::new(move || {
+            let calls = Arc::clone(&heal_calls_cb);
+            let holder = Arc::clone(&holder_cb);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let next = ActiveHubBackend::FullHub {
+                    port: port_b,
+                    csrf_token: Some("token_b".to_string()),
+                    managed_by_us: true,
+                };
+                if let Some(arc) = holder.lock().await.as_ref() {
+                    *arc.write().await = next.clone();
+                }
+                Ok(next)
+            })
+        });
+
+        let gateway = HubGateway::start(
+            0,
+            ActiveHubBackend::FullHub {
+                port: port_a,
+                csrf_token: Some("token_a".to_string()),
+                managed_by_us: false,
+            },
+            Some(on_heal),
+        )
+        .await
+        .unwrap();
+        *backend_holder.lock().await = Some(Arc::clone(&gateway.backend));
+        let gw_url = gateway.url();
+
+        let client = reqwest::Client::new();
+
+        // 1) Initial request routes to upstream #1 (`token_a`)
+        let r1 = client
+            .post(format!("{gw_url}/exa.language_server_pb.LanguageServerService/Ping"))
+            .header("x-codeium-csrf-token", "token_a")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 200);
+        let v1: serde_json::Value = r1.json().await.unwrap();
+        assert_eq!(v1["upstream"], "hub_a");
+
+        // 2) Upstream #1 exits mid-session (simulating external Antigravity closing)
+        let _ = stop_a.send(());
+        for _ in 0..20 {
+            if !is_port_open("127.0.0.1", port_a).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!is_port_open("127.0.0.1", port_a).await);
+
+        // 3) Client STILL sends stale `x-codeium-csrf-token: token_a` to the EXACT SAME gateway URL:
+        //    gateway triggers on_heal once, swaps to upstream #2 (`token_b`), overwrites header with `token_b`,
+        //    and returns 200 OK on the first request without 403 or 502!
+        let r2 = client
+            .post(format!("{gw_url}/exa.language_server_pb.LanguageServerService/Ping"))
+            .header("x-codeium-csrf-token", "token_a")
+            .header("x-antigravity-csrf-token", "token_a")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        let v2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(v2["upstream"], "hub_b");
+        assert_eq!(v2["token"], "token_b");
+        assert_eq!(heal_calls.load(Ordering::SeqCst), 1);
+
+        // 4) Subsequent GET / on the exact same gateway port serves rewritten HTML with token_b + localStorage sync
+        let html_resp = client.get(format!("{gw_url}/")).send().await.unwrap();
+        assert_eq!(html_resp.status().as_u16(), 200);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let html_body = html_resp.text().await.unwrap();
+        assert!(html_body.contains("\"productName\":\"antigravity\""));
+        assert!(html_body.contains("\"csrfToken\":\"token_b\""));
+        assert!(html_body.contains("agy_session_csrf_token"));
+        assert!(html_body.contains("hub_b"));
+
+        let _ = stop_b.send(());
+        gateway.abort();
+    }
+
+    #[tokio::test]
+    async fn orchestrator_health_probe_distinguishes_valid_json_from_stale_tcp_socket() {
+        // 1) Stale TCP listener that does not return `/health` JSON ok:true must return false
+        let raw_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let raw_port = raw_listener.local_addr().unwrap().port();
+        let raw_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = raw_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let client = reqwest::Client::new();
+        assert!(
+            !is_local_orchestrator_healthy(&client, &format!("http://127.0.0.1:{raw_port}")).await
+        );
+        raw_task.abort();
+
+        // 2) Valid orchestrator `/health` returning `{"ok":true}` returns true
+        let ok_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = ok_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"ok":true,"service":"agy-gemini-orchestrator","instanceId":"orch_1","pid":42}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        assert!(
+            is_local_orchestrator_healthy(&client, &format!("http://127.0.0.1:{ok_port}")).await
+        );
+        // `localhost` normalizes cleanly to IPv4 `127.0.0.1` without hitting Windows `[::1]` SYN timeout
+        assert_eq!(
+            normalize_loopback_probe_url("http://localhost:4877/"),
+            "http://127.0.0.1:4877"
+        );
+        ok_task.abort();
+
+        // 3) Unrelated service returning `{"ok":true}` without `"service":"agy-gemini-orchestrator"` returns false
+        let other_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let other_port = other_listener.local_addr().unwrap().port();
+        let other_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = other_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"ok":true,"service":"unrelated-app"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        assert!(
+            !is_local_orchestrator_healthy(&client, &format!("http://127.0.0.1:{other_port}")).await
+        );
+        other_task.abort();
+    }
+
+    #[test]
+    fn locates_tailscale_cli_deterministically() {
+        let tmp = std::env::temp_dir().join(format!("agy-ts-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let path_dir = tmp.join("bin");
+        let lad_dir = tmp.join("lad");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(lad_dir.join("Tailscale")).unwrap();
+
+        let bin_name = if cfg!(target_os = "windows") {
+            "tailscale.exe"
+        } else {
+            "tailscale"
+        };
+        let path_bin = path_dir.join(bin_name);
+        std::fs::write(&path_bin, "bin").unwrap();
+
+        let found_path = locate_tailscale_cli_in(None, Some(&lad_dir), &[path_dir.clone()]);
+        assert_eq!(found_path.as_deref(), Some(path_bin.as_path()));
+
+        let env_bin = tmp.join("custom-tailscale.exe");
+        std::fs::write(&env_bin, "bin").unwrap();
+        let found_env = locate_tailscale_cli_in(Some(&env_bin), Some(&lad_dir), &[path_dir]);
+        assert_eq!(found_env.as_deref(), Some(env_bin.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn service_manager_failover_channel_and_dead_ls_bridge_filtering() {
+        // 1) Dead PID in ls-bridge.json is filtered out by discover_primary_candidates_in
+        let tmp = std::env::temp_dir().join(format!("agy-disc-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bridge_path = primary_ls_bridge_path(&tmp);
+        std::fs::create_dir_all(bridge_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bridge_path,
+            r#"{"lsAddress":"127.0.0.1:59991","csrfToken":"dead_tok","pid":9999999}"#,
+        )
+        .unwrap();
+        let cands = discover_primary_candidates_in(&tmp);
+        assert!(
+            cands.is_empty(),
+            "dead-PID ls-bridge.json candidate must be excluded"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 2) ServiceManager subscribe_hub_failover + check_and_heal_hub_if_needed healthy fast-path
+        let mgr = ServiceManager::new();
+        let mut rx = mgr.subscribe_hub_failover();
+        assert_eq!(
+            mgr.check_and_heal_hub_if_needed("http://127.0.0.1:4400")
+                .await
+                .unwrap(),
+            false
+        );
+
+        let live_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        let gw = HubGateway::start(
+            0,
+            ActiveHubBackend::FullHub {
+                port: live_port,
+                csrf_token: Some("tok_live".into()),
+                managed_by_us: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let mut guard = mgr.inner.lock().await;
+            guard.hub_gateway = Some(gw);
+        }
+        // Healthy backend returns Ok(false) without healing or broadcasting
+        assert_eq!(
+            mgr.check_and_heal_hub_if_needed("http://127.0.0.1:4400")
+                .await
+                .unwrap(),
+            false
+        );
+        assert!(rx.try_recv().is_err());
 
         mgr.shutdown_all().await;
     }

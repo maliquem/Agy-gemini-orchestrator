@@ -150,6 +150,8 @@ export class OrchestratorStore {
     this.cyclesDir = path.join(this.dataDir, 'cycles');
     this._stateMtimeMs = 0;
     this._stateSize = -1;
+    this._stateIno = 0;
+    this._deletedCycles = new Map();
     this._lastStepFlushAt = 0;
     this._eventListeners = new Set();
     if (typeof onEvent === 'function') {
@@ -244,6 +246,7 @@ export class OrchestratorStore {
         if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
           this._stateMtimeMs = st.mtimeMs;
           this._stateSize = st.size;
+          this._stateIno = st.ino || 0;
           return this._normalizeState(raw);
         }
       }
@@ -259,20 +262,245 @@ export class OrchestratorStore {
     };
   }
 
-  reloadIfChanged() {
-    try {
-      if (!fs.existsSync(this.statePath)) return;
-      const st = fs.statSync(this.statePath);
-      if (st.mtimeMs === this._stateMtimeMs && st.size === this._stateSize) return;
-      const raw = JSON.parse(stripBom(fs.readFileSync(this.statePath, 'utf8')));
-      if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
-        this.state = this._normalizeState(raw);
-        this._stateMtimeMs = st.mtimeMs;
-        this._stateSize = st.size;
-      }
-    } catch {
-      // keep current in-memory state on transient read failure
+  _markCycleDeleted(cycleId, deletedAtMs = Date.now()) {
+    const id = String(cycleId || '').trim();
+    if (!id) return;
+    const ts = Number.isFinite(deletedAtMs) ? deletedAtMs : Date.now();
+    const prev = this._deletedCycles.get(id) || 0;
+    this._deletedCycles.delete(id);
+    this._deletedCycles.set(id, Math.max(prev, ts));
+    while (this._deletedCycles.size > 200) {
+      const oldestKey = this._deletedCycles.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._deletedCycles.delete(oldestKey);
     }
+  }
+
+  _cycleFreshness(cycle) {
+    const updatedMs = Date.parse(cycle?.updatedAt || cycle?.createdAt || '') || 0;
+    const rounds = Array.isArray(cycle?.rounds) ? cycle.rounds : [];
+    const roundsLen = rounds.length;
+    const latestRound = roundsLen > 0 ? rounds[roundsLen - 1] : null;
+    const latestRoundTotalSteps = latestRound
+      ? Math.max(
+          Array.isArray(latestRound.liveSteps) ? latestRound.liveSteps.length : 0,
+          Number(latestRound.totalSteps) || 0,
+        )
+      : 0;
+    const roundPhase = latestRound?.review ? 2 : latestRound?.finishedAt ? 1 : 0;
+    const terminalRank = TERMINAL_STATUSES.has(cycle?.status) ? 1 : 0;
+    return [updatedMs, roundsLen, latestRoundTotalSteps, roundPhase, terminalRank];
+  }
+
+  _compareCycleFreshness(a, b) {
+    const fa = this._cycleFreshness(a);
+    const fb = this._cycleFreshness(b);
+    for (let i = 0; i < fa.length; i++) {
+      if (fa[i] !== fb[i]) return fa[i] - fb[i];
+    }
+    return 0;
+  }
+
+  _mergeStates(inMemory, onDisk, { preferMemoryOnTie = true, maxCycles = MAX_CYCLES } = {}) {
+    const memCycles = Array.isArray(inMemory?.cycles) ? inMemory.cycles : [];
+    const diskCycles = Array.isArray(onDisk?.cycles) ? onDisk.cycles : [];
+    const memHistory = Array.isArray(inMemory?.cleanedHistory) ? inMemory.cleanedHistory : [];
+    const diskHistory = Array.isArray(onDisk?.cleanedHistory) ? onDisk.cleanedHistory : [];
+
+    const memMap = new Map();
+    const memOrder = new Map();
+    memCycles.forEach((c, idx) => {
+      if (c && typeof c === 'object' && c.id && !memMap.has(c.id)) {
+        memMap.set(c.id, c);
+        memOrder.set(c.id, idx);
+      }
+    });
+
+    const diskMap = new Map();
+    const diskOrder = new Map();
+    diskCycles.forEach((c, idx) => {
+      if (c && typeof c === 'object' && c.id && !diskMap.has(c.id)) {
+        diskMap.set(c.id, c);
+        diskOrder.set(c.id, idx);
+      }
+    });
+
+    const memCleanedTs = new Map();
+    for (const e of memHistory) {
+      if (!e || typeof e !== 'object' || !e.id) continue;
+      const ts = Date.parse(e.cleanedAt || e.completedAt || '') || 0;
+      const prev = memCleanedTs.get(e.id);
+      if (prev === undefined || ts > prev) memCleanedTs.set(e.id, ts);
+    }
+
+    const diskCleanedTs = new Map();
+    for (const e of diskHistory) {
+      if (!e || typeof e !== 'object' || !e.id) continue;
+      const ts = Date.parse(e.cleanedAt || e.completedAt || '') || 0;
+      const prev = diskCleanedTs.get(e.id);
+      if (prev === undefined || ts > prev) diskCleanedTs.set(e.id, ts);
+    }
+
+    const mergedById = new Map();
+    const allIds = new Set([...memMap.keys(), ...diskMap.keys()]);
+
+    for (const id of allIds) {
+      const memCycle = memMap.get(id) || null;
+      const diskCycle = diskMap.get(id) || null;
+
+      let effectiveMem = memCycle;
+      let effectiveDisk = diskCycle;
+
+      if (effectiveDisk && this._deletedCycles.has(id)) {
+        const delTs = this._deletedCycles.get(id);
+        const diskTs = Date.parse(effectiveDisk.updatedAt || effectiveDisk.createdAt || '') || 0;
+        if (diskTs <= delTs) {
+          effectiveDisk = null;
+        } else {
+          this._deletedCycles.delete(id);
+        }
+      }
+
+      if (effectiveDisk && !effectiveMem && memCleanedTs.has(id)) {
+        const diskTs = Date.parse(effectiveDisk.updatedAt || effectiveDisk.createdAt || '') || 0;
+        if (diskTs <= memCleanedTs.get(id)) {
+          effectiveDisk = null;
+        }
+      }
+
+      if (effectiveMem && !effectiveDisk && diskCleanedTs.has(id)) {
+        const memTs = Date.parse(effectiveMem.updatedAt || effectiveMem.createdAt || '') || 0;
+        if (memTs <= diskCleanedTs.get(id)) {
+          effectiveMem = null;
+        }
+      }
+
+      if (effectiveMem && effectiveDisk) {
+        const cmp = this._compareCycleFreshness(effectiveMem, effectiveDisk);
+        if (cmp > 0) mergedById.set(id, effectiveMem);
+        else if (cmp < 0) mergedById.set(id, effectiveDisk);
+        else mergedById.set(id, preferMemoryOnTie ? effectiveMem : effectiveDisk);
+      } else if (effectiveMem) {
+        mergedById.set(id, effectiveMem);
+      } else if (effectiveDisk) {
+        mergedById.set(id, effectiveDisk);
+      }
+    }
+
+    const primaryOrder = preferMemoryOnTie ? memOrder : diskOrder;
+    const secondaryOrder = preferMemoryOnTie ? diskOrder : memOrder;
+
+    const mergedCycles = [...mergedById.values()].sort((a, b) => {
+      const ca = Date.parse(a.createdAt || a.updatedAt || '') || 0;
+      const cb = Date.parse(b.createdAt || b.updatedAt || '') || 0;
+      if (cb !== ca) return cb - ca;
+      const ua = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      const ub = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      if (ub !== ua) return ub - ua;
+      const pa = primaryOrder.has(a.id) ? primaryOrder.get(a.id) : Number.MAX_SAFE_INTEGER;
+      const pb = primaryOrder.has(b.id) ? primaryOrder.get(b.id) : Number.MAX_SAFE_INTEGER;
+      if (pa !== pb) return pa - pb;
+      const sa = secondaryOrder.has(a.id) ? secondaryOrder.get(a.id) : Number.MAX_SAFE_INTEGER;
+      const sb = secondaryOrder.has(b.id) ? secondaryOrder.get(b.id) : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    const cappedCycles = Number.isFinite(maxCycles) ? mergedCycles.slice(0, maxCycles) : mergedCycles;
+
+    const historyById = new Map();
+    const upsertHistory = (entry) => {
+      if (!entry || typeof entry !== 'object' || !entry.id) return;
+      const existing = historyById.get(entry.id);
+      if (!existing) {
+        historyById.set(entry.id, { ...entry });
+        return;
+      }
+      const existingTs = Date.parse(existing.cleanedAt || existing.completedAt || '') || 0;
+      const nextTs = Date.parse(entry.cleanedAt || entry.completedAt || '') || 0;
+      const winner = nextTs > existingTs ? { ...entry } : { ...existing };
+      if (existing.ideConversationsDeleted || entry.ideConversationsDeleted) {
+        winner.ideConversationsDeleted = true;
+        const maxDel = Math.max(Number(existing.deletedCount) || 0, Number(entry.deletedCount) || 0);
+        if (maxDel > 0) winner.deletedCount = maxDel;
+      }
+      historyById.set(entry.id, winner);
+    };
+    for (const e of preferMemoryOnTie ? diskHistory : memHistory) upsertHistory(e);
+    for (const e of preferMemoryOnTie ? memHistory : diskHistory) upsertHistory(e);
+
+    const mergedCleanedHistory = [...historyById.values()]
+      .sort((a, b) => {
+        const ta = Date.parse(a.cleanedAt || a.completedAt || '') || 0;
+        const tb = Date.parse(b.cleanedAt || b.completedAt || '') || 0;
+        if (tb !== ta) return tb - ta;
+        const ca = Date.parse(a.completedAt || a.cleanedAt || '') || 0;
+        const cb = Date.parse(b.completedAt || b.cleanedAt || '') || 0;
+        return cb - ca;
+      })
+      .slice(0, MAX_CLEANED_HISTORY);
+
+    const memTotal = Number(inMemory?.cleanedTotal) || 0;
+    const diskTotal = Number(onDisk?.cleanedTotal) || 0;
+    const cleanedTotal = Math.max(memTotal, diskTotal, mergedCleanedHistory.length);
+
+    const memUpdatedMs = Date.parse(inMemory?.updatedAt || '') || 0;
+    const diskUpdatedMs = Date.parse(onDisk?.updatedAt || '') || 0;
+    const updatedAt =
+      diskUpdatedMs > memUpdatedMs
+        ? onDisk.updatedAt
+        : inMemory?.updatedAt || onDisk?.updatedAt || new Date().toISOString();
+
+    return this._normalizeState({
+      version: Number(inMemory?.version || onDisk?.version) || 1,
+      updatedAt,
+      cycles: cappedCycles,
+      cleanedTotal,
+      cleanedHistory: mergedCleanedHistory,
+    });
+  }
+
+  _mergeFromDiskIfChanged({ preferMemoryOnTie = false, maxCycles = MAX_CYCLES, retries = 0 } = {}) {
+    const maxAttempts = Math.max(1, (Number(retries) || 0) + 1);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        if (!fs.existsSync(this.statePath)) return false;
+        const st = fs.statSync(this.statePath);
+        const changed =
+          st.mtimeMs !== this._stateMtimeMs ||
+          st.size !== this._stateSize ||
+          (Boolean(st.ino) && st.ino !== this._stateIno);
+        if (!changed) return false;
+        const raw = JSON.parse(stripBom(fs.readFileSync(this.statePath, 'utf8')));
+        if (raw && typeof raw === 'object' && Array.isArray(raw.cycles)) {
+          const onDisk = this._normalizeState(raw);
+          this.state = this._mergeStates(this.state, onDisk, { preferMemoryOnTie, maxCycles });
+          this._stateMtimeMs = st.mtimeMs;
+          this._stateSize = st.size;
+          this._stateIno = st.ino || 0;
+          return true;
+        }
+        return false;
+      } catch (err) {
+        const code = err?.code || '';
+        const retryable =
+          err instanceof SyntaxError ||
+          code === 'EBUSY' ||
+          code === 'EPERM' ||
+          code === 'EACCES' ||
+          code === 'ENOENT';
+        if (retryable && attempt + 1 < maxAttempts) {
+          continue;
+        }
+        // keep current in-memory state on persistent read failure
+        return false;
+      }
+    }
+    return false;
+  }
+
+  reloadIfChanged() {
+    this._mergeFromDiskIfChanged({ preferMemoryOnTie: false, maxCycles: MAX_CYCLES, retries: 1 });
   }
 
   _removeCycleArtifacts(cycleId) {
@@ -292,11 +520,14 @@ export class OrchestratorStore {
   }
 
   _persist() {
+    this._mergeFromDiskIfChanged({ preferMemoryOnTie: true, maxCycles: Infinity, retries: 3 });
     this.state.updatedAt = new Date().toISOString();
     if (this.state.cycles.length > MAX_CYCLES) {
       const removed = this.state.cycles.slice(MAX_CYCLES);
       this.state.cycles = this.state.cycles.slice(0, MAX_CYCLES);
+      const nowMs = Date.now();
       for (const old of removed) {
+        this._markCycleDeleted(old.id, Math.max(nowMs, Date.parse(old.updatedAt || old.createdAt || '') || 0));
         this._removeCycleArtifacts(old.id);
       }
     }
@@ -305,6 +536,7 @@ export class OrchestratorStore {
       const st = fs.statSync(this.statePath);
       this._stateMtimeMs = st.mtimeMs;
       this._stateSize = st.size;
+      this._stateIno = st.ino || 0;
     } catch {
       // ignore
     }
@@ -344,9 +576,14 @@ export class OrchestratorStore {
     });
   }
 
-  getCycle(cycleId, { fresh = false } = {}) {
+  getCycle(cycleId, { fresh = true } = {}) {
     if (fresh) this.reloadIfChanged();
-    return this.state.cycles.find((c) => c.id === cycleId) || null;
+    let found = this.state.cycles.find((c) => c.id === cycleId) || null;
+    if (!found && !fresh) {
+      this.reloadIfChanged();
+      found = this.state.cycles.find((c) => c.id === cycleId) || null;
+    }
+    return found;
   }
 
   listCycles(limit = 15, { fresh = false } = {}) {
@@ -403,11 +640,18 @@ export class OrchestratorStore {
       MAX_CLEANED_HISTORY,
     );
     for (const old of removed) {
+      const delTs = Math.max(
+        Date.now(),
+        Date.parse(nowIso) || 0,
+        Date.parse(old.updatedAt || old.createdAt || '') || 0,
+      );
+      this._markCycleDeleted(old.id, delTs);
       this._removeCycleArtifacts(old.id);
     }
   }
 
   clearTerminalCycles({ reason = 'manual', excludeCycleIds = null } = {}) {
+    this.reloadIfChanged();
     const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
     const kept = [];
     const removed = [];
@@ -418,8 +662,8 @@ export class OrchestratorStore {
     this.state.cycles = kept;
     if (removed.length > 0) {
       this._recordCleanedCycles(removed, { nowIso: new Date().toISOString(), reason });
+      this._persist();
     }
-    this._persist();
     return { removed: removed.length, remaining: kept.length, removedCycles: removed };
   }
 
@@ -428,6 +672,7 @@ export class OrchestratorStore {
     if (normPolicy === 'manual') {
       return { removed: 0, remaining: this.state.cycles.length, removedCycles: [] };
     }
+    this.reloadIfChanged();
 
     const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
     let keepSet = null;
@@ -669,7 +914,7 @@ export class OrchestratorStore {
   }
 
   pushLiveStep(cycleId, iteration, text, { forceFlush = false } = {}) {
-    const cycle = this.getCycle(cycleId);
+    const cycle = this.getCycle(cycleId, { fresh: false });
     if (!cycle) return;
     const round = cycle.rounds.find((r) => r.iteration === iteration);
     if (!round) return;

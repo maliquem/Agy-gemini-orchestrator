@@ -269,9 +269,29 @@ export function readLivePrimaryDaemonHub(homeDir = os.homedir()) {
   return null;
 }
 
+function isPortDaemonDeadInHome(lsAddress, homeDir) {
+  const m = /:(\d+)$/.exec(String(lsAddress || '').trim());
+  if (!m) return false;
+  const port = Number(m[1]);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
+  const hubPath = path.join(homeDir, '.gemini', 'antigravity', 'daemon', `hub_${port}.json`);
+  if (!fs.existsSync(hubPath)) return false;
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(hubPath, 'utf8')));
+    const hubPid = Number(parsed?.pid);
+    return Number.isInteger(hubPid) && hubPid > 0 && !isPidAlive(hubPid);
+  } catch {
+    return false;
+  }
+}
+
 export function readLsBridge(dataDir = getOrchestratorDataDir(), { homeDir = os.homedir() } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
-  const isDefaultDataDir = resolvedDataDir === path.resolve(getOrchestratorDataDir());
+  const defaultDataDir = path.resolve(getOrchestratorDataDir());
+  const isDefaultDataDir =
+    process.platform === 'win32'
+      ? resolvedDataDir.toLowerCase() === defaultDataDir.toLowerCase()
+      : resolvedDataDir === defaultDataDir;
   const bridgePath = getLsBridgePath(resolvedDataDir);
 
   if (fs.existsSync(bridgePath)) {
@@ -281,8 +301,10 @@ export function readLsBridge(dataDir = getOrchestratorDataDir(), { homeDir = os.
         const lsAddress = typeof parsed.lsAddress === 'string' ? parsed.lsAddress.trim() : '';
         const csrfToken = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
         if (lsAddress && csrfToken) {
-          const pid = Number(parsed.pid) || null;
-          if (!isDefaultDataDir || !pid || isPidAlive(pid)) {
+          const rawPid = Number(parsed.pid);
+          const pid = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null;
+          const alive = pid ? isPidAlive(pid) : !isPortDaemonDeadInHome(lsAddress, homeDir);
+          if (!isDefaultDataDir || alive) {
             return {
               lsAddress,
               csrfToken,

@@ -503,6 +503,57 @@
       : false;
   }
 
+  const STALE_AWAITING_REVIEW_MS = 10 * 60 * 1000;
+  const BASELINE_TERMINAL_STATUSES = new Set(['failed', 'approved', 'rejected', 'stopped']);
+
+  function seedBaselineCycleStamps(
+    bridgeStatus,
+    nowMs = Date.now(),
+    { staleAwaitingReviewMs = STALE_AWAITING_REVIEW_MS } = {},
+  ) {
+    if (!bridgeStatus || typeof bridgeStatus !== 'object') return [];
+    const seen = new Set();
+    const out = [];
+    const pools = [
+      bridgeStatus.activeCycles,
+      bridgeStatus.recentCycles,
+      bridgeStatus.recentTerminalCycles,
+    ];
+    for (const pool of pools) {
+      if (!Array.isArray(pool)) continue;
+      for (const c of pool) {
+        const id = String(c?.id || '').trim();
+        if (!id) continue;
+        const status = String(c?.status || '').trim().toLowerCase();
+        if (BASELINE_TERMINAL_STATUSES.has(status)) {
+          const stamp = `${id}:${status}@${c.updatedAt || ''}`;
+          if (!seen.has(stamp)) {
+            seen.add(stamp);
+            out.push(stamp);
+          }
+        } else if (status === 'awaiting_review') {
+          const updatedMs = Date.parse(c.updatedAt || '') || 0;
+          if (updatedMs > 0 && nowMs - updatedMs >= staleAwaitingReviewMs) {
+            const stamp = `${id}:awaiting_review@${c.updatedAt || ''}`;
+            if (!seen.has(stamp)) {
+              seen.add(stamp);
+              out.push(stamp);
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  function hasBaselineCycleStamp(tabRuntime, stamp) {
+    if (!stamp || !tabRuntime) return false;
+    const raw = tabRuntime.baselineCycleStamps;
+    if (raw instanceof Set) return raw.has(stamp);
+    if (Array.isArray(raw)) return raw.includes(stamp);
+    return false;
+  }
+
   function evaluateStallAndRecovery({ bridgeStatus, chatConfig, tabRuntime, nowMs = Date.now() } = {}) {
     const cfg = { ...DEFAULT_CHAT_CONFIG, ...(chatConfig || {}) };
     if (!cfg.continuousMode && !cfg.autoReconnect) {
@@ -587,6 +638,14 @@
     if (activeCycle && activeCycle.status === 'awaiting_review') {
       const cycleStamp = `${activeCycle.id}:awaiting_review@${activeCycle.updatedAt || ''}`;
       const legacyCycleStamp = `${activeCycle.id}@${activeCycle.updatedAt || ''}`;
+      const updatedMs = Date.parse(activeCycle.updatedAt || '') || 0;
+      const baselineSeededAt = Number(tabRuntime?.baselineSeededAt) || 0;
+      if (
+        hasBaselineCycleStamp(tabRuntime, cycleStamp) ||
+        (baselineSeededAt > 0 && updatedMs > 0 && baselineSeededAt - updatedMs >= STALE_AWAITING_REVIEW_MS)
+      ) {
+        return { shouldRecover: false, reason: 'cycle_baseline_seeded', cycle: activeCycle };
+      }
       const stampMatched =
         tabRuntime?.lastRecoveredCycleStamp === cycleStamp ||
         tabRuntime?.lastRecoveredCycleStamp === legacyCycleStamp;
@@ -596,7 +655,6 @@
       ) {
         return { shouldRecover: false, reason: 'cycle_already_prompted', cycle: activeCycle };
       }
-      const updatedMs = Date.parse(activeCycle.updatedAt || '') || 0;
       const streamEndMs = Number(tabRuntime?.lastStreamEndAt) || 0;
       const refMs = Math.max(updatedMs, streamEndMs);
       const waitThresholdMs =
@@ -620,6 +678,13 @@
       if (isCycleExplicitlyMentioned(anyLinkedCycle, tabRuntime)) {
         const failStamp = `${anyLinkedCycle.id}:failed@${anyLinkedCycle.updatedAt || ''}`;
         const failUpdatedMs = Date.parse(anyLinkedCycle.updatedAt || '') || 0;
+        const baselineSeededAt = Number(tabRuntime?.baselineSeededAt) || 0;
+        if (
+          hasBaselineCycleStamp(tabRuntime, failStamp) ||
+          (baselineSeededAt > 0 && failUpdatedMs > 0 && failUpdatedMs <= baselineSeededAt)
+        ) {
+          return { shouldRecover: false, reason: 'cycle_baseline_seeded', cycle: anyLinkedCycle };
+        }
         const alreadyPromptedFail =
           tabRuntime?.lastRecoveredCycleStamp === failStamp &&
           Number(tabRuntime?.lastTurnSettledAt) > Number(tabRuntime?.lastAutoRecoveryAt);
@@ -1003,6 +1068,7 @@
     DEFAULT_SELECTORS,
     DEFAULT_BACKGROUND_POLICY,
     DEFAULT_CHAT_CONFIG,
+    STALE_AWAITING_REVIEW_MS,
     normalizeTextForMatch,
     fnv1aHash,
     extractGeminiChatId,
@@ -1014,6 +1080,7 @@
     computeRecoveryBackoffMs,
     findRelevantCycle,
     isCycleExplicitlyMentioned,
+    seedBaselineCycleStamps,
     evaluateStallAndRecovery,
     ensureOrchestratorMention,
     buildRecoveryPrompt,

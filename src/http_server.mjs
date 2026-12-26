@@ -73,6 +73,7 @@ function sendHtml(res, status, html) {
 }
 
 export function createOrchestratorHttpServer({ config, store, executor, onDiagnostic = null }) {
+  const instanceId = `orch_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
   const mcp = createMcpDispatcher({ config, store, executor });
   const mcpSessions = new Map(); // sessionId -> expiresAt
   const activeSseResponses = new Map(); // ServerResponse -> cleanup fn
@@ -82,6 +83,21 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     lastMcpToolName: null,
     totalMcpCalls: 0,
   };
+  const configuredPublicUrl = String(config.publicUrl || '').trim();
+  const publicTunnelState = {
+    configured: Boolean(configuredPublicUrl),
+    publicUrl: configuredPublicUrl,
+    healthy: Boolean(configuredPublicUrl),
+    lastCheckedAt: null,
+    consecutiveFailures: 0,
+  };
+  const getPublicTunnelTelemetry = () => ({
+    configured: publicTunnelState.configured,
+    publicUrl: publicTunnelState.publicUrl,
+    healthy: publicTunnelState.healthy,
+    lastCheckedAt: publicTunnelState.lastCheckedAt,
+    consecutiveFailures: publicTunnelState.consecutiveFailures,
+  });
   const getMcpTelemetry = () => {
     const lastMs = mcpState.lastMcpActivityAt ? Date.parse(mcpState.lastMcpActivityAt) : NaN;
     const activeSseStreams = activeSseResponses.size;
@@ -100,7 +116,11 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
   const bridgeEvents = new BridgeEventHub({
     maxEvents: 120,
     heartbeatMs: Math.max(25, Number(config.bridgeHeartbeatMs) || 15_000),
-    getHeartbeatPayload: () => ({ activeCycles: executor.activeRuns.size, mcpTelemetry: getMcpTelemetry() }),
+    getHeartbeatPayload: () => ({
+      activeCycles: executor.activeRuns.size,
+      mcpTelemetry: getMcpTelemetry(),
+      publicTunnel: getPublicTunnelTelemetry(),
+    }),
   });
   let unsubscribeStoreEvents =
     typeof store?.addEventListener === 'function'
@@ -310,6 +330,8 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
         return sendJson(res, 200, {
           ok: true,
           service: 'agy-gemini-orchestrator',
+          instanceId,
+          pid: process.pid,
           allowedRepos: repoCount,
           activeCycles: executor.activeRuns.size,
         });
@@ -327,6 +349,8 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
           sendJson,
           bridgeEvents,
           getMcpTelemetry,
+          getPublicTunnelTelemetry,
+          instanceId,
           server,
         });
       }
@@ -748,9 +772,14 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
   server.headersTimeout = 70_000;
 
   let keepaliveTimer = null;
+  let keepaliveInitTimer = null;
   let keepaliveInFlight = false;
   let keepaliveAbort = null;
   const stopKeepalive = () => {
+    if (keepaliveInitTimer) {
+      clearTimeout(keepaliveInitTimer);
+      keepaliveInitTimer = null;
+    }
     if (keepaliveTimer) {
       clearInterval(keepaliveTimer);
       keepaliveTimer = null;
@@ -764,40 +793,66 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     if (!config.publicUrl || selfKeepaliveMs <= 0 || keepaliveTimer) return;
     const base = String(config.publicUrl).replace(/\/+$/, '');
     const targetUrl = `${base}/.well-known/oauth-authorization-server`;
+    const healthUrl = `${base}/health`;
     const timeoutMs = Math.min(8_000, Math.max(1_000, selfKeepaliveMs - 100));
     keepaliveAbort = new AbortController();
     const stopSignal = keepaliveAbort.signal;
-    keepaliveTimer = setInterval(async () => {
+    const runProbe = async () => {
       if (keepaliveInFlight || !server.listening || stopSignal.aborted) return;
       keepaliveInFlight = true;
+      let probeUrl = targetUrl;
       try {
         const signal =
           typeof AbortSignal.any === 'function'
             ? AbortSignal.any([stopSignal, AbortSignal.timeout(timeoutMs)])
             : AbortSignal.timeout(timeoutMs);
-        const r = await fetch(targetUrl, {
+        let r = await fetch(probeUrl, {
           method: 'GET',
           headers: { 'X-Orchestrator-Keepalive': '1' },
           signal,
         });
         await r.body?.cancel?.().catch(() => {});
-        if (r.status >= 400 && !stopSignal.aborted) {
+        if (r.status === 404 && !stopSignal.aborted) {
+          probeUrl = healthUrl;
+          r = await fetch(probeUrl, {
+            method: 'GET',
+            headers: { 'X-Orchestrator-Keepalive': '1' },
+            signal,
+          });
+          await r.body?.cancel?.().catch(() => {});
+        }
+        if (stopSignal.aborted) return;
+        publicTunnelState.lastCheckedAt = new Date().toISOString();
+        if (r.status >= 400) {
+          publicTunnelState.healthy = false;
+          publicTunnelState.consecutiveFailures += 1;
           if (!process.env.NODE_TEST_CONTEXT) {
-            console.warn(`[KEEPALIVE] WARN GET ${targetUrl} -> HTTP ${r.status}`);
+            console.warn(`[KEEPALIVE] WARN GET ${probeUrl} -> HTTP ${r.status}`);
           }
-          safeDiagnostic({ kind: 'keepalive_warn', url: targetUrl, statusCode: r.status });
+          safeDiagnostic({ kind: 'keepalive_warn', url: probeUrl, statusCode: r.status });
+        } else {
+          publicTunnelState.healthy = true;
+          publicTunnelState.consecutiveFailures = 0;
         }
       } catch (err) {
-        if (!stopSignal.aborted) {
-          if (!process.env.NODE_TEST_CONTEXT) {
-            console.warn(`[KEEPALIVE] WARN GET ${targetUrl} failed: ${err?.message || err}`);
-          }
-          safeDiagnostic({ kind: 'keepalive_warn', url: targetUrl, error: err?.message || String(err) });
+        if (stopSignal.aborted) return;
+        publicTunnelState.lastCheckedAt = new Date().toISOString();
+        publicTunnelState.healthy = false;
+        publicTunnelState.consecutiveFailures += 1;
+        if (!process.env.NODE_TEST_CONTEXT) {
+          console.warn(`[KEEPALIVE] WARN GET ${probeUrl} failed: ${err?.message || err}`);
         }
+        safeDiagnostic({ kind: 'keepalive_warn', url: probeUrl, error: err?.message || String(err) });
       } finally {
         keepaliveInFlight = false;
       }
-    }, selfKeepaliveMs);
+    };
+    keepaliveInitTimer = setTimeout(() => {
+      keepaliveInitTimer = null;
+      void runProbe();
+    }, Math.min(50, selfKeepaliveMs));
+    keepaliveInitTimer.unref?.();
+    keepaliveTimer = setInterval(runProbe, selfKeepaliveMs);
     keepaliveTimer.unref?.();
   };
 
@@ -849,5 +904,5 @@ export function createOrchestratorHttpServer({ config, store, executor, onDiagno
     cleanupBridgeEvents();
   });
 
-  return { server, oauth, mcp, stopKeepalive, bridgeEvents, getMcpTelemetry };
+  return { server, oauth, mcp, stopKeepalive, bridgeEvents, getMcpTelemetry, getPublicTunnelTelemetry, instanceId };
 }

@@ -6096,3 +6096,249 @@ test('22. desktop/shared/gemini_dom_bridge.js Trusted-Types safety, structured d
     sandbox.__AGY_GEMINI_BRIDGE__?.teardown?.();
   }
 });
+
+test('23. Anti-phantom historical cycle baseline seeding in extension/logic.js', () => {
+  const now = Date.parse('2026-12-26T00:30:00Z');
+  const histFailUpdated = '2026-12-25T21:00:00Z';
+  const staleReviewUpdated = '2026-12-26T00:10:00Z'; // 20 min ago (> 10 min threshold)
+  const freshReviewUpdated = '2026-12-26T00:29:40Z'; // 20s ago (< 10 min threshold)
+  const liveFailUpdated = '2026-12-26T00:30:20Z'; // after baselineSeededAt
+
+  const initialBridge = {
+    activeCycles: [
+      {
+        id: 'cyc_stale_rev',
+        repoName: 'RepoA',
+        repoPath: 'C:\\src\\RepoA',
+        status: 'awaiting_review',
+        updatedAt: staleReviewUpdated,
+      },
+      {
+        id: 'cyc_fresh_rev',
+        repoName: 'RepoB',
+        repoPath: 'C:\\src\\RepoB',
+        status: 'awaiting_review',
+        updatedAt: freshReviewUpdated,
+      },
+    ],
+    recentTerminalCycles: [
+      {
+        id: 'cyc_hist_fail',
+        repoName: 'RepoA',
+        repoPath: 'C:\\src\\RepoA',
+        status: 'failed',
+        updatedAt: histFailUpdated,
+      },
+    ],
+    bridgeConfig: { stallTimeoutSec: 35 },
+  };
+
+  const baselineStamps = Logic.seedBaselineCycleStamps(initialBridge, now);
+  assert.ok(baselineStamps.includes(`cyc_hist_fail:failed@${histFailUpdated}`));
+  assert.ok(baselineStamps.includes(`cyc_stale_rev:awaiting_review@${staleReviewUpdated}`));
+  assert.ok(!baselineStamps.some((s) => s.startsWith('cyc_fresh_rev:')));
+
+  // 1. Pre-existing failed cycle in newly opened old chat is suppressed
+  const suppressedFail = Logic.evaluateStallAndRecovery({
+    bridgeStatus: initialBridge,
+    chatConfig: { continuousMode: true, autoReconnect: true, boundRepo: '' },
+    tabRuntime: {
+      isStreaming: false,
+      mentionedCycleIds: ['cyc_hist_fail'],
+      baselineSeeded: true,
+      baselineSeededAt: now,
+      baselineCycleStamps: baselineStamps,
+    },
+    nowMs: now + 15_000,
+  });
+  assert.equal(suppressedFail.shouldRecover, false);
+  assert.equal(suppressedFail.reason, 'cycle_baseline_seeded');
+
+  // 2. Pre-existing stale (> 10m) awaiting_review cycle is suppressed
+  const suppressedStale = Logic.evaluateStallAndRecovery({
+    bridgeStatus: initialBridge,
+    chatConfig: { continuousMode: true, autoReconnect: true, boundRepo: 'C:\\src\\RepoA' },
+    tabRuntime: {
+      isStreaming: false,
+      mentionedCycleIds: ['cyc_stale_rev'],
+      baselineSeeded: true,
+      baselineSeededAt: now,
+      baselineCycleStamps: baselineStamps,
+    },
+    nowMs: now + 15_000,
+  });
+  assert.equal(suppressedStale.shouldRecover, false);
+  assert.equal(suppressedStale.reason, 'cycle_baseline_seeded');
+
+  // 3. Fresh awaiting_review cycle (< 10m) still wakes normally
+  const wakesFresh = Logic.evaluateStallAndRecovery({
+    bridgeStatus: initialBridge,
+    chatConfig: { continuousMode: true, autoReconnect: true, boundRepo: 'C:\\src\\RepoB' },
+    tabRuntime: {
+      isStreaming: false,
+      mentionedCycleIds: ['cyc_fresh_rev'],
+      baselineSeeded: true,
+      baselineSeededAt: now,
+      baselineCycleStamps: baselineStamps,
+    },
+    nowMs: now + 15_000,
+  });
+  assert.equal(wakesFresh.shouldRecover, true);
+  assert.equal(wakesFresh.reason, 'awaiting_review_stalled');
+
+  // 4. Newly failing live cycle AFTER baselineSeededAt wakes normally
+  const liveFailBridge = {
+    activeCycles: [],
+    recentTerminalCycles: [
+      {
+        id: 'cyc_live_fail',
+        repoName: 'RepoA',
+        repoPath: 'C:\\src\\RepoA',
+        status: 'failed',
+        updatedAt: liveFailUpdated,
+      },
+    ],
+    bridgeConfig: { stallTimeoutSec: 35 },
+  };
+  const wakesLiveFail = Logic.evaluateStallAndRecovery({
+    bridgeStatus: liveFailBridge,
+    chatConfig: { continuousMode: true, autoReconnect: true, boundRepo: '' },
+    tabRuntime: {
+      isStreaming: false,
+      mentionedCycleIds: ['cyc_live_fail'],
+      baselineSeeded: true,
+      baselineSeededAt: now,
+      baselineCycleStamps: baselineStamps,
+    },
+    nowMs: Date.parse(liveFailUpdated) + 12_000,
+  });
+  assert.equal(wakesLiveFail.shouldRecover, true);
+  assert.equal(wakesLiveFail.reason, 'antigravity_cycle_failed');
+});
+
+test('24. background.js re-seeds persisted runtime baseline when re-opening a previously visited chat tab', async () => {
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const chatId = 'reopen_hist_chat_24';
+  const oldFailTs = new Date(Date.now() - 120_000).toISOString();
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      theme: 'dark',
+      chats: {
+        [chatId]: { continuousMode: true, autoReconnect: true, boundRepo: 'C:\\src\\RepoA' },
+      },
+      logs: [],
+    },
+    // Persisted from yesterday with baselineSeeded: true and old tabId 101
+    agy_bridge_runtime_v1: {
+      [chatId]: {
+        chatId,
+        tabId: 101,
+        baselineSeeded: true,
+        baselineSeededAt: Date.now() - 86_400_000,
+        baselineCycleStamps: [],
+        mentionedCycleIds: ['cyc_yesterday_fail'],
+      },
+    },
+  };
+  let messageListener = null;
+  const injectedPrompts = [];
+
+  globalThis.chrome = {
+    runtime: {
+      id: 'ext-reseed-24',
+      getManifest: () => ({ version: '1.0.0' }),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      onConnect: { addListener() {} },
+      onMessage: { addListener: (fn) => { messageListener = fn; } },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (Object.hasOwn(storageData, k)) out[k] = structuredClone(storageData[k]);
+          }
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storageData, structuredClone(obj));
+        },
+      },
+    },
+    alarms: { get: async () => null, create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    tabs: {
+      onRemoved: { addListener() {} },
+      onUpdated: { addListener() {} },
+      query: async () => [],
+      update: async () => ({}),
+      sendMessage: async (_tabId, msg) => {
+        if (msg?.type === 'STEP_INSERT_PROMPT' || msg?.type === 'INJECT_AND_SEND') {
+          injectedPrompts.push(msg.prompt);
+          return { ok: true, inserted: true, sent: true };
+        }
+        return { ok: true, verified: true };
+      },
+    },
+    windows: { onRemoved: { addListener() {} } },
+  };
+  globalThis.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      if (String(url).includes('/bridge/status')) {
+        return {
+          ok: true,
+          activeCycles: [],
+          recentTerminalCycles: [
+            {
+              id: 'cyc_yesterday_fail',
+              repoName: 'RepoA',
+              repoPath: 'C:\\src\\RepoA',
+              status: 'failed',
+              updatedAt: oldFailTs,
+            },
+          ],
+          repos: [],
+          bridgeConfig: { stallTimeoutSec: 35 },
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await import(`../extension/background.js?reseed_test=${Date.now()}`);
+    assert.equal(typeof messageListener, 'function');
+
+    // Re-open the chat in a brand-new tabId (202 != 101) — must re-seed baseline and inject 0 phantom prompts
+    const resp = await new Promise((resolve) => {
+      messageListener(
+        {
+          type: 'CONTENT_HEARTBEAT',
+          chatId,
+          url: `https://gemini.google.com/app/${chatId}`,
+          isStreaming: false,
+          userTypingActive: false,
+          latestTurnRole: 'assistant',
+          mentionedCycleIds: ['cyc_yesterday_fail'],
+        },
+        { tab: { id: 202, url: `https://gemini.google.com/app/${chatId}`, autoDiscardable: false } },
+        resolve,
+      );
+    });
+    assert.equal(resp.ok, true);
+    assert.equal(injectedPrompts.length, 0, 'Re-opening a persisted chat tab must not fire phantom failure prompts');
+    assert.ok(
+      resp.tabRuntime.baselineCycleStamps.includes(`cyc_yesterday_fail:failed@${oldFailTs}`),
+      'Persisted runtime must merge freshly observed historical terminal cycle stamps on tab re-attach',
+    );
+  } finally {
+    globalThis.__AGY_BG_STOP_POLLER__?.();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
