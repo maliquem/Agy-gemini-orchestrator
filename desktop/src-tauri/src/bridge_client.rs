@@ -1405,6 +1405,7 @@ mod tests {
             bound_repo: Some("Agy-gemini-orchestrator".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status,
             hibernated: false,
             user_typing_active: typing,

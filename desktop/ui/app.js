@@ -33,14 +33,15 @@ const IC={
   tun:'M4.2 10.8a3.8 3.8 0 0 1 0-5.4M11.8 5.4a3.8 3.8 0 0 1 0 5.4M6.2 9a1.8 1.8 0 0 1 0-2.6M9.8 6.4a1.8 1.8 0 0 1 0 2.6M8 8h.01',
   nb3:'M2.5 3.2h11v9.6h-11ZM4.8 10.8l2.2-2.4 2 2 1.7-1.6 2.5 2M5.5 6h.01',
   arrU:'M8 12.5V3.5M4.5 7 8 3.5 11.5 7',
-  arrD:'M8 3.5v9M4.5 9 8 12.5 11.5 9'
+  arrD:'M8 3.5v9M4.5 9 8 12.5 11.5 9',
+  pin:'M9.8 2.4 13.6 6.2 12 7.8l-1.4-.4-3 3 .4 1.8-1.2 1.2-2.2-2.2-2.2 2.2M5.8 9.2 3.6 7l1.2-1.2 1.8.4 3-3-.4-1.4'
 };
 const CAT=Object.assign(Object.create(null),{decision:'Decisão',cycle:'Ciclo',queue:'Fila',usage:'Usage',quota:'Cota',plugin:'Plugin',backup:'Backup',gemini:'Gemini',drive:'Drive',colab:'Colab',nb3:'NB3'});
 const H=(t,c,b='')=>`<${t}${c?` class="${c}"`:''}>${b}</${t}>`,E=(c,b='')=>H('div',c,b),P=(c,b='')=>H('span',c,b),B=(c,ex,b)=>`<button type="button"${c?` class="${c}"`:''}${ex}>${b}</button>`,svg=(k,c='ico')=>`<svg class="${c}" viewBox="0 0 16 16" aria-hidden="true"><path d="${IC[k]||k}"/></svg>`,dot=c=>`<span class="dot ${c}" aria-hidden="true"></span>`,btn=(cls,a,tx,ex='')=>B(`btn ${cls}`,` data-a="${a}"${ex}`,tx),dl=l=>` data-l="${X(l)}"`,ta=(a,l,ti,ic)=>B('ta',` data-a="${a}"${dl(l)} aria-label="${ti}" title="${ti}"`,svg(ic,'ico ixs')),pnl=(ti,mt,bd)=>E('panel col',E('phd btw',H('h3','pt',ti)+P('pm num',mt))+bd);
 const tInv=()=>W.__TAURI__?.core?.invoke||W.__TAURI_INTERNALS__?.invoke||null,tEvt=()=>W.__TAURI__?.event?.listen||null,isT=()=>typeof tInv()==='function',now=()=>performance.now();
 const DEF_DS=()=>({connected:false,backend:'api',accountEmail:null,defaultFolder:'AGY-Colab',storageUsedBytes:null,storageLimitBytes:null,oauthConfigured:false,localDriveRoot:null,activeTransfers:[],watchedJobs:[]});
 const DEF_NB3=()=>({running:false,paused:false,pauseReason:null,resumeAt:null,concurrency:4,weeklyReservePct:10,legacyDir:null,legacyActive:false,legacyLockHeld:false,legacyPendingCount:0,counts:{queued:0,running:0,validating:0,completed:0,failed:0,cancelled:0,paused:0,total:0},quota:null,activeItems:[],recentItems:[],batches:[],updatedAt:null});
-const S={tabs:[],act:null,sp:false,sec:null,sr:.54,dw:388,muted:false,rg:20,hc:{mode:'local',baseUrl:BR,token:'',antigravityHubUrl:HUB,antigravityRemoteUrl:REM},bs:{connected:true,connectorWarm:true,url:BR,mode:'local',publicUrl:null,tunnelHealthy:null},ds:DEF_DS(),nb3:DEF_NB3(),cycles:[],repos:[],notices:[],plugins:[],um:null,tk:null};
+const S={tabs:[],act:null,sp:false,sec:null,sr:.54,dw:388,dockTab:'central',muted:false,rg:20,hc:{mode:'local',baseUrl:BR,token:'',antigravityHubUrl:HUB,antigravityRemoteUrl:REM},bs:{connected:true,connectorWarm:true,url:BR,mode:'local',publicUrl:null,tunnelHealthy:null},ds:DEF_DS(),nb3:DEF_NB3(),cycles:[],repos:[],notices:[],plugins:[],um:null,tk:null};
 const U={f:'all',men:true,tgt:'',mod:null,go:false,eg:null,repoQ:'',winMax:false,lf:null,dr:new Map(),qr:new Map(),ccBusy:new Set(),rm:null,rt:0,fb:new Map(),hm:'local',busy:new Set(),ci:0,cmdItems:[],ovSeq:0,dmId:null,dmVisIdx:0,dmReq:0,dmData:null,dmBusy:false,dmErr:'',dmDiffKey:'',dmVisKey:'',dmFilesKey:'',cycKey:'',drvKey:'',cmdListKey:'',qaKey:'',dTab:'files',drvCfgOpen:false,drvCfgDirty:false,drvPath:'',drvPathEdited:false,drvQuery:'',drvFiles:[],drvFilesBusy:false,drvFilesErr:'',drvFilesKey:'',drvRepoKey:'',drvXferKey:'',drvJobsKey:'',drvReq:0,nb3Tab:'queue',nb3AddOpen:false,nb3SupConfirm:false,nb3SupTimer:0,nb3ListKey:'',nb3SelectKey:''};
 const V_CACHE=new Map(),V_INFLIGHT=new Map(),V_MAX=48,V_MAX_BYTES=24*1024*1024,V_ERR_TTL=60000;
 let vCacheBytes=0,dragEndTs=0,ovSync=Promise.resolve(),ovSent=false;
@@ -114,7 +115,8 @@ const safeImgUrl=u=>{
   if(/^data:image\/svg\+xml;charset=utf-8,[^"'<>]+$/i.test(u))return u;
   return'';
 };
-const fTab=l=>S.tabs.find(x=>x.label===l),gTabs=()=>S.tabs.filter(t=>t.kind==='gemini'),tTabs=()=>S.tabs.filter(t=>t.kind!=='gemini'),errTxt=e=>String(e?.message||e||'Erro.');
+const isGemPinned=t=>Boolean(t&&t.kind==='gemini'&&t.pinnedAsTab);
+const fTab=l=>S.tabs.find(x=>x.label===l),gTabs=()=>S.tabs.filter(t=>t.kind==='gemini'),tTabs=()=>S.tabs.filter(t=>t.kind!=='gemini'||isGemPinned(t)),errTxt=e=>String(e?.message||e||'Erro.');
 const isBgHibernatable=t=>Boolean(t&&t.kind==='gemini'&&!t.hibernated&&t.label!==S.act&&!(S.sp&&t.label===S.sec)&&t.status!=='streaming'&&t.status!=='waiting_decision'&&t.status!=='waiting_question'&&!t.activeDecisionCard&&!t.pendingQuestion&&!t.userTypingActive&&!['thinking','calling_tool','generating'].includes(t.liveTelemetry?.activity));
 const fmtSec=ms=>`${Math.max(0,Math.round((+ms||0)/1000))}s`;
 const isTelErr=t=>Boolean(t&&!t.hibernated&&(t.liveTelemetry?.activity==='error'||t.liveTelemetry?.errorBanner?.detected||t.liveTelemetry?.streamHung));
@@ -307,7 +309,10 @@ const DEMO={
   reorder_tabs:a=>{const r=[...S.tabs],n=[];(a.orderedLabels||[]).forEach(l=>{const i=r.findIndex(x=>x.label===l);if(i!==-1)n.push(r.splice(i,1)[0]);});S.tabs=n.concat(r);return rAll(),S.tabs;},
   hibernate_tab:a=>{const t=fTab(a.label);if(t){t.hibernated=true;t.status='hibernated';if(S.sec===t.label){S.sec=null;S.sp=false;}}return rOk();},
   close_tab:a=>{const i=S.tabs.findIndex(x=>x.label===a.label);if(i!==-1){S.tabs.splice(i,1);if(S.sec===a.label){S.sec=null;S.sp=false;}if(S.act===a.label)S.act=S.tabs.find(x=>x.label!==S.sec)?.label||S.tabs[0]?.label||null;}return rOk();},
-  set_dock_width:a=>(setDock(a.width),{ok:true}),set_notifications_muted:a=>((S.muted=!!a.muted),rDockHd(),{ok:true}),
+  set_dock_width:a=>(setDock(a.width),{ok:true}),
+  set_dock_tab:a=>{const t=a.tab==='toolkit'?'toolkit':'central';S.dockTab=t;rDockTab();return t;},
+  set_gemini_tab_pinned:a=>{const t=fTab(a.label);if(!t||t.kind!=='gemini')return{ok:false,error:'Conversa Gemini não encontrada.'};t.pinnedAsTab=Boolean(a.pinned);rAll();return t;},
+  set_notifications_muted:a=>((S.muted=!!a.muted),rDockHd(),{ok:true}),
   actuate_gemini_decision:({label,request:rq})=>{const t=fTab(label);if(t){if(rq?.mode!=='composer_prompt')t.activeDecisionCard=null;else t.pendingQuestion=null;t.status='streaming';}S.notices.forEach(n=>{if(n.tabLabel===label&&n.decisionCard)n.resolved=true;});return{ok:true,verified:true,verificationSignal:'user_turn_added'};},
   gemini_quick_action:({label,action,params})=>{const t=fTab(label);if(!t)return{ok:false,errorReason:'tab_not_found',message:'Aba Gemini não encontrada.'};if(action==='toggle_auto_continue'){t.autoContinue=!t.autoContinue;rAll();return{ok:true,label:t.label,autoContinue:t.autoContinue};}t.hibernated=false;if(action==='retry_turn'){t.status='streaming';t.liveTelemetry={...(t.liveTelemetry||{}),activity:'generating',errorBanner:null,streamHung:false,streamingElapsedMs:0};rAll();return{ok:true,verified:true,action};}t.status='streaming';t.liveTelemetry={...(t.liveTelemetry||{}),activity:action==='review_now'?'calling_tool':'generating',activeToolLabel:action==='review_now'?'Agy Orchestrator':null,streamingElapsedMs:400};const msgMap={review_now:'Pedido de revisão enviado',send_repo_context:'Contexto do repositório enviado',continue_plan:'Continuação do plano enviada',send_diff:`Diff do ciclo ${params?.cycleId||''} enviado`,send_artifact:`Captura #${(params?.artifactIndex??0)+1} enviada`};addN({category:'gemini',severity:'info',title:msgMap[action]||`Ação ${action}`,detail:t.title||t.label,tabLabel:t.label,repoName:t.boundRepo||null});rAll();return{ok:true,verified:true,action};},
   spawn_handoff_gemini_tab:({sourceLabel,hibernateSource})=>{const src=fTab(sourceLabel);const repo=src?.boundRepo||null,l=`gemini-${gTabs().length+1}-${Date.now().toString(36).slice(-3)}`,ti=repo?`Gemini · ${repo} (cont.)`:`Gemini ${gTabs().length+1}`;const nt=mkT(l,'gemini',ti,'https://gemini.google.com/app',{boundRepo:repo,autoContinue:Boolean(src?.autoContinue),liveTelemetry:{activity:'generating',detectedModel:src?.liveTelemetry?.detectedModel||'2.5 Pro',turnCount:1,contextHeavy:false,streamingElapsedMs:300,charsPerSec:95}});S.tabs.push(nt);if(src&&hibernateSource){src.hibernated=true;src.status='hibernated';}S.act=nt.label;addN({category:'gemini',severity:'ok',title:'Novo chat com resumo criado',detail:`Contexto transferido${repo?` (${repo})`:''}.`,tabLabel:nt.label,repoName:repo});rAll();return{ok:true,tabLabel:nt.label,sourceLabel};},
@@ -432,6 +437,8 @@ function hydrateDemo(){
   if(m==='drive')oMod('drive-modal');
   if(m==='nb3'||m==='nb3-legacy'||m==='nb3-paused')oMod('nb3-modal');
   if(m==='gem-pop'){U.eg='gemini-prisma';oPop();}
+  if(m==='dock-toolkit'){S.dockTab='toolkit';rDockTab();}
+  if(m==='pinned-tabs'){const g0=gTabs()[0];if(g0)g0.pinnedAsTab=true;rAll();}
 }
 
 function rGemBtn(){
@@ -480,7 +487,8 @@ function rGemPop(){
     const mdlTag=lt?.detectedModel?P('ptag mdl',X(lt.detectedModel)):'';
     const telTag=telErr?P('ptag err',X(fmtTelSub(t))):(telLive?P('ptag dir num',X(fmtTelSub(t))):'');
     const hvyTag=lt?.contextHeavy?B('ptag hvy',` data-a="gqa" data-qa="handoff_fresh_chat"${dl(l)} title="Conversa extensa — abrir novo chat com resumo"`,X(`${lt.turnCount||'?'} turnos · Novo chat`)):'';
-    const bg=(ctr?P('ptag ctr','Centro'):dir?P('ptag dir','Direita'):'')+(t.hibernated?P('ptag hib',svg('mn','ico ixs')+'Hibernada'):'');
+    const bg=(ctr?P('ptag ctr','Centro'):dir?P('ptag dir','Direita'):'')+(t.pinnedAsTab?P('ptag ctr','Aba'):'')+(t.hibernated?P('ptag hib',svg('mn','ico ixs')+'Hibernada'):'');
+    const pinBtn=B(`ta${t.pinnedAsTab?' pin-on':''}`,` data-a="gpin"${dl(l)} aria-pressed="${Boolean(t.pinnedAsTab)}" aria-label="${t.pinnedAsTab?'Recolher para menu Gemini':'Transformar em aba'}" title="${t.pinnedAsTab?'Recolher para menu Gemini':'Fixar como aba'}"`,svg('pin','ico ixs'));
     const subBgs=(t.boundRepo?P('ntag',X(t.boundRepo)):'')+(hasQ?P('ptag ctr','Pergunta'):'')+mdlTag+telTag+hvyTag;
     const subRow=subBgs?E('gbadges row wrap',subBgs):'';
     const preTxt=hasQ&&t.pendingQuestion?.questionText?t.pendingQuestion.questionText:(telLive&&lt?.thoughtExcerpt?lt.thoughtExcerpt:'');
@@ -488,7 +496,7 @@ function rGemPop(){
     const wakeBtn=t.hibernated?btn('bs xs','wk','Acordar',dl(l)):'';
     const retryBtn=telErr?btn('bs xs','gqa',lt?.streamHung?'Parar e Regenerar':'Regenerar',` data-qa="retry_turn"${dl(l)}`):'';
     const ed=U.eg===l?`<form class="gedit col" data-ge-form="${X(l)}" novalidate><input id="ge-t" class="inp inp-sm" name="title" value="${X(t.customTitle?t.title:'')}" placeholder="${X(t.title||'Auto-nomeação')}" aria-label="Título"/><input class="inp inp-sm" name="repo" list="repo-dl" value="${X(t.boundRepo||'')}" placeholder="Repositório" aria-label="Repositório"/><input class="inp inp-sm mono" name="url" type="url" value="${X(t.url||'')}" placeholder="URL Gemini" aria-label="URL"/>${E('btw',P('sub',t.customTitle?'Título fixado':'Auto-nomeação')+E('row',btn('bg sm','gec','Cancelar')+'<button type="submit" class="btn bp sm">Salvar</button>'))}</form>`:'';
-    return `<div class="grow col${ctr?' on':''}" data-drag-item="gem"${dl(l)}>${E('btw',`<div class="row" style="flex:1 1 auto;min-width:0"><span class="grip" data-drag-handle="gem"${dl(l)} title="Arrastar">${svg('gr','ico ixs')}</span>${B('gmain row',` data-a="gsw"${dl(l)} title="${X(t.title)}"`,dot(dTab(t))+P('gttl',X(t.title||l))+bg)}</div>`+E('row',retryBtn+wakeBtn+ta('sr',l,'Abrir na direita','sr')+ta('ge',l,'Editar','ed')+(t.hibernated?'':ta('hb',l,'Hibernar','mn'))+ta('cl',l,'Fechar','x')))}${subRow}${qPre}${ed}</div>`;
+    return `<div class="grow col${ctr?' on':''}" data-drag-item="gem"${dl(l)}>${E('btw',`<div class="row" style="flex:1 1 auto;min-width:0"><span class="grip" data-drag-handle="gem"${dl(l)} title="Arrastar">${svg('gr','ico ixs')}</span>${B('gmain row',` data-a="gsw"${dl(l)} title="${X(t.title)}"`,dot(dTab(t))+P('gttl',X(t.title||l))+bg)}</div>`+E('row',retryBtn+wakeBtn+pinBtn+ta('sr',l,'Abrir na direita','sr')+ta('ge',l,'Editar','ed')+(t.hibernated?'':ta('hb',l,'Hibernar','mn'))+ta('cl',l,'Fechar','x')))}${subRow}${qPre}${ed}</div>`;
   }).join('');
 }
 function rNb3Pill(){
@@ -519,7 +527,11 @@ function rTop(){
   rGemBtn();
   if(!dQ('tab-strip'))$('tab-strip').innerHTML=tTabs().map(t=>{
     const l=t.label,onT=l===S.act,sec=S.sp&&l===S.sec,pt=S.sp?(onT?P('ptag ctr','C'):sec?P('ptag dir','D'):''):'';
-    return `<div class="tab${onT?' on':''}${sec?' sec':''}${t.hibernated?' hib':''}" role="presentation" data-drag-item="top"${dl(l)}>${B('tab-sel',` role="tab" aria-selected="${onT}" data-a="sw"${dl(l)} title="${X(t.title)}"`,dot(dTab(t))+P('tab-t',X(t.title||l))+pt)}${P('row',ta('sr',l,'Abrir na direita','sr')+ta('cl',l,'Fechar','x'))}</div>`;
+    const isPin=isGemPinned(t);
+    const hasQ=isPin&&!t.hibernated&&(t.status==='waiting_question'||Boolean(t.pendingQuestion));
+    const qBadge=hasQ?P('bcnt qask num','?'):'';
+    const unpinBtn=isPin?B('ta pin-on',` data-a="gpin"${dl(l)} aria-label="Recolher para menu Gemini" title="Recolher para Gemini"`,svg('pin','ico ixs')):'';
+    return `<div class="tab${onT?' on':''}${sec?' sec':''}${t.hibernated?' hib':''}${isPin?' gem-pin':''}" role="presentation" data-drag-item="top"${dl(l)}>${B('tab-sel',` role="tab" aria-selected="${onT}" data-a="sw"${dl(l)} title="${X(t.title)}"`,dot(dTab(t))+P('tab-t',X(t.title||l))+qBadge+pt)}${P('row',unpinBtn+ta('sr',l,'Abrir na direita','sr')+ta('cl',l,'Fechar','x'))}</div>`;
   }).join('');
   sa($('b-split'),'aria-pressed',S.sp);
   $('b-swap').hidden=!S.sp;
@@ -553,12 +565,33 @@ function rCap(){
     cap.innerHTML=`${P('cc','Usage Monitor')}<span class="cd"></span>${P('ci','Instalar')}`;
   }
 }
+function rDockTab(){
+  const isTk=S.dockTab==='toolkit';
+  const tc=$('dk-tab-central'),tt=$('dk-tab-toolkit'),pc=$('dk-central-pane'),pt=$('dk-toolkit-pane');
+  if(tc){tc.classList.toggle('on',!isTk);sa(tc,'aria-selected',!isTk);}
+  if(tt){tt.classList.toggle('on',isTk);sa(tt,'aria-selected',isTk);}
+  if(pc)pc.hidden=isTk;
+  if(pt){
+    pt.hidden=!isTk;
+    if(isTk){
+      if(isT()){
+        pt.innerHTML=E('dk-tk-back col',dot('d-info')+P('pt','AGY Toolkit')+P('sub','Host ao vivo integrado no painel lateral.'));
+      }else{
+        const tk=S.tk||{cpuPct:0,gpuPct:0,ramPct:0,queueRunning:0,queuePending:0,activeJobs:[]};
+        pt.innerHTML=pnl('Host ao vivo e fila-build',`${+tk.queueRunning||0} rodando · ${+tk.queuePending||0} fila`,E('mrow',mc('CPU',fp(tk.cpuPct))+mc('GPU',fp(tk.gpuPct))+mc('RAM',fp(tk.ramPct)))+jobList(tk));
+      }
+    }
+  }
+  const otBtn=D.querySelector?.('[data-a="ot"]');
+  if(otBtn)sa(otBtn,'aria-pressed',isTk);
+}
 function rDockHd(){
   const w=isWarm(),r=+S.tk?.queueRunning||0,p=+S.tk?.queuePending||0,paused=Boolean(S.tk?.queuePaused);
   $('mcp-p').className=`pill${w?'':' cold'}`;$('mcp-p').innerHTML=dot(w?'d-ok':'d-warn')+P('',w?'MCP quente':'MCP frio');
   $('q-c').textContent=String(r);$('q-p').className=`pill num${paused?' cold':(r>0?' q':'')}`;$('q-p').title=`fila-build: ${r} rodando, ${p} fila${paused?' (pausada)':''}`;
   sa($('b-mute'),'aria-pressed',S.muted);$('b-on').hidden=S.muted;$('b-off').hidden=!S.muted;
   $('tun-bar').hidden=!isTunBad();
+  rDockTab();
 }
 function rDecs(){
   const items=getDecs(),qItems=getQuestions(items),tot=items.length+qItems.length,b=$('d-cnt'),slot=$('dec-slot');
@@ -965,6 +998,10 @@ function buildCmdItems(rawQuery){
     const sub=`${isTelLive(t)||isTelErr(t)?fmtTelSub(t):lTab(t)}${t.boundRepo?` · ${t.boundRepo}`:''}`;
     push('Abas e Conversas',`tab:${t.label}`,t.kind==='gemini'?'pls':t.kind==='colab'?'col':'hub',t.title||t.label,sub,`aba conversa tab ${t.boundRepo||''}`,t.hibernated?'Hibernada':(t.liveTelemetry?.detectedModel||''),()=>inv('switch_tab',{label:t.label}));
     if(t.label!==S.act)push('Abas e Conversas',`tabr:${t.label}`,'sr',`${t.title||t.label} na direita`,'Abrir aba no painel direito',`direita split painel ${t.boundRepo||''}`,'Direita',()=>inv('set_split_view',{enabled:true,secondaryLabel:t.label,ratio:S.sr}));
+    if(t.kind==='gemini'){
+      const pinNext=!t.pinnedAsTab;
+      push('Abas e Conversas',`pin:${t.label}`,'pin',pinNext?`Fixar "${t.title||t.label}" como aba`:`Recolher "${t.title||t.label}" para Gemini`,pinNext?'Transformar conversa Gemini em aba fixa na barra superior':'Voltar conversa para o menu suspenso Gemini',`fixar aba promover recolher desafixar gemini tab ${t.title||''} ${t.boundRepo||''}`,pinNext?'Aba':'Menu',()=>inv('set_gemini_tab_pinned',{label:t.label,pinned:pinNext}));
+    }
   });
   const qaTgt=resolveQaTarget();
   [
@@ -980,7 +1017,7 @@ function buildCmdItems(rawQuery){
     ['og','pls','Nova conversa Gemini','Abrir nova aba Gemini no workspace','gemini chat novo','',()=>inv('open_gemini_tab',{url:null,title:null,boundRepo:null})],
     ['oh','hub','Antigravity Local','Conectar às sessões locais','antigravity hub local','',()=>inv('open_antigravity_tab',{mode:'hub'})],
     ['or','rem','Antigravity Remoto','Abrir sessão remota na nuvem','antigravity remote cloud','',()=>inv('open_antigravity_tab',{mode:'remote'})],
-    ['ot','tk','AGY Toolkit','Monitor ao vivo e fila-build','toolkit monitor fila','',()=>inv('open_toolkit_tab')],
+    ['ot','tk','AGY Toolkit','Alternar aba Toolkit no painel lateral','toolkit monitor fila painel lateral dock','',()=>inv('set_dock_tab',{tab:S.dockTab==='toolkit'?'central':'toolkit'})],
     ['oc','col','Abrir Google Colab','Abrir notebook GPU/TPU no workspace','colab google notebook gpu tpu','',()=>inv('open_colab_tab',{url:null,title:null,boundRepo:null,splitRight:false})],
     ['ocr','sr','Abrir Colab na direita','Abrir Google Colab no painel direito dividido','colab direita split notebook','',()=>inv('open_colab_tab',{url:null,title:null,boundRepo:null,splitRight:true})],
     ['md','drv','Google Drive e lotes Colab','OAuth, arquivos no Drive, uploads e lotes vigiados','drive google colab oauth upload download lotes','',()=>oMod('drive-modal')],
@@ -1371,7 +1408,7 @@ async function subDec(key,label){
 }
 async function runFb(fbId,busyId,fn,okMsg){if(busyId)$(busyId).disabled=true;try{const r=await fn();if(r?.ok===false){setFb(fbId,r.error||r.message||r.reason||'Falha.','err');return{...r,ok:false,handled:true};}if(okMsg)setFb(fbId,typeof okMsg==='function'?okMsg(r):okMsg,'ok');return r;}catch(e){const msg=errTxt(e);setFb(fbId,msg,'err');return{ok:false,handled:true,error:msg};}finally{if(busyId)$(busyId).disabled=false;}}
 function mkRes(h,toV,app,stp){if(!h)return;let d=false,mv=false,raf=0,last=0,v=0;const cm=(x,f)=>{const t=now(),s=f||t-last>=50;if(s)last=t;app(x,s);};h.onpointerdown=e=>{if(e.button===0){d=true;mv=false;h.classList.add('drag');h.setPointerCapture?.(e.pointerId);e.preventDefault();}};h.onpointermove=e=>{if(d){mv=true;v=toV(e);if(!raf)raf=requestAnimationFrame(()=>{raf=0;cm(v,false);});}};h.onpointerup=h.onpointercancel=e=>{if(d){d=false;h.classList.remove('drag');h.releasePointerCapture?.(e.pointerId);if(raf){cancelAnimationFrame(raf);raf=0;}if(mv)cm(v,true);}};h.onkeydown=e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();cm(stp(e.key==='ArrowRight'?1:-1),true);}};}
-function setupDrag(el,k){let st=null;const tp=k==='top',DC=['drop-before','drop-after'],clr=()=>Q('.dragging,.drop-before,.drop-after',el).forEach(n=>n.classList.remove('dragging',...DC)),end=ok=>{if(!st)return;const c=st;st=null;clr();if(!c.on)return;dragEndTs=now();if(!ok||!c.t||c.t===c.l)return;const g=(tp?tTabs():gTabs()).map(t=>t.label),o=(tp?gTabs():tTabs()).map(t=>t.label),fi=g.indexOf(c.l);if(fi===-1)return;g.splice(fi,1);const ti=g.indexOf(c.t);if(ti===-1)return;g.splice(c.a?ti+1:ti,0,c.l);inv('reorder_tabs',{orderedLabels:tp?o.concat(g):g.concat(o)}).then(r=>{if(isA(r))patch({tabs:r});}).catch(NP);};on(el,'pointerdown',e=>{if(e.button!==0||(tp&&e.target.closest('.ta'))||(!tp&&!e.target.closest('[data-drag-handle="gem"]')))return;const it=e.target.closest(`[data-drag-item="${k}"]`);if(it)st={l:it.dataset.l,it,x:e.clientX,y:e.clientY,on:false,t:null,a:false};});on(W,'pointermove',e=>{if(!st)return;if(!st.on){if(Math.hypot(e.clientX-st.x,e.clientY-st.y)<6)return;st.on=true;st.it.classList.add('dragging');}const ns=[...Q(`[data-drag-item="${k}"]`,el)];ns.forEach(n=>n.classList.remove(...DC));st.t=null;for(const n of ns){if(n.dataset.l===st.l)continue;const rc=n.getBoundingClientRect(),hit=tp?(e.clientX>=rc.left-8&&e.clientX<=rc.right+8):(e.clientY>=rc.top-6&&e.clientY<=rc.bottom+6);if(hit){st.a=tp?(e.clientX>rc.left+rc.width/2):(e.clientY>rc.top+rc.height/2);n.classList.add(DC[st.a?1:0]);st.t=n.dataset.l;break;}}});on(W,'pointerup',()=>end(true));on(W,'pointercancel',()=>end(false));}
+function setupDrag(el,k){let st=null;const tp=k==='top',DC=['drop-before','drop-after'],clr=()=>Q('.dragging,.drop-before,.drop-after',el).forEach(n=>n.classList.remove('dragging',...DC)),end=ok=>{if(!st)return;const c=st;st=null;clr();if(!c.on)return;dragEndTs=now();if(!ok||!c.t||c.t===c.l)return;const g=(tp?tTabs():gTabs()).map(t=>t.label),gSet=new Set(g),o=S.tabs.map(t=>t.label).filter(lbl=>!gSet.has(lbl)),fi=g.indexOf(c.l);if(fi===-1)return;g.splice(fi,1);const ti=g.indexOf(c.t);if(ti===-1)return;g.splice(c.a?ti+1:ti,0,c.l);inv('reorder_tabs',{orderedLabels:tp?o.concat(g):g.concat(o)}).then(r=>{if(isA(r))patch({tabs:r});}).catch(NP);};on(el,'pointerdown',e=>{if(e.button!==0||(tp&&e.target.closest('.ta'))||(!tp&&!e.target.closest('[data-drag-handle="gem"]')))return;const it=e.target.closest(`[data-drag-item="${k}"]`);if(it)st={l:it.dataset.l,it,x:e.clientX,y:e.clientY,on:false,t:null,a:false};});on(W,'pointermove',e=>{if(!st)return;if(!st.on){if(Math.hypot(e.clientX-st.x,e.clientY-st.y)<6)return;st.on=true;st.it.classList.add('dragging');}const ns=[...Q(`[data-drag-item="${k}"]`,el)];ns.forEach(n=>n.classList.remove(...DC));st.t=null;for(const n of ns){if(n.dataset.l===st.l)continue;const rc=n.getBoundingClientRect(),hit=tp?(e.clientX>=rc.left-8&&e.clientX<=rc.right+8):(e.clientY>=rc.top-6&&e.clientY<=rc.bottom+6);if(hit){st.a=tp?(e.clientX>rc.left+rc.width/2):(e.clientY>rc.top+rc.height/2);n.classList.add(DC[st.a?1:0]);st.t=n.dataset.l;break;}}});on(W,'pointerup',()=>end(true));on(W,'pointercancel',()=>end(false));}
 
 function bindEvents(){
   Q('i[data-ic]').forEach(n=>{const k=n.dataset.ic;if(IC[k])n.outerHTML=svg(k,k==='chv'||k==='pls'||k==='stk'?'ico ixs':'ico');});
@@ -1404,7 +1441,10 @@ function bindEvents(){
     ocu:async d=>{const u=safeColabUrl(d.u);if(!u)return{ok:false,error:'URL do Colab inválida.'};if(U.mod==='drive-modal')await cMod();return inv('open_colab_tab',{url:u,title:null,boundRepo:d.repo||null,splitRight:false});},
     ocur:async d=>{const u=safeColabUrl(d.u);if(!u)return{ok:false,error:'URL do Colab inválida.'};if(U.mod==='drive-modal')await cMod();return inv('open_colab_tab',{url:u,title:null,boundRepo:d.repo||null,splitRight:true});},
     oh:()=>inv('open_antigravity_tab',{mode:'hub'}),or:()=>inv('open_antigravity_tab',{mode:'remote'}),
-    ot:()=>inv('open_toolkit_tab'),ou:()=>(S.um?.installed?inv('open_usage_panel_tab').then(r=>{inv('refresh_usage_monitor').catch(NP);return r;}):oMod('plugins-modal')),
+    dkt:d=>inv('set_dock_tab',{tab:d.t==='toolkit'?'toolkit':'central'}).then(r=>{if(r==='toolkit'||r==='central'){S.dockTab=r;rDockTab();}return r;}),
+    ot:()=>{const next=S.dockTab==='toolkit'?'central':'toolkit';return inv('set_dock_tab',{tab:next}).then(r=>{if(r==='toolkit'||r==='central'){S.dockTab=r;rDockTab();}return r;});},
+    gpin:d=>{const t=fTab(d.l);if(!t||t.kind!=='gemini')return;const next=!t.pinnedAsTab;return inv('set_gemini_tab_pinned',{label:d.l,pinned:next}).then(r=>{if(r&&r.label){t.pinnedAsTab=Boolean(r.pinnedAsTab);rAll();}return r;});},
+    ou:()=>(S.um?.installed?inv('open_usage_panel_tab').then(r=>{inv('refresh_usage_monitor').catch(NP);return r;}):oMod('plugins-modal')),
     mp:()=>oMod('plugins-modal'),mh:()=>oMod('host-modal'),md:()=>oMod('drive-modal'),mn3:()=>oMod('nb3-modal'),
     n3tog:()=>{U.nb3AddOpen=!U.nb3AddOpen;rNb3Modal();if(U.nb3AddOpen)$('n3-in')?.focus();},
     n3tab:d=>{U.nb3Tab=['queue','done','batches'].includes(d.t)?d.t:'queue';rNb3Modal(true);},
@@ -1444,7 +1484,7 @@ function bindEvents(){
     pu:d=>plg('update_third_party_plugin',d.s,`Plugin ${d.s} atualizado.`),
     pd:d=>{if(U.rm!==d.s){U.rm=d.s;clearTimeout(U.rt);U.rt=setTimeout(()=>{U.rm=null;if(U.mod==='plugins-modal')rPlugins();},4000);return rPlugins();}U.rm=null;clearTimeout(U.rt);return plg('remove_third_party_plugin',d.s,`Plugin ${d.s} removido.`);}
   };
-  const BUSY=new Set(['oh','or','og','ot','ou','oc','ocr','ocu','ocur','sw','gsw','sp','swp','sr','hb','wk','cl','cy','po','pu','pw','pws','rt','rg','doa','ddis','drs','ddl','cjc','n3r','n3p','n3imp','n3sup','dmdiff','dmvis','open-path']),LMSG={oh:'Iniciando Antigravity...',or:'Abrindo Remoto...',og:'Abrindo Gemini...',ot:'Abrindo Toolkit...',oc:'Abrindo Google Colab...',ocr:'Abrindo Colab na direita...',pw:'Abrindo workspace...',pws:'Abrindo workspace + Toolkit...'};
+  const BUSY=new Set(['oh','or','og','ot','dkt','gpin','ou','oc','ocr','ocu','ocur','sw','gsw','sp','swp','sr','hb','wk','cl','cy','po','pu','pw','pws','rt','rg','doa','ddis','drs','ddl','cjc','n3r','n3p','n3imp','n3sup','dmdiff','dmvis','open-path']),LMSG={oh:'Iniciando Antigravity...',or:'Abrindo Remoto...',og:'Abrindo Gemini...',ot:'Alternando Toolkit...',oc:'Abrindo Google Colab...',ocr:'Abrindo Colab na direita...',pw:'Abrindo workspace...',pws:'Abrindo workspace + Toolkit...'};
   on(D,'click',e=>{if(dragEndTs&&now()-dragEndTs<140){e.preventDefault();e.stopPropagation();}},true);
   on(D,'click',e=>{
     const ci=e.target.closest('[data-cmd-i]');
@@ -1512,6 +1552,7 @@ function patch(p){
   if('secondaryTabLabel'in p)S.sec=p.secondaryTabLabel;
   if(p.splitRatio!=null&&Number.isFinite(+p.splitRatio))setSpUi(p.splitRatio);
   if(p.dockWidth!=null&&Number.isFinite(+p.dockWidth))setDock(p.dockWidth);
+  if('dockTab'in p&&(p.dockTab==='toolkit'||p.dockTab==='central'))S.dockTab=p.dockTab;
   if(typeof p.muted==='boolean')S.muted=p.muted;
   if(p.ramGuardMinutes!=null&&Number.isFinite(+p.ramGuardMinutes))S.rg=Math.max(0,Math.min(240,Math.round(+p.ramGuardMinutes)));
   if(p.hostConfig)S.hc={...S.hc,...p.hostConfig};
@@ -1543,7 +1584,7 @@ async function bindTauri(){
 }
 async function init(){
   if(W.__AGY_UI_TEST__){
-    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtBytes,fmtRate,fmtStorage,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
+    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtBytes,fmtRate,fmtStorage,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rDockTab,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
     return;
   }
   bindEvents();setDock(S.dw);setSpUi(S.sr);rWinCtrls();

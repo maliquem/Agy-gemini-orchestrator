@@ -5,6 +5,7 @@ use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewBuilder, We
 use url::Url;
 
 pub const TOP_BAR_HEIGHT: f64 = 70.0;
+pub const DOCK_HEADER_HEIGHT: f64 = 44.0;
 pub const DEFAULT_DOCK_WIDTH: f64 = 388.0;
 pub const MIN_DOCK_WIDTH: f64 = 320.0;
 pub const MAX_DOCK_WIDTH: f64 = 520.0;
@@ -227,6 +228,8 @@ pub struct TabEntry {
     pub repo_binding_source: Option<String>,
     #[serde(default)]
     pub auto_continue: bool,
+    #[serde(default)]
+    pub pinned_as_tab: bool,
     pub status: TabStatus,
     pub hibernated: bool,
     #[serde(default)]
@@ -287,6 +290,21 @@ pub fn compute_stage_bounds(win_w: f64, win_h: f64, dock_width: f64) -> StageBou
         y: TOP_BAR_HEIGHT,
         width: stage_w,
         height: stage_h,
+    }
+}
+
+/// Compute exact logical coordinates for the left dock body pane (used when Toolkit is active in the dock).
+pub fn compute_dock_body_bounds(_win_w: f64, win_h: f64, dock_width: f64) -> StageBounds {
+    let clamped_dock = clamp_dock_width(dock_width);
+    let y = TOP_BAR_HEIGHT + DOCK_HEADER_HEIGHT;
+    let width = (clamped_dock - 1.0).max(240.0);
+    let height = (win_h - y).max(160.0);
+    StageBounds {
+        dock_width: clamped_dock,
+        x: 0.0,
+        y,
+        width,
+        height,
     }
 }
 
@@ -668,6 +686,20 @@ fn current_main_stage_bounds(app: &AppHandle, dock_width: f64) -> Result<StageBo
     Ok(current_main_dual_stage_bounds(app, dock_width, false, DEFAULT_SPLIT_RATIO)?.primary)
 }
 
+/// Compute target StageBounds for the dock Toolkit child WebView inside window `"main"`.
+pub fn resolve_dock_toolkit_bounds(app: &AppHandle, dock_width: f64) -> Result<StageBounds, String> {
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let scale = main_win.scale_factor().unwrap_or(1.0).max(0.5);
+    let phys = main_win
+        .inner_size()
+        .map_err(|e| format!("Failed reading window size: {e}"))?;
+    let win_w = (phys.width as f64) / scale;
+    let win_h = (phys.height as f64) / scale;
+    Ok(compute_dock_body_bounds(win_w, win_h, dock_width))
+}
+
 /// Static Trusted-Types-safe script notifying a visibility-aware child WebView (`toolkit-monitor`)
 /// whether it is currently shown on stage (`visible = true`) or parked off-screen (`visible = false`).
 /// Deduplicates repeated relayout calls via `window.__AGY_DESKTOP_VISIBLE__`.
@@ -1019,7 +1051,8 @@ pub fn open_or_focus_child_webview_in_bounds(
     Ok(())
 }
 
-/// Re-apply single or dual-stage geometry across all live child WebViews (resize, splitter drag, split toggle, or overlay).
+/// Re-apply single, dual-stage, or dock-hosted Toolkit geometry across all live child WebViews
+/// (resize, splitter drag, split toggle, dock tab switch, or overlay).
 #[allow(clippy::too_many_arguments)]
 pub fn relayout_all_children(
     app: &AppHandle,
@@ -1030,6 +1063,7 @@ pub fn relayout_all_children(
     split_enabled: bool,
     split_ratio: f64,
     overlay_open: bool,
+    dock_toolkit_active: bool,
 ) {
     let effective_split = split_enabled
         && secondary_label.is_some()
@@ -1039,7 +1073,16 @@ pub fn relayout_all_children(
     else {
         return;
     };
+    let dock_bounds = if dock_toolkit_active {
+        resolve_dock_toolkit_bounds(app, dock_width).ok()
+    } else {
+        None
+    };
+    let mut handled_toolkit = false;
     for label in all_tab_labels {
+        if label == "toolkit-monitor" {
+            handled_toolkit = true;
+        }
         if !overlay_open && active_label == Some(label.as_str()) {
             position_webview(app, label, dual.primary);
         } else if !overlay_open
@@ -1051,8 +1094,25 @@ pub fn relayout_all_children(
             } else {
                 park_webview(app, label);
             }
+        } else if !overlay_open && dock_toolkit_active && label == "toolkit-monitor" {
+            if let Some(db) = dock_bounds {
+                position_webview(app, label, db);
+            } else {
+                park_webview(app, label);
+            }
         } else {
             park_webview(app, label);
+        }
+    }
+    if !handled_toolkit && app.get_webview("toolkit-monitor").is_some() {
+        if !overlay_open && dock_toolkit_active {
+            if let Some(db) = dock_bounds {
+                position_webview(app, "toolkit-monitor", db);
+            } else {
+                park_webview(app, "toolkit-monitor");
+            }
+        } else {
+            park_webview(app, "toolkit-monitor");
         }
     }
 }
@@ -1634,5 +1694,27 @@ mod tests {
             classify_navigation_request(TabKind::Gemini, &spoof),
             NavigationDecision::OpenExternallyAndCancel
         );
+    }
+
+    #[test]
+    fn computes_dock_body_bounds_and_clamps_extremes() {
+        let b = compute_dock_body_bounds(1440.0, 900.0, 388.0);
+        assert_eq!(b.dock_width, 388.0);
+        assert_eq!(b.x, 0.0);
+        assert_eq!(b.y, TOP_BAR_HEIGHT + DOCK_HEADER_HEIGHT);
+        assert_eq!(b.y, 114.0);
+        assert_eq!(b.width, 387.0);
+        assert_eq!(b.height, 786.0);
+
+        let b_low = compute_dock_body_bounds(1366.0, 768.0, 100.0);
+        assert_eq!(b_low.dock_width, MIN_DOCK_WIDTH);
+        assert_eq!(b_low.width, MIN_DOCK_WIDTH - 1.0);
+
+        let b_high = compute_dock_body_bounds(1366.0, 768.0, 900.0);
+        assert_eq!(b_high.dock_width, MAX_DOCK_WIDTH);
+        assert_eq!(b_high.width, MAX_DOCK_WIDTH - 1.0);
+
+        let b_tiny = compute_dock_body_bounds(500.0, 180.0, 388.0);
+        assert_eq!(b_tiny.height, 160.0);
     }
 }
