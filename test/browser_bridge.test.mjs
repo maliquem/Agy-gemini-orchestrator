@@ -7119,3 +7119,163 @@ test('26. Wave 2 Slice B: /bridge/mcp-health + mcp_health_changed SSE, coordinat
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test('27. POST /bridge/tab-state tracks pendingPermission, emits permissionChanged SSE, and clears on resolution', async () => {
+  const tmp = makeTempDir('bridge-perm-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  initRepo(repo);
+
+  const config = loadConfig({
+    allowedRepos: [repo],
+    host: '127.0.0.1',
+    port: 0,
+    noAuth: true,
+    ignoreConfigFile: true,
+    executionBackend: 'cli',
+  });
+  const store = new OrchestratorStore(dataDir);
+  const executor = new LoopExecutor({ store, config });
+  const { server } = createOrchestratorHttpServer({ config, store, executor });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const postHeaders = { 'Content-Type': 'application/json', 'X-Agy-Bridge-Client': 'agy-tauri-app' };
+  const ac = new AbortController();
+  let sseReader = null;
+
+  try {
+    const sseRes = await fetch(`${base}/bridge/events?stream=1`, {
+      headers: { Accept: 'text/event-stream', 'X-Agy-Bridge-Client': 'agy-tauri-app' },
+      signal: ac.signal,
+    });
+    sseReader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const sseEvents = [];
+    const pumpSse = async (pred) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (pred(sseEvents)) return;
+        const { value, done } = await Promise.race([
+          sseReader.read(),
+          new Promise((r) => setTimeout(() => r({ value: null, done: false }), 100)),
+        ]);
+        if (done) break;
+        if (value) {
+          sseBuf += decoder.decode(value, { stream: true });
+          const frames = sseBuf.split('\n\n');
+          sseBuf = frames.pop() || '';
+          for (const frame of frames) {
+            let event = 'message';
+            let dataStr = '';
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event: ')) event = line.slice(7).trim();
+              else if (line.startsWith('data: ')) dataStr += line.slice(6);
+            }
+            if (dataStr) {
+              try { sseEvents.push({ event, data: JSON.parse(dataStr) }); } catch {}
+            }
+          }
+        }
+      }
+      assert.ok(pred(sseEvents), `Timed out waiting for SSE. Got: ${sseEvents.map((e) => e.event).join(',')}`);
+    };
+
+    await pumpSse((evs) => evs.some((e) => e.event === 'bridge_hello'));
+
+    // 1. Report pendingPermission -> pendingPermissions populated + SSE permissionChanged: true
+    const permRes = await (
+      await fetch(`${base}/bridge/tab-state`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          source: 'desktop',
+          tabs: [
+            {
+              label: 'gemini-perm-1',
+              title: 'MCP Tool Chat',
+              url: 'https://gemini.google.com/app/permchat1',
+              status: 'waiting_permission',
+              hibernated: false,
+              pendingPermission: {
+                kind: 'permission_request',
+                promptText: 'Permitir acesso ao token ghp_1234567890abcdefghij?',
+                actionButtons: ['Permitir uma vez', 'Negar'],
+                source: 'dialog',
+                permissionHash: 'perm_h1',
+              },
+            },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(permRes.ok, true);
+    assert.equal(permRes.pendingPermissions.length, 1);
+    assert.doesNotMatch(permRes.pendingPermissions[0].pendingPermission.promptText, /ghp_1234567890/);
+    assert.deepEqual(permRes.pendingPermissions[0].pendingPermission.actionButtons, ['Permitir uma vez', 'Negar']);
+
+    await pumpSse((evs) =>
+      evs.some((e) => e.event === 'gemini_tab_updated' && e.data.data.permissionChanged === true && e.data.data.pendingPermissionsCount === 1),
+    );
+
+    // 2. Duplicate identical push -> emittedCount === 0 (deduplicated)
+    const dupRes = await (
+      await fetch(`${base}/bridge/tab-state`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          source: 'desktop',
+          tabs: [
+            {
+              label: 'gemini-perm-1',
+              title: 'MCP Tool Chat',
+              url: 'https://gemini.google.com/app/permchat1',
+              status: 'waiting_permission',
+              hibernated: false,
+              pendingPermission: {
+                kind: 'permission_request',
+                promptText: 'Permitir acesso ao token ghp_1234567890abcdefghij?',
+                actionButtons: ['Permitir uma vez', 'Negar'],
+                source: 'dialog',
+                permissionHash: 'perm_h1',
+              },
+            },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(dupRes.emittedCount, 0);
+
+    // 3. Clearing pendingPermission -> pendingPermissions empty + SSE permissionChanged: true
+    const clearRes = await (
+      await fetch(`${base}/bridge/tab-state`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          source: 'desktop',
+          tabs: [
+            {
+              label: 'gemini-perm-1',
+              title: 'MCP Tool Chat',
+              url: 'https://gemini.google.com/app/permchat1',
+              status: 'idle',
+              hibernated: false,
+              pendingPermission: null,
+            },
+          ],
+        }),
+      })
+    ).json();
+    assert.equal(clearRes.pendingPermissions.length, 0);
+    await pumpSse((evs) =>
+      evs.some((e) => e.event === 'gemini_tab_updated' && e.data.data.permissionChanged === true && e.data.data.pendingPermissionsCount === 0),
+    );
+  } finally {
+    ac.abort();
+    await sseReader?.cancel?.().catch(() => {});
+    await executor.shutdown();
+    await new Promise((r) => server.close(r));
+    resetBridgeStatusCaches();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});

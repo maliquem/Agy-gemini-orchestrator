@@ -607,7 +607,7 @@
   const CLARIFICATION_RULES = [
     {
       rule: 'clarification_pt_could_confirm',
-      re: /\bpod(?:e|eria)\s+(?:me\s+)?(?:confirmar|informar|esclarecer|enviar|dizer|especificar|detalhar|compartilhar)\b/i,
+      re: /\b(?:pod(?:e|eria)|me)\s+(?:me\s+)?(?:confirmar|confirme|informar|informe|esclarecer|esclareca|enviar|dizer|especificar|detalhar|compartilhar)\b/i,
     },
     {
       rule: 'clarification_pt_before_proceed',
@@ -616,6 +616,14 @@
     {
       rule: 'clarification_pt_need_info',
       re: /\bpreciso\s+(?:saber|confirmar|entender|que\s+(?:voce\s+)?(?:confirme|informe|envie|esclareca|diga))\b/i,
+    },
+    {
+      rule: 'clarification_pt_which_prefer',
+      re: /\bqua(?:l|is)\s+(?:(?:das?|dos?|dessas?|destas?|desses?|destes?)\s+)?(?:opco(?:es)?|opcao|alternativas?|abordagens?|abordagem|caminhos?|estrategias?|modelos?|formatos?|arquiteturas?|voce)?[^.!?\n]{0,100}\b(?:prefere|escolhe|deseja|quer|gostaria|devo\s+usar|devemos\s+usar)\b[^.!?\n]{0,40}\?/i,
+    },
+    {
+      rule: 'clarification_pt_how_proceed',
+      re: /\bcomo\s+(?:voce\s+)?(?:prefere|quer|deseja)\s+(?:proceder|prosseguir|seguir|continuar|fazer|resolver|estruturar|configurar)\b/i,
     },
     {
       rule: 'clarification_pt_which_what',
@@ -630,23 +638,31 @@
       re: /\bbefore\s+(?:i|we)\s+(?:proceed|continue|apply|make\s+changes)\b(?=[\s\S]*(?:\?|\b(?:need|clarify|confirm|provide|share|specify|which|what|let\s+me\s+know|tell\s+me)\b))/i,
     },
     {
+      rule: 'clarification_en_which_prefer',
+      re: /\bwhich\s+(?:of\s+(?:these|the)\s+)?(?:option|options|one|alternative|alternatives|approach|approaches|path|paths|model|models|format|formats)?[^.!?\n]{0,80}\b(?:do\s+you|would\s+you)\s+prefer\b/i,
+    },
+    {
+      rule: 'clarification_en_how_proceed',
+      re: /\bhow\s+would\s+you\s+like\s+(?:me\s+)?to\s+(?:proceed|continue|handle|approach|structure)\b/i,
+    },
+    {
       rule: 'clarification_en_which_should_i',
       re: /\bwhich\b[^.!?\n]{1,120}\b(?:should|do\s+you\s+want\s+me\s+to|shall)\s+(?:i|we)\b/i,
     },
     {
       rule: 'clarification_en_need_info',
-      re: /\b(?:i\s+need\s+to\s+know|need\s+you\s+to\s+(?:clarify|confirm|provide|specify)|please\s+(?:clarify|confirm|provide|specify))\b/i,
+      re: /\b(?:i\s+need\s+to\s+know|need\s+you\s+to\s+(?:clarify|confirm|provide|specify)|please\s+(?:clarify|confirm|provide|specify|let\s+me\s+know))\b/i,
     },
   ];
 
   const CONFIRMATION_RULES = [
     {
       rule: 'confirmation_pt_may_i',
-      re: /\bposso\s+(?:apagar|remover|deletar|excluir|alterar|modificar|aplicar|commitar|fazer\s+commit|continuar|prosseguir|executar|rodar|sobrescrever|substituir|criar|enviar|publicar|mesclar|mergear)\b[^.!?]{0,160}\?/i,
+      re: /\b(?:posso|podemos)\s+(?:apagar|remover|deletar|excluir|alterar|modificar|aplicar|commitar|fazer\s+commit|continuar|prosseguir|seguir|avancar|ir\s+adiante|fazer\s+isso|comecar|iniciar|testar|instalar|atualizar|abrir|executar|rodar|sobrescrever|substituir|criar|enviar|publicar|mesclar|mergear)\b[^.!?]{0,160}\?/i,
     },
     {
       rule: 'confirmation_pt_want_me_to',
-      re: /\b(?:deseja|quer|gostaria)\s+que\s+(?:eu|a\s+gente)\b[^.!?]{1,160}\?/i,
+      re: /\b(?:deseja|quer|gostaria)\s+(?:que\s+(?:eu|a\s+gente)|prosseguir|continuar|avancar|executar|aplicar|seguir)\b[^.!?]{0,160}\?/i,
     },
     {
       rule: 'confirmation_pt_do_you_confirm',
@@ -654,19 +670,23 @@
     },
     {
       rule: 'confirmation_pt_should_i',
-      re: /\bdevo\s+(?:usar|manter|remover|apagar|alterar|aplicar|continuar|prosseguir|seguir|ignorar|substituir|criar|rodar)\b[^.!?]{0,140}\?/i,
+      re: /\bdevo\s+(?:usar|manter|remover|apagar|alterar|aplicar|continuar|prosseguir|seguir|avancar|iniciar|comecar|ignorar|substituir|criar|rodar|executar)\b[^.!?]{0,140}\?/i,
     },
     {
       rule: 'confirmation_pt_prefer_that',
-      re: /\b(?:voce\s+)?prefere\s+que\b[^.!?]{1,160}\?/i,
+      re: /\b(?:voce\s+)?prefere\s+(?:que|[^\n.!?]{1,120}\bou\b)[^.!?]{0,80}\?/i,
+    },
+    {
+      rule: 'confirmation_pt_ok_if_i',
+      re: /\btudo\s+bem\s+se\s+(?:eu|a\s+gente)\b[^.!?]{1,140}\?/i,
     },
     {
       rule: 'confirmation_en_should_i',
-      re: /\bshould\s+(?:i|we)\s+(?:delete|remove|apply|use|keep|update|modify|overwrite|commit|proceed|continue|run|create|replace)\b[^.!?]{0,140}\?/i,
+      re: /\bshould\s+(?:i|we)\s+(?:delete|remove|apply|use|keep|update|modify|overwrite|commit|proceed|continue|run|execute|install|create|replace|start|begin)\b[^.!?]{0,140}\?/i,
     },
     {
       rule: 'confirmation_en_do_you_want',
-      re: /\bdo\s+you\s+want\s+(?:me|us)\s+to\b[^.!?]{1,160}\?/i,
+      re: /\bdo\s+you\s+(?:want\s+(?:me|us)\s+to|prefer\b)[^.!?]{1,160}\?/i,
     },
     {
       rule: 'confirmation_en_would_you_like',
@@ -674,13 +694,20 @@
     },
     {
       rule: 'confirmation_en_can_i',
-      re: /\b(?:can|may)\s+i\s+(?:go\s+ahead|proceed|delete|remove|apply|continue|commit|overwrite)\b[^.!?]{0,140}\?/i,
+      re: /\b(?:can|may)\s+i\s+(?:go\s+ahead|proceed|continue|delete|remove|apply|run|execute|install|commit|overwrite|start)\b[^.!?]{0,140}\?/i,
+    },
+    {
+      rule: 'confirmation_en_ok_to_proceed',
+      re: /\b(?:(?:is\s+it\s+)?(?:ok|okay)\s+(?:to\s+proceed|if\s+i)|ready\s+for\s+me\s+to)\b[^.!?]{0,140}\?/i,
     },
     {
       rule: 'confirmation_en_shall_i',
       re: /\bshall\s+(?:i|we)\b[^.!?]{1,160}\?/i,
     },
   ];
+
+  const BRIEF_RESPONSE_NUDGE_RE =
+    /^(?:(?:por\s+favor[,\s]+)?(?:responda|me\s+diga|informe|indique|escolha|selecione|aguardo\s+(?:a\s+)?sua\s+(?:resposta|confirmacao|escolha|decisao)|aguardando\s+(?:a\s+)?sua\s+(?:resposta|confirmacao|escolha|decisao)|please\s+reply|reply\s+with|tell\s+me|let\s+me\s+know|waiting\s+for\s+your\s+(?:reply|response|answer|confirmation|choice|decision)|awaiting\s+your\s+(?:reply|response|answer|confirmation))[^!?]{0,90}\.?)$/i;
 
   function stripExplicitQuestionTags(text) {
     return String(text || '')
@@ -961,7 +988,8 @@
       const lastHasQuestionOrRequest =
         lastPara.includes('?') ||
         matchesClarificationOrConfirmation(normLast) ||
-        isBulletOrNumberedListBlock(lastPara);
+        isBulletOrNumberedListBlock(lastPara) ||
+        BRIEF_RESPONSE_NUDGE_RE.test(normLast);
       if (!lastHasQuestionOrRequest) {
         activeParagraphs = [lastPara];
       }
@@ -972,9 +1000,21 @@
 
     if (activeText.includes('?') && !/\?\s*$/.test(activeText)) {
       const afterLastQ = activeText.slice(activeText.lastIndexOf('?') + 1).trim();
+      const afterLines = afterLastQ
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const allAfterBulletsOrNudge =
+        afterLines.length > 0 &&
+        afterLines.every(
+          (ln) =>
+            BULLET_OR_NUMBERED_LINE_RE.test(ln) ||
+            BRIEF_RESPONSE_NUDGE_RE.test(normalizeTextForMatch(ln)),
+        );
       if (
         afterLastQ &&
         !isBulletOrNumberedListBlock(afterLastQ) &&
+        !allAfterBulletsOrNudge &&
         !/^\([^)]{1,40}\)\.?$/.test(afterLastQ) &&
         !matchesClarificationOrConfirmation(normalizeTextForMatch(afterLastQ))
       ) {
@@ -1068,6 +1108,105 @@
     }
 
     return null;
+  }
+
+  // --- Permission / Tool-Authorization Detection (Pure Core) ---
+  const PERM_STRONG_ALLOW_RE =
+    /^(?:allow|allow once|always allow|allow always|allow for this (?:chat|conversation)|allow access|grant|grant access|grant permission|authorize|approve|permitir|permitir uma vez|permitir sempre|sempre permitir|permitir neste chat|permitir nesta conversa|permitir acesso|conceder|conceder acesso|conceder permissao|autorizar|aprovar)$/i;
+  const PERM_CONDITIONAL_ALLOW_RE =
+    /^(?:confirm|confirmar|accept|aceitar|run|run code|execute|executar|executar codigo|continue|continuar|proceed|prosseguir|ok,? allow|ok,? permit)$/i;
+  const PERM_DENY_RE =
+    /^(?:deny|don'?t allow|do not allow|decline|reject|block|cancel|not now|dismiss|negar|nao permitir|recusar|rejeitar|bloquear|cancelar|agora nao|dispensar)$/i;
+  const PERM_EXCLUDE_BTN_RE =
+    /^(?:copiar|copy|gostei|like|dislike|compartilhar|share|ouvir|listen|mais|more|editar|edit|regenerar|regenerate|tentar novamente|try again|continuar gerando|continue generating|nova conversa|new chat|novo chat|fechar|close|enviar|send|salvar|save|stop|parar|interromper)\b/i;
+  const PERM_NOISE_TEXT_RE =
+    /\b(?:cookie|cookies|privacy policy|politica de privacidade|terms of service|termos de servico|rate this response|avaliar resposta|send feedback|enviar feedback|keyboard shortcuts|atalhos de teclado|upgrade to gemini|gemini advanced|google one|subscribe now|assinar agora|manage cookies|gerenciar cookies|accept all cookies|aceitar todos os cookies|rejeitar todos)\b/i;
+  const PERM_CONTEXT_CUE_RE =
+    /\b(?:permission|permissions|permissao|permissoes|authorize|authorization|autorizar|autorizacao|approve|approval|aprovar|aprovacao|access|acesso|acessar|allow\s+(?:gemini|this|the|access|tool|extension|app|mcp)|permitir\s+(?:que|este|esta|o|a|acesso)|wants?\s+to\s+(?:use|access|run|execute|connect|call)|would\s+like\s+to\s+(?:use|access|run|execute|connect|call)|quer\s+(?:usar|acessar|executar|conectar|chamar)|deseja\s+(?:usar|acessar|executar|conectar|chamar|continuar|confirmar)|confirm\s+(?:this|the|that|running|executing|tool|action|access)|confirmar\s+(?:esta|este|que|a\s+execucao|o\s+acesso)|run\s+this\s+(?:code|command|tool|action|extension)|execute\s+(?:this|the)\s+(?:code|command|tool|action)|executar\s+(?:este|esta|o|a)\s+(?:codigo|comando|ferramenta|acao|extensao)|connected\s+app|aplicativo\s+conectado|app\s+conectado|workspace|google\s+drive|gmail|calendar|agenda|mcp|oauth|tool\s+call|chamar\s+ferramenta|ferramenta|extension|extensao|grant\s+(?:access|permission)|conceder\s+(?:acesso|permissao)|trust\s+this|confiar\s+neste|action\s+required|acao\s+necessaria)\b/i;
+
+  function evaluatePermissionCandidate({ text = '', buttonLabels = [], source = 'inline_confirmation' } = {}) {
+    const rawText = String(text || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const normText = normalizeTextForMatch(rawText);
+    if (normText && PERM_NOISE_TEXT_RE.test(normText)) {
+      return null;
+    }
+
+    const seenBtns = new Set();
+    const actionButtons = [];
+    const strongAllow = [];
+    const condAllow = [];
+    const denyBtns = [];
+    for (const rawLbl of Array.isArray(buttonLabels) ? buttonLabels : []) {
+      const clean = String(rawLbl || '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 64);
+      const norm = normalizeTextForMatch(clean);
+      if (!norm || norm.length > 48 || seenBtns.has(norm) || PERM_EXCLUDE_BTN_RE.test(norm)) {
+        continue;
+      }
+      seenBtns.add(norm);
+      const isStrong = PERM_STRONG_ALLOW_RE.test(norm);
+      const isCond = !isStrong && PERM_CONDITIONAL_ALLOW_RE.test(norm);
+      const isDeny = !isStrong && !isCond && PERM_DENY_RE.test(norm);
+      if (isStrong) {
+        strongAllow.push(clean);
+        actionButtons.push(clean);
+      } else if (isCond) {
+        condAllow.push(clean);
+        actionButtons.push(clean);
+      } else if (isDeny) {
+        denyBtns.push(clean);
+        actionButtons.push(clean);
+      }
+    }
+
+    const hasStrong = strongAllow.length > 0;
+    const hasCond = condAllow.length > 0;
+    const hasDeny = denyBtns.length > 0;
+    const hasContextCue = Boolean(normText && PERM_CONTEXT_CUE_RE.test(normText));
+
+    let matchedRule = null;
+    if (source === 'dialog' || source === 'permission_card') {
+      if (hasStrong) {
+        matchedRule = `${source}_strong_allow`;
+      } else if (hasCond && (hasDeny || hasContextCue)) {
+        matchedRule = hasContextCue ? `${source}_contextual_confirm` : `${source}_confirm_pair`;
+      }
+    } else if (source === 'inline_confirmation') {
+      if (hasStrong && (hasDeny || hasContextCue)) {
+        matchedRule = hasDeny ? 'inline_allow_deny_pair' : 'inline_contextual_allow';
+      } else if (hasCond && hasDeny && hasContextCue) {
+        matchedRule = 'inline_contextual_confirm_pair';
+      }
+    }
+
+    if (!matchedRule) return null;
+
+    let promptText = rawText;
+    for (const btnLbl of actionButtons) {
+      if (!btnLbl) continue;
+      const escaped = btnLbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      promptText = promptText.replace(new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'gi'), ' ');
+    }
+    promptText = promptText.replace(/\s+/g, ' ').trim();
+    if (!promptText || promptText.length < 6) {
+      promptText = rawText || 'Gemini aguarda sua permissão para continuar.';
+    }
+    promptText = trimExcerptToMax(promptText, 360);
+
+    return {
+      kind: 'permission_request',
+      promptText,
+      actionButtons: actionButtons.slice(0, 6),
+      source,
+      matchedRule,
+      confidence: 'high',
+    };
   }
 
   function normalizeDecisionCard(raw) {
@@ -1177,7 +1316,13 @@
   const DECISION_CARD_SELECTOR =
     'clarification-card, ask-question, ask-question-card, question-card, elicitation-card, elicitations-group, structured-question, multiple-choice-card, confirmation-card, tool-confirmation, action-confirmation, [data-test-id*="clarification" i], [data-test-id*="ask-question" i], [data-test-id*="ask_question" i], [data-test-id*="elicitation" i], [data-test-id*="confirmation" i]';
   const CONFIRM_CARD_BTN_RE =
-    /^(?:confirmar|confirm|permitir|allow|aprovar|approve|autorizar|authorize|negar|deny|recusar|reject|pular|skip|enviar resposta|submit|continuar com selecao)$/i;
+    /^(?:confirmar|confirm|permitir|allow|allow once|always allow|allow always|allow for this (?:chat|conversation)|allow access|permitir uma vez|permitir sempre|sempre permitir|permitir neste chat|permitir nesta conversa|permitir acesso|grant|grant access|grant permission|conceder|conceder acesso|conceder permissao|aprovar|approve|autorizar|authorize|aceitar|accept|executar|executar codigo|run|run code|execute|negar|deny|don'?t allow|do not allow|nao permitir|recusar|reject|decline|bloquear|block|pular|skip|enviar resposta|submit|continuar com selecao)$/i;
+  const PERMISSION_DIALOG_SELECTOR =
+    '[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane [role="dialog"], .cdk-overlay-pane [role="alertdialog"], .cdk-overlay-pane mat-dialog-container';
+  const PERMISSION_CARD_SELECTOR =
+    'permission-card, permission-prompt, tool-confirmation, confirmation-card, action-confirmation, extension-confirmation, mcp-consent, oauth-consent, consent-card, approval-card, [data-test-id*="permission" i], [data-test-id*="approval" i], [data-test-id*="consent" i], [data-test-id*="tool-confirm" i], [data-test-id*="action-confirm" i], [data-test-id*="tool-auth" i], [data-test-id*="extension-auth" i], [data-test-id*="confirmation" i]';
+  const PERMISSION_INLINE_CONTAINER_SELECTOR =
+    '[class*="permission" i], [class*="consent" i], [class*="approval" i], [class*="tool-confirm" i], [class*="extension-confirm" i], [role="region"]';
   const NON_TEXT_INPUT_TYPES = new Set([
     'hidden', 'radio', 'checkbox', 'file', 'button', 'submit', 'reset', 'image', 'range', 'color',
   ]);
@@ -1221,6 +1366,9 @@
     lastDecisionCardSignature: '',
     lastPendingQuestion: null,
     lastPendingQuestionSignature: '',
+    lastPendingPermission: null,
+    lastPendingPermissionSignature: '',
+    wasStreaming: false,
     lastConversationTitle: '',
     lastSelectorHealthOverall: 'healthy',
     streamStartedAt: 0,
@@ -1236,6 +1384,8 @@
   let heartbeatTimer = null;
   let typingHandler = null;
   let decisionInteractionHandler = null;
+  let permissionClickHandler = null;
+  let visibilityChangeHandler = null;
   let isTornDown = false;
 
   function syncChatUrl() {
@@ -1254,6 +1404,9 @@
     state.lastDecisionCardSignature = '';
     state.lastPendingQuestion = null;
     state.lastPendingQuestionSignature = '';
+    state.lastPendingPermission = null;
+    state.lastPendingPermissionSignature = '';
+    state.wasStreaming = false;
     state.lastConversationTitle = '';
     state.streamStartedAt = 0;
     state.lastStreamGrowthAt = 0;
@@ -2747,6 +2900,143 @@
     });
   }
 
+  function buildPendingPermissionSignature(pp) {
+    if (!pp) return '';
+    return JSON.stringify({
+      kind: pp.kind,
+      promptText: pp.promptText,
+      actionButtons: pp.actionButtons,
+      source: pp.source,
+      permissionHash: pp.permissionHash,
+    });
+  }
+
+  function collectCandidateButtonsForPermission(container) {
+    const out = [];
+    const seen = new Set();
+    const rawBtns = deepQuerySelectorAll(container, 'button, [role="button"]', {
+      maxDepth: 3,
+      skipHost: true,
+      allMatches: true,
+    });
+    for (const btn of rawBtns) {
+      if (!btn || seen.has(btn) || btn.closest?.(`#${HOST_ID}`)) continue;
+      if (isControlDisabled(btn) || !isElementEffectivelyVisible(btn)) continue;
+      seen.add(btn);
+      const label = getControlLabel(btn) || String(btn.getAttribute?.('aria-label') || '').trim();
+      if (label) out.push(label);
+    }
+    return out;
+  }
+
+  function detectPendingPermission() {
+    const doc = getDoc();
+    if (!doc) return null;
+
+    const finalize = (candidate) => {
+      if (!candidate) return null;
+      const permissionHash = fnv1aHash(
+        `${state.chatId || ''}:perm:${candidate.source}:${candidate.promptText}:${candidate.actionButtons.join('|')}`,
+      );
+      const prev = state.lastPendingPermission;
+      const samePerm = prev && prev.permissionHash === permissionHash;
+      return {
+        ...candidate,
+        permissionHash,
+        detectedAt: samePerm && prev.detectedAt ? prev.detectedAt : new Date().toISOString(),
+      };
+    };
+
+    // 1. Active overlay dialogs ([role="dialog"], [role="alertdialog"], mat-dialog-container)
+    // Intentionally NOT gated by isStreamingNow or latestTurnRole because MCP/tool permission
+    // modals open mid-stream and inside .cdk-overlay-container AFTER the composer!
+    const dialogs = deepQuerySelectorAll(doc, PERMISSION_DIALOG_SELECTOR, {
+      maxDepth: 4,
+      skipHost: true,
+      allMatches: true,
+    });
+    for (let i = dialogs.length - 1; i >= 0; i--) {
+      const dlg = dialogs[i];
+      if (!dlg || dlg.closest?.(`#${HOST_ID}`) || !isElementEffectivelyVisible(dlg)) continue;
+      const btnLabels = collectCandidateButtonsForPermission(dlg);
+      if (btnLabels.length === 0) continue;
+      const text = extractStructuredDomText(dlg) || String(dlg.innerText || dlg.textContent || '');
+      const hit = evaluatePermissionCandidate({ text, buttonLabels: btnLabels, source: 'dialog' });
+      if (hit) return finalize(hit);
+    }
+
+    // Check latest turn ordering (so old answered/dismissed cards in earlier turns do NOT trigger!)
+    const allTurns = deepQuerySelectorAll(
+      doc,
+      'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+      { maxDepth: 4, skipHost: true, allMatches: true },
+    );
+    const lastTurn = allTurns.length > 0 ? allTurns[allTurns.length - 1] : null;
+    const isStaleTurnChild = (el) => {
+      if (!lastTurn) return false;
+      const elTurn = el.closest?.('user-query, model-response, [data-message-author-role]');
+      return Boolean(elTurn && elTurn !== lastTurn);
+    };
+
+    // 2. Dedicated tool-consent / permission / confirmation custom cards
+    const cards = deepQuerySelectorAll(doc, PERMISSION_CARD_SELECTOR, {
+      maxDepth: 4,
+      skipHost: true,
+      allMatches: true,
+    });
+    for (let i = cards.length - 1; i >= 0; i--) {
+      const card = cards[i];
+      if (!card || card.closest?.(`#${HOST_ID}`) || card.closest?.('nav, aside, mat-sidenav, header')) continue;
+      if (!isElementEffectivelyVisible(card) || isStaleTurnChild(card)) continue;
+      const btnLabels = collectCandidateButtonsForPermission(card);
+      if (btnLabels.length === 0) continue;
+      const text = extractStructuredDomText(card) || String(card.innerText || card.textContent || '');
+      const hit = evaluatePermissionCandidate({ text, buttonLabels: btnLabels, source: 'permission_card' });
+      if (hit) return finalize(hit);
+    }
+
+    // 3. Inline confirmation / permission banner inside the latest model response
+    if (lastTurn) {
+      const tag = String(lastTurn.tagName || '').toLowerCase();
+      const roleAttr = String(lastTurn.getAttribute?.('data-message-author-role') || '').toLowerCase();
+      const isModelTurn = tag === 'model-response' || roleAttr === 'model';
+      if (isModelTurn) {
+        const inlineRegions = deepQuerySelectorAll(lastTurn, PERMISSION_INLINE_CONTAINER_SELECTOR, {
+          maxDepth: 3,
+          skipHost: true,
+          allMatches: true,
+        });
+        for (let i = inlineRegions.length - 1; i >= 0; i--) {
+          const region = inlineRegions[i];
+          if (!region || !isElementEffectivelyVisible(region)) continue;
+          const btnLabels = collectCandidateButtonsForPermission(region);
+          if (btnLabels.length === 0) continue;
+          const text = extractStructuredDomText(region) || String(region.innerText || region.textContent || '');
+          const hit = evaluatePermissionCandidate({
+            text,
+            buttonLabels: btnLabels,
+            source: 'inline_confirmation',
+          });
+          if (hit) return finalize(hit);
+        }
+
+        // Direct fallback for action buttons rendered directly inside the latest model-response
+        const turnBtnLabels = collectCandidateButtonsForPermission(lastTurn);
+        if (turnBtnLabels.length > 0) {
+          const text = extractStructuredDomText(lastTurn) || String(lastTurn.innerText || lastTurn.textContent || '');
+          const hit = evaluatePermissionCandidate({
+            text,
+            buttonLabels: turnBtnLabels,
+            source: 'inline_confirmation',
+          });
+          if (hit) return finalize(hit);
+        }
+      }
+    }
+
+    return null;
+  }
+
   function computePendingQuestion({ streaming, domMeta, baseText = '', turnHash = '', classification = null } = {}) {
     if (streaming || !domMeta || domMeta.latestTurnRole !== 'assistant') {
       return null;
@@ -2806,6 +3096,7 @@
       turnHash,
       classification,
     });
+    const pendingPermission = detectPendingPermission();
     const errorBanner = collectErrorBanner({ lastTurnText: baseText });
     const mcpToolFailure = detectMcpToolFailure(baseText, errorBanner);
     const truncationSignal = streaming
@@ -2847,6 +3138,7 @@
       turnHash,
       classification,
       pendingQuestion,
+      pendingPermission,
       liveTelemetry,
     };
   }
@@ -4315,8 +4607,25 @@
       url: getLocationHref(),
       conversationTitle: extractConversationTitle(),
       pendingQuestion: normalized,
+      pendingPermission: state.lastPendingPermission || null,
       latestTurnRole: domMeta?.latestTurnRole || 'none',
       awaitingUserDecisionCard: Boolean(domMeta?.awaitingUserDecisionCard),
+    });
+  }
+
+  function emitPermissionStateIfChanged(pendingPermission, domMeta = null) {
+    const normalized = pendingPermission || null;
+    const sig = buildPendingPermissionSignature(normalized);
+    if (sig === state.lastPendingPermissionSignature) return;
+    state.lastPendingPermissionSignature = sig;
+    state.lastPendingPermission = normalized;
+    emitToDesktop('permission_state_changed', {
+      chatId: state.chatId,
+      url: getLocationHref(),
+      conversationTitle: extractConversationTitle(),
+      pendingPermission: normalized,
+      latestTurnRole: domMeta?.latestTurnRole || 'none',
+      isStreaming: isStreamingNow(),
     });
   }
 
@@ -4331,11 +4640,17 @@
       const navMeta = inspectConversationDomMeta();
       emitDecisionCardIfChanged(navMeta);
       emitQuestionStateIfChanged(null, navMeta);
+      emitPermissionStateIfChanged(null, navMeta);
     }
     const effectiveForceRecheck = state.pendingForceRecheck;
     const audit = providedAudit || auditSelectors();
     emitSelectorHealthIfChanged(audit.selectorHealth);
-    if (isStreamingNow(audit)) {
+    const streamingNow = isStreamingNow(audit);
+    const wasStreaming = state.wasStreaming;
+    state.wasStreaming = streamingNow;
+    const livePerm = detectPendingPermission();
+    emitPermissionStateIfChanged(livePerm);
+    if (streamingNow) {
       emitQuestionStateIfChanged(null, inspectConversationDomMeta());
       collectLiveTelemetry({ audit });
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), 1000);
@@ -4343,7 +4658,7 @@
       return;
     }
     const extracted = extractLatestAssistantText({
-      skipIfIdleUnchanged: Boolean(fromHeartbeat && !effectiveForceRecheck),
+      skipIfIdleUnchanged: Boolean(fromHeartbeat && !effectiveForceRecheck && !wasStreaming),
     });
     const text = extracted.text;
     const baseText = extracted.baseText || '';
@@ -4433,6 +4748,7 @@
       mentionedConversationIds: domMeta.mentionedConversationIds,
       mentionedRepoHints: domMeta.mentionedRepoHints,
       pendingQuestion,
+      pendingPermission: detectPendingPermission(),
       truncationSignal,
       mcpToolFailure: mcpToolFailure.detected ? mcpToolFailure : null,
       liveTelemetry,
@@ -4449,9 +4765,13 @@
       const conversationTitle = emitConversationTitleIfChanged();
       const domMeta = inspectConversationDomMeta();
       emitDecisionCardIfChanged(domMeta);
+      // Detect and emit permission prompts immediately (never gated by streaming or quiescence!)
+      emitPermissionStateIfChanged(detectPendingPermission(), domMeta);
       const audit = auditSelectors();
       emitSelectorHealthIfChanged(audit.selectorHealth);
       const streaming = isStreamingNow(audit);
+      const justFinishedStreaming = state.wasStreaming && !streaming;
+      state.wasStreaming = streaming;
       if (streaming || domMeta.latestTurnRole !== 'assistant') {
         emitQuestionStateIfChanged(null, domMeta);
       } else if (domMeta.awaitingUserDecisionCard) {
@@ -4463,6 +4783,27 @@
           classification: null,
         });
         emitQuestionStateIfChanged(cardQuestion, domMeta);
+      } else if (justFinishedStreaming) {
+        // Streaming just stopped (even in a background tab) — run an immediate question check!
+        const extractedNow = extractLatestAssistantText({
+          skipIfIdleUnchanged: false,
+          cachedChips: domMeta.chips,
+        });
+        if (extractedNow.baseText) {
+          const fastHash = fnv1aHash(`${state.chatId || ''}:${extractedNow.text}`);
+          const fastCls = classifyAssistantTurn(extractedNow.text, {
+            hasDecisionCard: domMeta.awaitingUserDecisionCard,
+            decisionCardReason: domMeta.decisionCardReason,
+          });
+          const fastQ = computePendingQuestion({
+            streaming: false,
+            domMeta,
+            baseText: extractedNow.baseText,
+            turnHash: fastHash,
+            classification: fastCls,
+          });
+          if (fastQ) emitQuestionStateIfChanged(fastQ, domMeta);
+        }
       }
       if (streaming) {
         collectLiveTelemetry({ audit, domMeta });
@@ -4553,6 +4894,8 @@
       }
     }
     emitQuestionStateIfChanged(pendingQuestion, domMeta);
+    const pendingPermission = detectPendingPermission();
+    emitPermissionStateIfChanged(pendingPermission, domMeta);
     const liveTelemetry = collectLiveTelemetry({
       audit,
       domMeta,
@@ -4580,6 +4923,7 @@
       decisionCardReason: domMeta.decisionCardReason,
       decisionCard: domMeta.decisionCard,
       pendingQuestion,
+      pendingPermission,
       liveTelemetry,
     });
   }
@@ -4693,6 +5037,31 @@
     doc.addEventListener('click', onLocalLinkClick, true);
   }
 
+  function bindAlertLifecycleListeners() {
+    const doc = getDoc();
+    if (!doc || typeof doc.addEventListener !== 'function') return;
+    const onPermissionClick = (ev) => {
+      const target = ev?.target?.nodeType === 3 ? ev.target.parentElement : ev?.target;
+      if (!target || target.closest?.(`#${HOST_ID}`)) return;
+      const btn = target.closest?.('button, [role="button"]');
+      if (!btn) return;
+      const norm = normalizeTextForMatch(btn.getAttribute?.('aria-label') || btn.textContent || '');
+      if (PERM_STRONG_ALLOW_RE.test(norm) || PERM_CONDITIONAL_ALLOW_RE.test(norm) || PERM_DENY_RE.test(norm)) {
+        const t = setTimeout(() => {
+          if (!isTornDown) emitPermissionStateIfChanged(detectPendingPermission());
+        }, 180);
+        t?.unref?.();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (!isTornDown) sendHeartbeat();
+    };
+    permissionClickHandler = onPermissionClick;
+    visibilityChangeHandler = onVisibilityChange;
+    doc.addEventListener('click', onPermissionClick, true);
+    doc.addEventListener('visibilitychange', onVisibilityChange, false);
+  }
+
   function startHeartbeatTimer() {
     clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(sendHeartbeat, state.heartbeatMs);
@@ -4765,17 +5134,28 @@
       if (localLinkClickHandler) {
         doc.removeEventListener('click', localLinkClickHandler, true);
       }
+      if (permissionClickHandler) {
+        doc.removeEventListener('click', permissionClickHandler, true);
+      }
+      if (visibilityChangeHandler) {
+        doc.removeEventListener('visibilitychange', visibilityChangeHandler, false);
+      }
     }
     domReadyHandler = null;
     typingHandler = null;
     decisionInteractionHandler = null;
     localLinkClickHandler = null;
+    permissionClickHandler = null;
+    visibilityChangeHandler = null;
     state.pendingForceRecheck = false;
     state.pendingMentionBody = '';
     state.lastObservedBaseText = '';
     state.lastObservedRawTextContent = '';
     state.lastPendingQuestion = null;
     state.lastPendingQuestionSignature = '';
+    state.lastPendingPermission = null;
+    state.lastPendingPermissionSignature = '';
+    state.wasStreaming = false;
     state.streamStartedAt = 0;
     state.lastStreamGrowthAt = 0;
     state.lastStreamResponseChars = 0;
@@ -4839,6 +5219,8 @@
       detectResponseTruncation,
       detectAssistantQuestion,
       extractQuestionExcerpt,
+      evaluatePermissionCandidate,
+      detectPendingPermission,
       extractLatestAssistantText,
       deepQuerySelectorAll,
       auditSelectors,
@@ -4854,6 +5236,7 @@
 
   bindTypingTrackers();
   bindLocalLinkInterceptor();
+  bindAlertLifecycleListeners();
   attachDomObserver();
   const doc = getDoc();
   if (doc && !doc.documentElement && typeof doc.addEventListener === 'function') {
@@ -4877,6 +5260,10 @@
   if (initialSnapshot.pendingQuestion) {
     state.lastPendingQuestion = initialSnapshot.pendingQuestion;
     state.lastPendingQuestionSignature = buildPendingQuestionSignature(initialSnapshot.pendingQuestion);
+  }
+  if (initialSnapshot.pendingPermission) {
+    state.lastPendingPermission = initialSnapshot.pendingPermission;
+    state.lastPendingPermissionSignature = buildPendingPermissionSignature(initialSnapshot.pendingPermission);
   }
   if (initialSnapshot.conversationTitle) {
     state.lastConversationTitle = initialSnapshot.conversationTitle;

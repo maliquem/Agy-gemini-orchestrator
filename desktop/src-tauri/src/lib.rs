@@ -49,7 +49,8 @@ use webview_manager::{
     open_or_focus_child_webview_in_bounds, relayout_all_children, resolve_pane_bounds,
     sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
     DecisionActuationRequest, DecisionCardPayload, GeminiLiveTelemetry, ImageAttachmentPayload,
-    PendingQuestionPayload, TabEntry, TabKind, TabStatus, DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
+    PendingPermissionPayload, PendingQuestionPayload, TabEntry, TabKind, TabStatus,
+    DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
 };
 
 const MAX_NOTICES: usize = 200;
@@ -292,6 +293,8 @@ struct CoreState {
     tunnel_watchdog: TunnelWatchdogState,
     last_poll_cycle_notice_at: Option<u64>,
     last_question_notice_keys: HashMap<String, String>,
+    last_permission_notice_keys: HashMap<String, String>,
+    last_decision_notice_keys: HashMap<String, String>,
     last_pushed_tab_state_sig: String,
     client_instance_id: String,
     delivery: DeliveryManager,
@@ -478,6 +481,7 @@ impl CoreState {
                         user_typing_active: false,
                         active_decision_card: None,
                         pending_question: None,
+            pending_permission: None,
                         live_telemetry: None,
                         mentioned_cycle_ids: rec
                             .mentioned_cycle_ids
@@ -561,6 +565,8 @@ impl CoreState {
             tunnel_watchdog: TunnelWatchdogState::default(),
             last_poll_cycle_notice_at: None,
             last_question_notice_keys: HashMap::new(),
+            last_permission_notice_keys: HashMap::new(),
+            last_decision_notice_keys: HashMap::new(),
             last_pushed_tab_state_sig: String::new(),
             client_instance_id: format!("desktop_{}_{}", std::process::id(), now_secs),
             delivery: DeliveryManager::default(),
@@ -1812,6 +1818,133 @@ fn find_project_gemini_tab<'a>(tabs: &'a [TabEntry], repo_name: &str) -> Option<
     })
 }
 
+#[cfg(target_os = "windows")]
+const POWERSHELL_WINRT_TOAST_AUMID: &str =
+    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn build_windows_toast_ps_script(aumid: &str, is_critical: bool) -> String {
+    let scenario = if is_critical {
+        " scenario=\"reminder\""
+    } else {
+        ""
+    };
+    let audio = if is_critical {
+        "<audio src=\"ms-winsoundevent:Notification.Reminder\"/>"
+    } else {
+        "<audio src=\"ms-winsoundevent:Notification.Default\"/>"
+    };
+    let escaped_aumid = aumid.replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $t = [System.Security.SecurityElement]::Escape([string]$env:AGY_TOAST_TITLE); \
+         $b = [System.Security.SecurityElement]::Escape([string]$env:AGY_TOAST_BODY); \
+         [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null; \
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $xml.LoadXml('<toast{scenario}><visual><binding template=\"ToastGeneric\"><text>' + $t + '</text><text>' + $b + '</text></binding></visual>{audio}</toast>'); \
+         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{escaped_aumid}').Show($toast)"
+    )
+}
+
+fn encode_ps_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bridge_client::encode_base64(&bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_aumid_registered(aumid: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    let key = format!(r"HKCU\Software\Classes\AppUserModelId\{aumid}");
+    std::process::Command::new("reg.exe")
+        .args(["query", &key])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_winrt_toast_blocking(title: &str, body: &str, is_critical: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let script = build_windows_toast_ps_script(POWERSHELL_WINRT_TOAST_AUMID, is_critical);
+    let encoded = encode_ps_utf16le_base64(&script);
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+        .env("AGY_TOAST_TITLE", title)
+        .env("AGY_TOAST_BODY", body)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed spawning powershell toast helper: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("PowerShell toast failed ({}): {}", output.status, stderr.trim()))
+    }
+}
+
+fn show_native_os_notification(app: &AppHandle, title: &str, body: &str, is_critical: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        static AUMID_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let aumid_registered = *AUMID_OK.get_or_init(|| is_windows_aumid_registered("dev.agy.desktop"));
+        if aumid_registered {
+            if let Err(err) = app.notification().builder().title(title).body(body).show() {
+                eprintln!("[agy-desktop] tauri notification failed, falling back to WinRT toast: {err}");
+                let t = title.to_string();
+                let b = body.to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(ps_err) = show_windows_winrt_toast_blocking(&t, &b, is_critical) {
+                        eprintln!("[agy-desktop] WinRT fallback toast failed: {ps_err}");
+                    }
+                });
+            }
+        } else {
+            let t = title.to_string();
+            let b = body.to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(ps_err) = show_windows_winrt_toast_blocking(&t, &b, is_critical) {
+                    eprintln!("[agy-desktop] WinRT toast failed: {ps_err}");
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = is_critical;
+        if let Err(err) = app.notification().builder().title(title).body(body).show() {
+            eprintln!("[agy-desktop] native notification failed: {err}");
+        }
+    }
+}
+
+fn is_main_window_actively_focused(app: &AppHandle) -> bool {
+    app.get_window("main")
+        .map(|w| w.is_focused().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn request_main_window_attention(app: &AppHandle, is_critical: bool) {
+    if let Some(win) = app.get_window("main") {
+        let attention = if is_critical {
+            tauri::UserAttentionType::Critical
+        } else {
+            tauri::UserAttentionType::Informational
+        };
+        if let Err(err) = win.request_user_attention(Some(attention)) {
+            eprintln!("[agy-desktop] request_user_attention failed: {err}");
+        }
+    }
+}
+
 fn emit_notice_and_maybe_toast(
     app: &AppHandle,
     notice: &NoticeItem,
@@ -1820,12 +1953,9 @@ fn emit_notice_and_maybe_toast(
 ) {
     let _ = app.emit("agy:notice", notice);
     if toast && !muted {
-        let _ = app
-            .notification()
-            .builder()
-            .title(&notice.title)
-            .body(&notice.detail)
-            .show();
+        let is_critical = notice.alert_kind.as_deref() == Some("permission_request")
+            || notice.severity == "error";
+        show_native_os_notification(app, &notice.title, &notice.detail, is_critical);
     }
 }
 
@@ -1961,6 +2091,45 @@ fn extract_tail_excerpt(raw: &str, max_chars: usize) -> String {
     chars[chars.len() - max_chars..].iter().collect()
 }
 
+fn parse_pending_permission(val: Option<&Value>) -> Option<PendingPermissionPayload> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    let mut parsed = serde_json::from_value::<PendingPermissionPayload>(v.clone()).ok()?;
+    let trimmed: String = parsed.prompt_text.trim().chars().take(360).collect();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parsed.prompt_text = trimmed;
+    if parsed.kind.trim().is_empty() {
+        parsed.kind = "permission_request".into();
+    }
+    if parsed.source.trim().is_empty() {
+        parsed.source = "inline_confirmation".into();
+    }
+    if parsed.confidence.trim().is_empty() {
+        parsed.confidence = "high".into();
+    }
+    parsed.action_buttons = parsed
+        .action_buttons
+        .into_iter()
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+    if parsed
+        .detected_at
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        parsed.detected_at = Some(now_iso_utc());
+    }
+    Some(parsed)
+}
+
 fn build_desktop_tab_state_payload(client_instance_id: &str, tabs: &[TabEntry]) -> (String, Value) {
     let items: Vec<Value> = tabs
         .iter()
@@ -1977,6 +2146,7 @@ fn build_desktop_tab_state_payload(client_instance_id: &str, tabs: &[TabEntry]) 
                 "repoBindingSource": t.repo_binding_source,
                 "autoContinue": t.auto_continue,
                 "pendingQuestion": t.pending_question,
+                "pendingPermission": t.pending_permission,
                 "activeDecisionCard": t.active_decision_card,
                 "liveTelemetry": t.live_telemetry,
                 "mentionedCycleIds": t.mentioned_cycle_ids,
@@ -1997,6 +2167,7 @@ fn build_desktop_tab_state_payload(client_instance_id: &str, tabs: &[TabEntry]) 
                 "r": t.bound_repo,
                 "a": t.auto_continue,
                 "q": t.pending_question.as_ref().map(|q| (&q.turn_hash, &q.question_text)),
+                "p": t.pending_permission.as_ref().map(|p| (&p.permission_hash, &p.prompt_text)),
                 "c": t.mentioned_cycle_ids,
                 "cid": t.chat_id,
             })
@@ -2967,6 +3138,7 @@ async fn open_gemini_tab(
         user_typing_active: false,
         active_decision_card: None,
         pending_question: None,
+            pending_permission: None,
         live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
@@ -3126,6 +3298,7 @@ async fn open_colab_tab(
                 user_typing_active: false,
                 active_decision_card: None,
                 pending_question: None,
+            pending_permission: None,
                 live_telemetry: None,
                 mentioned_cycle_ids: Vec::new(),
                 mentioned_conversation_ids: Vec::new(),
@@ -3273,6 +3446,7 @@ async fn open_antigravity_tab(
         user_typing_active: false,
         active_decision_card: None,
         pending_question: None,
+            pending_permission: None,
         live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
@@ -3381,6 +3555,7 @@ async fn open_toolkit_tab(
         user_typing_active: false,
         active_decision_card: None,
         pending_question: None,
+            pending_permission: None,
         live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
@@ -3501,6 +3676,7 @@ async fn open_usage_panel_tab(
         user_typing_active: false,
         active_decision_card: None,
         pending_question: None,
+            pending_permission: None,
         live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
@@ -3622,6 +3798,7 @@ async fn open_plugin_panel_tab(
         user_typing_active: false,
         active_decision_card: None,
         pending_question: None,
+            pending_permission: None,
         live_telemetry: None,
         mentioned_cycle_ids: Vec::new(),
         mentioned_conversation_ids: Vec::new(),
@@ -3739,6 +3916,9 @@ async fn switch_tab(
         return Err(format!("Tab '{label}' was closed."));
     };
     apply_layout(&app, &layout_after);
+    if let Some(win) = app.get_window("main") {
+        let _ = win.request_user_attention(None);
+    }
     emit_tabs_and_cycles_event(
         &app,
         &snap.tabs,
@@ -3845,6 +4025,7 @@ async fn set_split_view(
                 user_typing_active: false,
                 active_decision_card: None,
                 pending_question: None,
+            pending_permission: None,
                 live_telemetry: None,
                 mentioned_cycle_ids: Vec::new(),
                 mentioned_conversation_ids: Vec::new(),
@@ -4358,6 +4539,8 @@ async fn close_tab(
         }
         guard.bridge_ready_counts.remove(&label);
         guard.last_question_notice_keys.remove(&label);
+        guard.last_permission_notice_keys.remove(&label);
+        guard.last_decision_notice_keys.remove(&label);
         guard.delivery.clear_tab(&label);
         guard.auto_continue_streaks.remove(&label);
         guard.auto_retry_streaks.remove(&label);
@@ -4805,6 +4988,8 @@ async fn gemini_dom_event(
     }
 
     let mut emitted_notice: Option<(NoticeItem, bool)> = None;
+    let mut attention_request: Option<bool> = None; // Some(is_critical)
+    let window_focused = is_main_window_actively_focused(&app);
     let mut nudge_action = None;
     let mut resolved_notices_changed = false;
     let mut should_flush_delivery = false;
@@ -4844,6 +5029,7 @@ async fn gemini_dom_event(
                 && guard.secondary_tab_label.as_deref() == Some(effective_label.as_str()));
         let mut clear_decision_notices = false;
         let mut clear_question_notices = false;
+        let mut clear_permission_notices = false;
         let before_tab = guard
             .tabs
             .iter()
@@ -4857,6 +5043,11 @@ async fn gemini_dom_event(
             .or_else(|| snap_obj.and_then(|s| s.get("pendingQuestion")));
         let has_explicit_q_field = pending_q_val.is_some();
         let parsed_question = parse_pending_question(pending_q_val);
+        let pending_perm_val = payload
+            .get("pendingPermission")
+            .or_else(|| snap_obj.and_then(|s| s.get("pendingPermission")));
+        let has_explicit_perm_field = pending_perm_val.is_some();
+        let parsed_permission = parse_pending_permission(pending_perm_val);
         let latest_turn_role = payload
             .get("latestTurnRole")
             .or_else(|| snap_obj.and_then(|s| s.get("latestTurnRole")))
@@ -4866,6 +5057,7 @@ async fn gemini_dom_event(
         let mut tab_title_for_notice = effective_label.clone();
         let mut tab_repo_for_notice: Option<String> = None;
         let mut tab_new_question_for_notice: Option<PendingQuestionPayload> = None;
+        let mut tab_new_permission_for_notice: Option<PendingPermissionPayload> = None;
 
         if let Some(tab) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
             if let Some(url) = payload.get("url").and_then(Value::as_str) {
@@ -4974,13 +5166,38 @@ async fn gemini_dom_event(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if is_streaming {
-                tab.status = TabStatus::Streaming;
+                if tab.pending_permission.is_none() {
+                    tab.status = TabStatus::Streaming;
+                }
                 if tab.pending_question.is_some() {
                     tab.pending_question = None;
                     clear_question_notices = true;
                 }
             } else if !awaiting_card && tab.status == TabStatus::Streaming {
                 tab.status = TabStatus::Idle;
+            }
+
+            // Reconcile permission prompts EVEN during streaming (MCP tool prompts pause mid-stream!)
+            if let Some(ref perm) = parsed_permission {
+                tab.pending_permission = Some(perm.clone());
+                tab.status = TabStatus::WaitingPermission;
+                tab_new_permission_for_notice = Some(perm.clone());
+            } else if has_explicit_perm_field || event == "permission_state_changed" {
+                if tab.pending_permission.is_some() {
+                    tab.pending_permission = None;
+                    clear_permission_notices = true;
+                }
+                if tab.status == TabStatus::WaitingPermission {
+                    tab.status = if awaiting_card || tab.active_decision_card.is_some() {
+                        TabStatus::WaitingDecision
+                    } else if tab.pending_question.is_some() {
+                        TabStatus::WaitingQuestion
+                    } else if is_streaming {
+                        TabStatus::Streaming
+                    } else {
+                        TabStatus::Idle
+                    };
+                }
             }
 
             // Reconcile natural-language pending question state
@@ -4995,10 +5212,13 @@ async fn gemini_dom_event(
                     }
                 } else if let Some(ref q) = parsed_question {
                     tab.pending_question = Some(q.clone());
-                    if !awaiting_card && tab.active_decision_card.is_none() {
+                    if tab.pending_permission.is_none()
+                        && !awaiting_card
+                        && tab.active_decision_card.is_none()
+                    {
                         tab.status = TabStatus::WaitingQuestion;
                     }
-                    if !awaiting_card {
+                    if tab.pending_permission.is_none() && !awaiting_card {
                         tab_new_question_for_notice = Some(q.clone());
                     }
                 } else if has_explicit_q_field
@@ -5033,10 +5253,14 @@ async fn gemini_dom_event(
                 || tab.user_typing_active
                 || matches!(
                     tab.status,
-                    TabStatus::Streaming | TabStatus::WaitingDecision | TabStatus::WaitingQuestion
+                    TabStatus::Streaming
+                        | TabStatus::WaitingDecision
+                        | TabStatus::WaitingQuestion
+                        | TabStatus::WaitingPermission
                 )
                 || tab.active_decision_card.is_some()
                 || tab.pending_question.is_some()
+                || tab.pending_permission.is_some()
                 || meta_changed;
             if has_live_activity {
                 tab.last_active_unix_secs = now_secs;
@@ -5053,16 +5277,32 @@ async fn gemini_dom_event(
                         .map(|c| c.question_text.clone())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "Decisão aguardando sua escolha no Gemini.".into());
-                    let mut notice = NoticeItem::simple(
-                        "decision",
-                        "warn",
-                        format!("Decisão pendente · {tab_title_for_notice}"),
-                        detail,
-                    );
-                    notice.tab_label = Some(effective_label.clone());
-                    notice.repo_name = tab_repo_for_notice.clone();
-                    notice.decision_card = parsed_card;
-                    emitted_notice = Some((guard.push_notice(notice), true));
+                    let d_key = format!("card|{detail}");
+                    let already_sent = guard
+                        .last_decision_notice_keys
+                        .get(&effective_label)
+                        .map(|prev| prev == &d_key)
+                        .unwrap_or(false);
+                    if !already_sent && tab_new_permission_for_notice.is_none() {
+                        guard
+                            .last_decision_notice_keys
+                            .insert(effective_label.clone(), d_key);
+                        let mut notice = NoticeItem::simple(
+                            "decision",
+                            "warn",
+                            format!("Decisão pendente · {tab_title_for_notice}"),
+                            detail,
+                        );
+                        notice.tab_label = Some(effective_label.clone());
+                        notice.repo_name = tab_repo_for_notice.clone();
+                        notice.decision_card = parsed_card;
+                        notice.alert_kind = Some("decision".into());
+                        let needs_attention = !muted && (!window_focused || !is_visible);
+                        if needs_attention {
+                            attention_request = Some(false);
+                        }
+                        emitted_notice = Some((guard.push_notice(notice), needs_attention));
+                    }
                 }
                 "turn_settled" => {
                     let kind = payload
@@ -5073,11 +5313,13 @@ async fn gemini_dom_event(
                     match kind {
                         "WAITING_USER_DECISION" => {
                             if let Some(t) = guard.tabs.iter_mut().find(|t| t.label == effective_label) {
-                                t.status = if awaiting_card || t.active_decision_card.is_some() {
-                                    TabStatus::WaitingDecision
-                                } else {
-                                    TabStatus::WaitingQuestion
-                                };
+                                if t.pending_permission.is_none() {
+                                    t.status = if awaiting_card || t.active_decision_card.is_some() {
+                                        TabStatus::WaitingDecision
+                                    } else {
+                                        TabStatus::WaitingQuestion
+                                    };
+                                }
                             }
                             let excerpt = parsed_question
                                 .as_ref()
@@ -5096,22 +5338,48 @@ async fn gemini_dom_event(
                                         .unwrap_or("O agente pediu sua decisão.");
                                     extract_tail_excerpt(raw, 220)
                                 });
-                            if let Some(ref q) = parsed_question {
-                                let q_key = format!("{}|{}", q.turn_hash, q.question_text);
-                                guard
-                                    .last_question_notice_keys
-                                    .insert(effective_label.clone(), q_key);
+                            if tab_new_permission_for_notice.is_none() {
+                                let d_key = if let Some(ref q) = parsed_question {
+                                    let q_key = format!("{}|{}", q.turn_hash, q.question_text);
+                                    guard
+                                        .last_question_notice_keys
+                                        .insert(effective_label.clone(), q_key.clone());
+                                    format!("turn_dec|{q_key}")
+                                } else {
+                                    format!("turn_dec|{excerpt}")
+                                };
+                                let already_sent = guard
+                                    .last_decision_notice_keys
+                                    .get(&effective_label)
+                                    .map(|prev| prev == &d_key)
+                                    .unwrap_or(false);
+                                if !already_sent {
+                                    guard
+                                        .last_decision_notice_keys
+                                        .insert(effective_label.clone(), d_key);
+                                    let mut notice = NoticeItem::simple(
+                                        "decision",
+                                        "warn",
+                                        format!("Decisão solicitada · {tab_title_for_notice}"),
+                                        excerpt,
+                                    );
+                                    notice.tab_label = Some(effective_label.clone());
+                                    notice.repo_name = tab_repo_for_notice.clone();
+                                    notice.decision_card = parsed_card;
+                                    notice.alert_kind = Some(if notice.decision_card.is_some() {
+                                        "decision".into()
+                                    } else {
+                                        "question".into()
+                                    });
+                                    let needs_attention =
+                                        !muted && (!window_focused || !is_visible);
+                                    if needs_attention {
+                                        attention_request = attention_request.or(Some(false));
+                                    }
+                                    emitted_notice =
+                                        Some((guard.push_notice(notice), needs_attention));
+                                }
                             }
-                            let mut notice = NoticeItem::simple(
-                                "decision",
-                                "warn",
-                                format!("Decisão solicitada · {tab_title_for_notice}"),
-                                excerpt,
-                            );
-                            notice.tab_label = Some(effective_label.clone());
-                            notice.repo_name = tab_repo_for_notice.clone();
-                            notice.decision_card = parsed_card;
-                            emitted_notice = Some((guard.push_notice(notice), true));
                             tab_new_question_for_notice = None;
                         }
                         "ALL_COMPLETE" => {
@@ -5381,12 +5649,66 @@ async fn gemini_dom_event(
 
         guard.refresh_cycle_links();
 
+        if clear_permission_notices {
+            guard.last_permission_notice_keys.remove(&effective_label);
+            for n in &mut guard.notices {
+                if n.tab_label.as_deref() == Some(effective_label.as_str())
+                    && n.alert_kind.as_deref() == Some("permission_request")
+                    && !n.resolved
+                {
+                    n.resolved = true;
+                    resolved_notices_changed = true;
+                }
+            }
+        }
+
+        if let Some(perm) = tab_new_permission_for_notice {
+            let p_key = format!("perm|{}|{}", perm.permission_hash, perm.prompt_text);
+            let already_sent = guard
+                .last_permission_notice_keys
+                .get(&effective_label)
+                .map(|prev| prev == &p_key)
+                .unwrap_or(false);
+            if !already_sent {
+                guard
+                    .last_permission_notice_keys
+                    .insert(effective_label.clone(), p_key);
+                let linked_cycle_id = guard
+                    .cycles
+                    .iter()
+                    .find(|c| c.linked_tab_label.as_deref() == Some(effective_label.as_str()))
+                    .map(|c| c.id.clone());
+                let detail = if perm.action_buttons.is_empty() {
+                    perm.prompt_text.clone()
+                } else {
+                    format!("{} [{}]", perm.prompt_text, perm.action_buttons.join(" / "))
+                };
+                let mut notice = NoticeItem::simple(
+                    "decision",
+                    "warn",
+                    format!("Permissão necessária · {tab_title_for_notice}"),
+                    detail,
+                );
+                notice.tab_label = Some(effective_label.clone());
+                notice.cycle_id = linked_cycle_id;
+                notice.repo_name = tab_repo_for_notice.clone();
+                notice.alert_kind = Some("permission_request".into());
+                notice.action_buttons = perm.action_buttons;
+                let needs_attention = !muted && (!window_focused || !is_visible);
+                if needs_attention {
+                    attention_request = Some(true);
+                }
+                emitted_notice = Some((guard.push_notice(notice), needs_attention));
+            }
+        }
+
         if clear_question_notices {
             guard.last_question_notice_keys.remove(&effective_label);
             for n in &mut guard.notices {
                 if n.tab_label.as_deref() == Some(effective_label.as_str())
                     && n.category == "decision"
                     && n.decision_card.is_none()
+                    && n.alert_kind.as_deref() != Some("permission_request")
                     && !n.resolved
                 {
                     n.resolved = true;
@@ -5421,12 +5743,18 @@ async fn gemini_dom_event(
                     notice.tab_label = Some(effective_label.clone());
                     notice.cycle_id = linked_cycle_id;
                     notice.repo_name = tab_repo_for_notice;
-                    emitted_notice = Some((guard.push_notice(notice), true));
+                    notice.alert_kind = Some("question".into());
+                    let needs_attention = !muted && (!window_focused || !is_visible);
+                    if needs_attention {
+                        attention_request = attention_request.or(Some(false));
+                    }
+                    emitted_notice = Some((guard.push_notice(notice), needs_attention));
                 }
             }
         }
 
         if clear_decision_notices {
+            guard.last_decision_notice_keys.remove(&effective_label);
             for n in &mut guard.notices {
                 if n.tab_label.as_deref() == Some(effective_label.as_str())
                     && n.decision_card.is_some()
@@ -5512,6 +5840,9 @@ async fn gemini_dom_event(
     }
     if let Some(notices) = synced_notices {
         let _ = app.emit("agy:state-sync", json!({ "notices": notices }));
+    }
+    if let Some(is_critical) = attention_request {
+        request_main_window_attention(&app, is_critical);
     }
     if let Some((notice, should_toast)) = emitted_notice {
         emit_notice_and_maybe_toast(&app, &notice, muted, should_toast);
@@ -6355,6 +6686,7 @@ async fn continue_cycle(
                     linked_tab_status: None,
                     linked_tab_hibernated: false,
                     linked_tab_question: None,
+            linked_tab_permission: None,
                 }
             });
         if let Some(ref st) = next_status {
@@ -6717,6 +7049,7 @@ async fn spawn_handoff_gemini_tab_inner(
         user_typing_active: false,
         active_decision_card: None,
         pending_question: None,
+            pending_permission: None,
         live_telemetry: None,
         mentioned_cycle_ids: source_tab.mentioned_cycle_ids.clone(),
         mentioned_conversation_ids: source_tab.mentioned_conversation_ids.clone(),
@@ -7723,6 +8056,7 @@ async fn activate_project_workspace(
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: Vec::new(),
             mentioned_conversation_ids: Vec::new(),
@@ -7814,6 +8148,7 @@ async fn activate_project_workspace(
                     user_typing_active: false,
                     active_decision_card: None,
                     pending_question: None,
+            pending_permission: None,
                     live_telemetry: None,
                     mentioned_cycle_ids: Vec::new(),
                     mentioned_conversation_ids: Vec::new(),
@@ -8186,12 +8521,17 @@ async fn send_desktop_notification(
     state: State<'_, AppState>,
     title: String,
     body: String,
+    urgency: Option<String>,
 ) -> Result<bool, String> {
     ensure_shell_webview(&webview)?;
     if state.core.read().await.muted {
         return Ok(false);
     }
-    let _ = app.notification().builder().title(&title).body(&body).show();
+    let is_critical = matches!(
+        urgency.as_deref().map(str::trim),
+        Some("critical" | "permission" | "high")
+    );
+    show_native_os_notification(&app, &title, &body, is_critical);
     Ok(true)
 }
 
@@ -9641,9 +9981,13 @@ pub fn is_tab_eligible_for_ram_guard(
     }
     if matches!(
         tab.status,
-        TabStatus::Streaming | TabStatus::WaitingDecision | TabStatus::WaitingQuestion
+        TabStatus::Streaming
+            | TabStatus::WaitingDecision
+            | TabStatus::WaitingQuestion
+            | TabStatus::WaitingPermission
     ) || tab.active_decision_card.is_some()
         || tab.pending_question.is_some()
+        || tab.pending_permission.is_some()
         || is_telemetry_actively_streaming(tab)
         || tab.user_typing_active
     {
@@ -9747,8 +10091,10 @@ fn spawn_ram_guard_loop(
                         TabStatus::Streaming
                             | TabStatus::WaitingDecision
                             | TabStatus::WaitingQuestion
+                            | TabStatus::WaitingPermission
                     ) || tab.active_decision_card.is_some()
                         || tab.pending_question.is_some()
+                        || tab.pending_permission.is_some()
                         || is_telemetry_actively_streaming(tab)
                         || tab.user_typing_active;
                     if tab.last_active_unix_secs == 0 || is_visible || is_busy {
@@ -10372,6 +10718,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -10406,6 +10753,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -10639,6 +10987,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -10673,6 +11022,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -10706,6 +11056,7 @@ mod tests {
                 linked_tab_status: None,
                 linked_tab_hibernated: false,
                 linked_tab_question: None,
+            linked_tab_permission: None,
             }
         };
 
@@ -10932,6 +11283,7 @@ mod tests {
                 user_typing_active: false,
                 active_decision_card: None,
                 pending_question: None,
+            pending_permission: None,
                 live_telemetry: None,
                 mentioned_cycle_ids: vec![],
                 mentioned_conversation_ids: vec![],
@@ -10955,6 +11307,7 @@ mod tests {
                 user_typing_active: false,
                 active_decision_card: None,
                 pending_question: None,
+            pending_permission: None,
                 live_telemetry: None,
                 mentioned_cycle_ids: vec![],
                 mentioned_conversation_ids: vec![],
@@ -10988,6 +11341,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -11017,6 +11371,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -11297,6 +11652,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -11416,6 +11772,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -11479,6 +11836,7 @@ mod tests {
             linked_tab_status: None,
             linked_tab_hibernated: false,
             linked_tab_question: None,
+            linked_tab_permission: None,
         };
         assert!(is_tab_eligible_for_ram_guard(
             &q_tab,
@@ -11509,6 +11867,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec!["cyc_a1".into()],
             mentioned_conversation_ids: vec!["11111111-1111-1111-1111-111111111111".into()],
@@ -11532,6 +11891,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec!["cyc_b2_old".into(), "cyc_b2_new".into()],
             mentioned_conversation_ids: vec!["22222222-2222-2222-2222-222222222222".into()],
@@ -11605,6 +11965,7 @@ mod tests {
             user_typing_active: false,
             active_decision_card: None,
             pending_question: None,
+            pending_permission: None,
             live_telemetry: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -11827,5 +12188,83 @@ mod tests {
             parse_browser_exe_from_registry_command(reg_cmd_unquoted).as_deref(),
             Some(r"C:\Custom Browser\vivaldi.exe")
         );
+    }
+
+    #[test]
+    fn feature3_permission_parsing_ram_guard_watchdog_and_toast_script() {
+        let parsed = parse_pending_permission(Some(&json!({
+            "kind": "permission_request",
+            "promptText": "  Permitir que o Gemini use poll_cycle?  ",
+            "actionButtons": ["Permitir uma vez", "Sempre permitir", "", "Negar"],
+            "source": "dialog",
+            "permissionHash": "ph_abc123"
+        })))
+        .expect("valid permission payload");
+        assert_eq!(parsed.prompt_text, "Permitir que o Gemini use poll_cycle?");
+        assert_eq!(parsed.action_buttons, vec!["Permitir uma vez", "Sempre permitir", "Negar"]);
+        assert_eq!(parsed.source, "dialog");
+        assert_eq!(parsed.permission_hash, "ph_abc123");
+        assert!(parsed.detected_at.is_some());
+        assert!(parse_pending_permission(Some(&json!({ "promptText": "   " }))).is_none());
+
+        // RAM Guard protects WaitingPermission status AND pending_permission payload even when status is Idle
+        let mut p_tab = TabEntry {
+            label: "gemini-perm".into(),
+            kind: TabKind::Gemini,
+            title: "MCP Perm".into(),
+            custom_title: false,
+            detected_title: None,
+            url: "https://gemini.google.com/app/p1".into(),
+            chat_id: Some("p1".into()),
+            bound_repo: Some("RepoP".into()),
+            repo_binding_source: None,
+            auto_continue: true,
+            status: TabStatus::WaitingPermission,
+            hibernated: false,
+            user_typing_active: false,
+            active_decision_card: None,
+            pending_question: None,
+            pending_permission: None,
+            live_telemetry: None,
+            mentioned_cycle_ids: vec![],
+            mentioned_conversation_ids: vec![],
+            updated_at: now_iso_utc(),
+            last_active_unix_secs: 100,
+            plugin_slug: None,
+        };
+        assert!(!is_tab_eligible_for_ram_guard(&p_tab, Some("agy-hub"), None, &[], 600, 2000));
+        assert!(!should_auto_continue_tab(&p_tab, &[], "PHASE_HANDOFF", 0, 3));
+
+        p_tab.status = TabStatus::Idle;
+        p_tab.pending_permission = Some(parsed.clone());
+        assert!(!is_tab_eligible_for_ram_guard(&p_tab, Some("agy-hub"), None, &[], 600, 2000));
+        assert!(!should_auto_continue_tab(&p_tab, &[], "PHASE_HANDOFF", 0, 3));
+
+        // Tab-state payload carries pendingPermission and signature changes on permissionHash
+        let (sig1, body1) = build_desktop_tab_state_payload("inst_1", std::slice::from_ref(&p_tab));
+        assert_eq!(
+            body1["tabs"][0]["pendingPermission"]["permissionHash"].as_str(),
+            Some("ph_abc123")
+        );
+        p_tab.pending_permission = None;
+        let (sig2, body2) = build_desktop_tab_state_payload("inst_1", std::slice::from_ref(&p_tab));
+        assert_ne!(sig1, sig2);
+        assert!(body2["tabs"][0]["pendingPermission"].is_null());
+
+        // WinRT PowerShell toast script uses env vars (no raw title/body interpolation) and XML escaping
+        let crit_script = build_windows_toast_ps_script("AGY'Test", true);
+        assert!(crit_script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(crit_script.contains("$env:AGY_TOAST_TITLE"));
+        assert!(crit_script.contains("$env:AGY_TOAST_BODY"));
+        assert!(crit_script.contains("SecurityElement]::Escape"));
+        assert!(crit_script.contains("scenario=\"reminder\""));
+        assert!(crit_script.contains("Notification.Reminder"));
+        assert!(crit_script.contains("'AGY''Test'"));
+        // UTF-16LE Base64 for "ok" -> "bwBrAA=="
+        assert_eq!(encode_ps_utf16le_base64("ok"), "bwBrAA==");
+
+        let info_script = build_windows_toast_ps_script("AGY", false);
+        assert!(!info_script.contains("scenario=\"reminder\""));
+        assert!(info_script.contains("Notification.Default"));
     }
 }

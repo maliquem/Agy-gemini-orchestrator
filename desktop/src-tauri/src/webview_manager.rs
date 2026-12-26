@@ -42,9 +42,31 @@ pub enum TabStatus {
     Streaming,
     WaitingDecision,
     WaitingQuestion,
+    WaitingPermission,
     Complete,
     Error,
     Hibernated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPermissionPayload {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub prompt_text: String,
+    #[serde(default)]
+    pub action_buttons: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub matched_rule: Option<String>,
+    #[serde(default)]
+    pub permission_hash: String,
+    #[serde(default)]
+    pub detected_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,6 +256,8 @@ pub struct TabEntry {
     pub active_decision_card: Option<DecisionCardPayload>,
     #[serde(default)]
     pub pending_question: Option<PendingQuestionPayload>,
+    #[serde(default)]
+    pub pending_permission: Option<PendingPermissionPayload>,
     #[serde(default)]
     pub live_telemetry: Option<GeminiLiveTelemetry>,
     pub mentioned_cycle_ids: Vec<String>,

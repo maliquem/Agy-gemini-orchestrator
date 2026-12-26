@@ -1728,3 +1728,137 @@ test('desktop UI: open_local_path wiring across NB3 modal, Diff modal, notices, 
   const demoFileRes = ui.DEMO.open_local_path({ path: 'C:\\out\\shot.png' });
   assert.deepEqual({ ...demoFileRes }, { ok: true, path: 'C:\\out\\shot.png', action: 'explorer' });
 });
+
+test('desktop UI: Feature 3 permission alerts, pulsing badges, off-filter banner, mute-aware chimes, and clearing', async () => {
+  const listeners = new Map();
+  const { ui, getEl } = loadDesktopUi({
+    invokeImpl: async () => ({ ok: true }),
+    listenImpl: async (ev, fn) => {
+      listeners.set(ev, fn);
+    },
+  });
+
+  // Enable dynamic #alert-banner mounting inside #dock
+  const dock = getEl('dock');
+  dock.insertBefore = (node) => {
+    getEl(node.id);
+    Object.assign(getEl(node.id), node);
+  };
+  await ui.bindTauri();
+
+  ui.U.hydrated = true;
+  ui.patch({
+    activeTabLabel: 'agy-hub',
+    muted: false,
+    tabs: [
+      { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+      {
+        label: 'g-perm',
+        kind: 'gemini',
+        title: 'MCP Auth Chat',
+        boundRepo: 'Agy-gemini-orchestrator',
+        status: 'waiting_permission',
+        hibernated: false,
+        pendingPermission: {
+          kind: 'permission_request',
+          promptText: 'Permitir execução da ferramenta MCP poll_cycle?',
+          actionButtons: ['Permitir uma vez', 'Sempre permitir', 'Negar'],
+          source: 'dialog',
+          permissionHash: 'perm_1',
+        },
+      },
+      {
+        label: 'g-q',
+        kind: 'gemini',
+        title: 'Design Chat',
+        boundRepo: 'Prisma',
+        status: 'waiting_question',
+        hibernated: false,
+        pendingQuestion: {
+          kind: 'clarification',
+          questionText: 'Qual opção você prefere?',
+          confidence: 'high',
+          turnHash: 'q_1',
+        },
+      },
+    ],
+  });
+
+  // 1. Status helpers & RAM guard protection
+  const permTab = ui.S.tabs[1];
+  assert.equal(ui.dTab(permTab), 'd-perm');
+  assert.equal(ui.lTab(permTab), 'Permissão necessária');
+  assert.equal(ui.isBgHibernatable(permTab), false);
+  assert.equal(ui.getPermissions().length, 1);
+
+  // 2. Topbar #gem-q shows pulsing combined badge and distinct tooltip
+  assert.equal(getEl('gem-q').hidden, false);
+  assert.equal(getEl('gem-q').textContent, '1! · 1?');
+  assert.match(getEl('gem-q').className, /\bperm\b/);
+  assert.match(getEl('gem-q').className, /\bpulse\b/);
+  assert.match(getEl('gem-q').title, /1 permissão pendente/);
+  assert.match(getEl('gem-q').title, /1 pergunta pendente/);
+
+  // 3. #dec-slot renders permission card FIRST with chips and prominent Ir para conversa button
+  const decHtml = getEl('dec-slot').innerHTML;
+  assert.equal(getEl('d-cnt').textContent, '2');
+  assert.ok(decHtml.indexOf('Permissão necessária') < decHtml.indexOf('Pergunta do Gemini'));
+  assert.match(decHtml, /Permitir uma vez/);
+  assert.match(decHtml, /Sempre permitir/);
+  assert.match(decHtml, /Ir para conversa/);
+  assert.match(decHtml, /Abrir aba e responder/);
+
+  // 4. Non-duplicate chime recorded when unmuted; muted suppresses chime
+  assert.equal(ui.U.lastChime?.kind, 'permission');
+  const firstChimeTs = ui.U.lastChime.ts;
+  ui.patch({ tabs: [...ui.S.tabs] });
+  assert.equal(ui.U.lastChime.ts, firstChimeTs, 'duplicate patch must not re-chime');
+  ui.S.muted = true;
+  assert.equal(ui.playAlertChime('permission'), false, 'muted must suppress chime');
+  ui.S.muted = false;
+
+  // 5. #alert-banner stays visible even when Central AGY filter is set to "system"
+  ui.U.f = 'system';
+  ui.rDecs();
+  assert.equal(getEl('dec-slot').innerHTML, '');
+  assert.equal(getEl('alert-banner').hidden, false);
+  assert.match(getEl('alert-banner').className, /\bperm\b/);
+  assert.match(getEl('alert-banner').innerHTML, /MCP Auth Chat/);
+
+  // 6. Dismissing banner hides it without clearing #dec-slot card
+  const permKey = ui.getPermissions()[0].k;
+  ui.U.dismissedAlertBanners.add(permKey);
+  ui.U.dismissedAlertBanners.add('g-q::q_1');
+  ui.rAlertBanner();
+  assert.equal(getEl('alert-banner').hidden, true);
+  assert.equal(ui.getPermissions().length, 1);
+
+  // 7. Clearing permission resets badge, dot, and alertedKeys so future prompt alerts again
+  ui.U.f = 'all';
+  ui.patch({
+    tabs: [
+      ui.S.tabs[0],
+      { ...permTab, status: 'idle', pendingPermission: null },
+      { ...ui.S.tabs[2], status: 'idle', pendingQuestion: null },
+    ],
+  });
+  assert.equal(getEl('gem-q').hidden, true);
+  assert.equal(getEl('d-cnt').hidden, true);
+  assert.equal(ui.U.alertedKeys.size, 0);
+
+  // 8. Incoming agy:notice with alertKind triggers chime
+  await listeners.get('agy:notice')?.({
+    payload: {
+      id: 'ntc_perm_99',
+      ts: Date.now(),
+      category: 'decision',
+      severity: 'warn',
+      alertKind: 'permission_request',
+      title: 'Permissão necessária · MCP Auth Chat',
+      detail: 'Allow tool?',
+      tabLabel: 'g-perm',
+      resolved: false,
+    },
+  });
+  assert.equal(ui.U.lastChime?.kind, 'permission');
+});
