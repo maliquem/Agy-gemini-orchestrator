@@ -10415,6 +10415,7 @@ pub fn run() {
                         if was_open {
                             record_usage_popup_hidden_now();
                             park_usage_popup_webview(&app_handle);
+                            let _ = app_handle.emit("agy:state-sync", json!({ "usagePopupOpen": false }));
                         }
                     });
                 }
@@ -10428,16 +10429,20 @@ pub fn run() {
                     }
                     let core_ref = core_resize.clone();
                     tauri::async_runtime::spawn(async move {
-                        let layout = {
+                        let (was_open, layout) = {
                             let mut guard = core_ref.write().await;
-                            if guard.usage_popup_open {
+                            let prev = guard.usage_popup_open;
+                            if prev {
                                 guard.usage_popup_open = false;
                                 guard.usage_popup_bounds = None;
                                 record_usage_popup_hidden_now();
                             }
-                            guard.layout_state()
+                            (prev, guard.layout_state())
                         };
                         apply_layout(&app_handle, &layout);
+                        if was_open {
+                            let _ = app_handle.emit("agy:state-sync", json!({ "usagePopupOpen": false }));
+                        }
                     });
                 }
             }

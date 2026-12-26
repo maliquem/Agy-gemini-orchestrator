@@ -1197,6 +1197,50 @@ pub fn park_usage_popup_webview(app: &AppHandle) {
     }
 }
 
+fn create_usage_popup_builder<'a>(
+    app: &'a AppHandle,
+    parsed_url: Url,
+    bounds: StageBounds,
+    screen_x: f64,
+    screen_y: f64,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let profile_dir = shared_webview2_profile_dir();
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        USAGE_POPUP_LABEL,
+        WebviewUrl::External(parsed_url),
+    )
+    .title("Usage Monitor")
+    .decorations(false)
+    .shadow(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .always_on_top(true)
+    .focused(true)
+    .inner_size(bounds.width, bounds.height)
+    .position(screen_x, screen_y)
+    .data_directory(profile_dir)
+    .initialization_script(build_child_hotkey_relay_script())
+    .initialization_script(build_usage_popup_init_script());
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(ANTI_THROTTLE_BROWSER_ARGS);
+    }
+
+    builder.on_new_window(move |url, _features| {
+        let target = url.to_string();
+        if matches!(url.scheme(), "https" | "http" | "file") {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = crate::open_local_or_external_target(&target, None);
+            });
+        }
+        tauri::webview::NewWindowResponse::Deny
+    })
+}
+
 /// Open (or reposition & show if already created) the frameless owned floating `usage-popup`
 /// `WebviewWindow` in screen logical coordinates right beneath `#usage-capsule`.
 /// Does NOT park stage or dock WebViews so the live workspace remains visible behind the popup.
@@ -1205,6 +1249,8 @@ pub fn open_or_position_usage_popup_webview(
     raw_url: &str,
     bounds: StageBounds,
 ) -> Result<(), String> {
+    use tauri::Emitter;
+
     let parsed_url = validate_child_url(raw_url, false)?;
     let expected_origin = parsed_url.origin().ascii_serialization();
 
@@ -1233,48 +1279,18 @@ pub fn open_or_position_usage_popup_webview(
         return Ok(());
     }
 
-    let profile_dir = shared_webview2_profile_dir();
-    let _ = std::fs::create_dir_all(&profile_dir);
-
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        app,
-        USAGE_POPUP_LABEL,
-        WebviewUrl::External(parsed_url),
-    )
-    .title("Usage Monitor")
-    .decorations(false)
-    .shadow(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .always_on_top(true)
-    .focused(true)
-    .inner_size(bounds.width, bounds.height)
-    .position(screen_x, screen_y)
-    .data_directory(profile_dir)
-    .initialization_script(build_child_hotkey_relay_script())
-    .initialization_script(build_usage_popup_init_script());
+    let mut builder = create_usage_popup_builder(app, parsed_url.clone(), bounds, screen_x, screen_y);
 
     #[cfg(target_os = "windows")]
-    {
-        builder = builder.additional_browser_args(ANTI_THROTTLE_BROWSER_ARGS);
-        if let Some(owner_wv) = app.get_webview_window("main") {
-            if let Ok(owned) = builder.owner(&owner_wv) {
-                builder = owned;
-            } else {
-                return Err("Failed attaching Usage Monitor popup owner window.".into());
+    if let Some(owner_wv) = app.get_webview_window("main") {
+        match builder.owner(&owner_wv) {
+            Ok(owned) => builder = owned,
+            Err(err) => {
+                eprintln!("[usage-popup] owner() failed, falling back to always_on_top: {err}");
+                builder = create_usage_popup_builder(app, parsed_url, bounds, screen_x, screen_y);
             }
         }
     }
-
-    builder = builder.on_new_window(move |url, _features| {
-        let target = url.to_string();
-        if matches!(url.scheme(), "https" | "http" | "file") {
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = crate::open_local_or_external_target(&target, None);
-            });
-        }
-        tauri::webview::NewWindowResponse::Deny
-    });
 
     let win = builder
         .build()
@@ -1287,6 +1303,15 @@ pub fn open_or_position_usage_popup_webview(
             if let Some(w) = app_for_blur.get_webview_window(USAGE_POPUP_LABEL) {
                 let _ = w.hide();
             }
+            if let Some(state) = app_for_blur.try_state::<crate::AppState>() {
+                let core_ref = state.core.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut guard = core_ref.write().await;
+                    guard.usage_popup_open = false;
+                    guard.usage_popup_bounds = None;
+                });
+            }
+            let _ = app_for_blur.emit("agy:state-sync", serde_json::json!({ "usagePopupOpen": false }));
         }
     });
     Ok(())

@@ -1253,7 +1253,7 @@ function rAll(){
 }
 function syncOverlay(){
   ovSync=ovSync.then(()=>{
-    const want=Boolean(U.mod||U.go);
+    const want=Boolean(U.mod||U.go||(U.uo&&!S.um?.installed));
     if(want===ovSent)return;
     ovSent=want;
     return inv('set_overlay_open',{open:want}).catch(()=>{ovSent=null;});
@@ -1296,6 +1296,7 @@ async function toggleUsagePopup(){
   if(!S.um?.installed){
     rUsagePopBody('missing');
     if(bg)bg.hidden=false;
+    await syncOverlay();
     return{ok:false,installed:false,handled:true};
   }
   try{
@@ -1666,6 +1667,11 @@ function patch(p){
   else if(p.bridgeStatus&&typeof p.bridgeStatus==='object'&&p.bridgeStatus.driveStatus&&typeof p.bridgeStatus.driveStatus==='object')becameConn=mergeDriveStatus(p.bridgeStatus.driveStatus);
   if(p.nb3Status&&typeof p.nb3Status==='object')mergeNb3Status(p.nb3Status);
   else if(p.bridgeStatus&&typeof p.bridgeStatus==='object'&&p.bridgeStatus.nb3Status&&typeof p.bridgeStatus.nb3Status==='object')mergeNb3Status(p.bridgeStatus.nb3Status);
+  if(p.usagePopupOpen===false&&U.uo){
+    U.uo=false;U.umBounds=null;
+    const bg=$('usage-pop-bg');if(bg)bg.hidden=true;
+    syncOverlay();
+  }
   rAll();
   if(becameConn)onDriveConnectedInModal();
 }

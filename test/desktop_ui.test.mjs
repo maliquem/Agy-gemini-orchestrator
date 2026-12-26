@@ -1826,4 +1826,11 @@ test('usage monitor popup clamps rect and toggles without opening a full-screen 
   assert.equal(getEl('usage-pop-bg').hidden, true);
   assert.equal(getEl('usage-capsule').getAttribute('aria-expanded'), 'false');
   assert.ok(calls.some((c) => c.cmd === 'close_usage_popup'));
+
+  // 4. Blur/move/resize agy:state-sync { usagePopupOpen: false } resets U.uo so next click opens immediately
+  await ui.toggleUsagePopup();
+  assert.equal(ui.U.uo, true);
+  ui.patch({ usagePopupOpen: false });
+  assert.equal(ui.U.uo, false);
+  assert.equal(getEl('usage-capsule').getAttribute('aria-expanded'), 'false');
 });
