@@ -47,11 +47,12 @@ use webview_manager::{
     build_retry_last_turn_script, clamp_dock_width, clamp_split_ratio, close_child_webview,
     compute_usage_popup_bounds, eval_actuate_decision_with_wait, eval_script_in_webview,
     open_or_focus_child_webview_in_bounds, open_or_position_usage_popup_webview,
-    park_usage_popup_webview, position_webview, relayout_all_children, resolve_pane_bounds,
-    sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
-    DecisionActuationRequest, DecisionCardPayload, GeminiLiveTelemetry, ImageAttachmentPayload,
-    PendingQuestionPayload, StageBounds, TabEntry, TabKind, TabStatus, DEFAULT_DOCK_WIDTH,
-    DEFAULT_SPLIT_RATIO, USAGE_POPUP_LABEL,
+    park_usage_popup_webview, record_usage_popup_hidden_now, relayout_all_children,
+    resolve_pane_bounds, should_suppress_usage_popup_reopen, sync_hub_webview_after_failover,
+    validate_child_url, validate_colab_url, DecisionActuationRequest, DecisionCardPayload,
+    GeminiLiveTelemetry, ImageAttachmentPayload, PendingQuestionPayload, StageBounds, TabEntry,
+    TabKind, TabStatus, DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
+    USAGE_POPUP_REOPEN_DEBOUNCE_MS,
 };
 
 const MAX_NOTICES: usize = 200;
@@ -692,7 +693,7 @@ impl CoreState {
             dock_width: self.dock_width,
             split_enabled: self.effective_split(),
             split_ratio: self.split_ratio,
-            overlay_open: self.overlay_open || self.usage_popup_open,
+            overlay_open: self.overlay_open,
             usage_popup_open: self.usage_popup_open,
             usage_popup_bounds: self.usage_popup_bounds,
         }
@@ -1879,11 +1880,7 @@ fn apply_layout(app: &AppHandle, layout: &LayoutSnapshot) {
         layout.split_ratio,
         layout.overlay_open,
     );
-    if layout.usage_popup_open {
-        if let Some(bounds) = layout.usage_popup_bounds {
-            position_webview(app, USAGE_POPUP_LABEL, bounds);
-        }
-    } else {
+    if !layout.usage_popup_open {
         park_usage_popup_webview(app);
     }
 }
@@ -3456,8 +3453,9 @@ fn resolve_usage_popup_bounds_for_window(
         .map_err(|e| format!("Failed reading window size: {e}"))?;
     let win_w = (phys.width as f64) / scale;
     let win_h = (phys.height as f64) / scale;
-    let cfg_width = config.map(|c| c.popover_width).unwrap_or(520);
+    let cfg_width = config.map(|c| c.popover_width).unwrap_or(540);
     let cfg_mode = config.map(|c| c.popover_width_mode.as_str()).unwrap_or("auto");
+    let cfg_font = config.map(|c| c.font_scale.as_str()).unwrap_or("md");
     Ok(compute_usage_popup_bounds(
         win_w,
         win_h,
@@ -3465,6 +3463,7 @@ fn resolve_usage_popup_bounds_for_window(
         anchor_bottom,
         cfg_width,
         cfg_mode,
+        cfg_font,
     ))
 }
 
@@ -3477,6 +3476,18 @@ async fn open_usage_popup(
     anchor_bottom: f64,
 ) -> Result<Value, String> {
     ensure_shell_webview(&webview)?;
+    // If clicking #usage-capsule just blurred & hid the floating popup, treat this as toggle-off.
+    if should_suppress_usage_popup_reopen(now_unix_ms(), USAGE_POPUP_REOPEN_DEBOUNCE_MS) {
+        let mut guard = state.core.write().await;
+        guard.usage_popup_open = false;
+        guard.usage_popup_bounds = None;
+        return Ok(json!({
+            "ok": true,
+            "installed": true,
+            "closed": true,
+            "toggledOff": true
+        }));
+    }
     let plugins_dir = default_plugins_dir()
         .ok_or_else(|| "USAGE_MONITOR_NOT_INSTALLED: plugins directory unavailable".to_string())?;
     let Some(plugin_dir) = find_usage_monitor_dir(&plugins_dir) else {
@@ -3564,6 +3575,7 @@ async fn close_usage_popup(
         guard.usage_popup_bounds = None;
         guard.layout_state()
     };
+    record_usage_popup_hidden_now();
     apply_layout(&app, &layout_after);
     Ok(())
 }
@@ -10387,6 +10399,25 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             if window.label() == "main" {
+                if let WindowEvent::Moved(_) = event {
+                    let app_handle = window.app_handle().clone();
+                    let core_ref = core_resize.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let was_open = {
+                            let mut guard = core_ref.write().await;
+                            let prev = guard.usage_popup_open;
+                            if prev {
+                                guard.usage_popup_open = false;
+                                guard.usage_popup_bounds = None;
+                            }
+                            prev
+                        };
+                        if was_open {
+                            record_usage_popup_hidden_now();
+                            park_usage_popup_webview(&app_handle);
+                        }
+                    });
+                }
                 if let WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } = event {
                     let maximized = window.is_maximized().unwrap_or(false);
                     let next_flag = if maximized { 1i8 } else { 0i8 };
@@ -10397,7 +10428,15 @@ pub fn run() {
                     }
                     let core_ref = core_resize.clone();
                     tauri::async_runtime::spawn(async move {
-                        let layout = core_ref.read().await.layout_state();
+                        let layout = {
+                            let mut guard = core_ref.write().await;
+                            if guard.usage_popup_open {
+                                guard.usage_popup_open = false;
+                                guard.usage_popup_bounds = None;
+                                record_usage_popup_hidden_now();
+                            }
+                            guard.layout_state()
+                        };
                         apply_layout(&app_handle, &layout);
                     });
                 }

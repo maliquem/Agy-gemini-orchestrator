@@ -13,12 +13,28 @@ pub const MIN_SPLIT_RATIO: f64 = 0.28;
 pub const MAX_SPLIT_RATIO: f64 = 0.72;
 pub const SPLIT_GAP_WIDTH: f64 = 4.0;
 pub const USAGE_POPUP_LABEL: &str = "usage-popup";
-pub const USAGE_POPUP_DEFAULT_WIDTH: f64 = 512.0;
-pub const USAGE_POPUP_DEFAULT_HEIGHT: f64 = 580.0;
-pub const USAGE_POPUP_MIN_WIDTH: f64 = 420.0;
+pub const USAGE_POPUP_DEFAULT_WIDTH: f64 = 540.0;
+pub const USAGE_POPUP_DEFAULT_HEIGHT: f64 = 620.0;
+pub const USAGE_POPUP_MIN_WIDTH: f64 = 440.0;
 pub const USAGE_POPUP_MAX_WIDTH: f64 = 720.0;
-pub const USAGE_POPUP_MIN_HEIGHT: f64 = 340.0;
+pub const USAGE_POPUP_MIN_HEIGHT: f64 = 360.0;
+pub const USAGE_POPUP_REOPEN_DEBOUNCE_MS: u64 = 280;
 pub const PARK_POS_X: f64 = -20_000.0;
+
+static LAST_USAGE_POPUP_HIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn record_usage_popup_hidden_now() {
+    LAST_USAGE_POPUP_HIDE_MS.store(
+        crate::telemetry::now_unix_ms(),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+pub fn should_suppress_usage_popup_reopen(now_ms: u64, debounce_ms: u64) -> bool {
+    let last = LAST_USAGE_POPUP_HIDE_MS.load(std::sync::atomic::Ordering::Acquire);
+    last > 0 && now_ms.saturating_sub(last) < debounce_ms
+}
 pub const PARK_SIZE_W: f64 = 960.0;
 pub const PARK_SIZE_H: f64 = 700.0;
 
@@ -1081,7 +1097,8 @@ pub fn resolve_pane_bounds(
 
 /// Compute clamped logical bounds for the anchored Usage Monitor floating popup.
 /// Aligns the popup's right edge with `anchor_right` right below `anchor_bottom`,
-/// matching Antigravity's popover geometry while honoring `popoverWidthMode`/`popoverWidth`.
+/// matching Antigravity's popover geometry (`POPOVER_BASE_WIDTH = 540` scaled by `fontScale`)
+/// while honoring `popoverWidthMode`/`popoverWidth`.
 pub fn compute_usage_popup_bounds(
     win_w: f64,
     win_h: f64,
@@ -1089,15 +1106,22 @@ pub fn compute_usage_popup_bounds(
     anchor_bottom: f64,
     configured_width: u32,
     width_mode: &str,
+    font_scale: &str,
 ) -> StageBounds {
     let margin = 12.0;
     let safe_win_w = if win_w.is_finite() { win_w.max(360.0) } else { 1366.0 };
     let safe_win_h = if win_h.is_finite() { win_h.max(420.0) } else { 768.0 };
 
+    let scaled_base = match font_scale.trim().to_ascii_lowercase().as_str() {
+        "xs" | "sm" => 520.0,
+        "lg" => 564.0,
+        "xl" => 592.0,
+        _ => USAGE_POPUP_DEFAULT_WIDTH,
+    };
     let desired_w = if width_mode.eq_ignore_ascii_case("fixed") && configured_width > 0 {
         (configured_width as f64).clamp(USAGE_POPUP_MIN_WIDTH, USAGE_POPUP_MAX_WIDTH)
     } else {
-        USAGE_POPUP_DEFAULT_WIDTH
+        scaled_base
     };
     let max_avail_w = (safe_win_w - margin * 2.0).max(280.0);
     let width = desired_w.min(max_avail_w).round();
@@ -1108,7 +1132,7 @@ pub fn compute_usage_popup_bounds(
         36.0
     };
     let y = (safe_bottom + 6.0).clamp(36.0, (safe_win_h - 200.0).max(36.0)).round();
-    let max_avail_h = (safe_win_h - y - margin).max(220.0);
+    let max_avail_h = (safe_win_h - y - margin).max(240.0);
     let height = USAGE_POPUP_DEFAULT_HEIGHT
         .clamp(USAGE_POPUP_MIN_HEIGHT.min(max_avail_h), max_avail_h)
         .round();
@@ -1131,14 +1155,29 @@ pub fn compute_usage_popup_bounds(
     }
 }
 
-/// Initialization script injected into the anchored `usage-popup` child WebView so pressing
-/// `Escape` while focus is inside the popup cleanly closes it via `child_hotkey_event`.
+/// Initialization script injected into the floating `usage-popup` WebviewWindow:
+/// - Injects Trusted-Types-safe CSS hiding standalone-only CDP banners (`.app-bridge-banner-slot`)
+///   and removing standalone desktop wrapper chrome so it matches Antigravity's popover UI 1:1.
+/// - Relays `Escape` keydown to `child_hotkey_event({ action: 'close_usage_popup' })`.
 pub fn build_usage_popup_init_script() -> &'static str {
     r#"(function () {
   if (window.__AGY_USAGE_POPUP_INIT__) return;
   window.__AGY_USAGE_POPUP_INIT__ = true;
   try {
     document.documentElement.style.backgroundColor = '#141416';
+    function injectPopupCss() {
+      if (document.getElementById('__agy_usage_popup_css')) return;
+      var style = document.createElement('style');
+      style.id = '__agy_usage_popup_css';
+      style.textContent = [
+        '.app-bridge-banner-slot { display: none !important; }',
+        'html, body { background: #141416 !important; margin: 0 !important; overflow-x: hidden !important; }',
+        'html[data-standalone="true"] .app-shell, .app-shell { max-width: none !important; width: 100% !important; min-height: 100vh !important; height: 100% !important; margin: 0 !important; border-radius: 0 !important; border: 0 !important; box-shadow: none !important; }'
+      ].join('\n');
+      (document.head || document.documentElement).appendChild(style);
+    }
+    if (document.head || document.documentElement) injectPopupCss();
+    document.addEventListener('DOMContentLoaded', injectPopupCss, { once: true });
     window.addEventListener('keydown', function (e) {
       if (!e || e.key !== 'Escape' || e.ctrlKey || e.metaKey || e.altKey) return;
       var internals = window.__TAURI_INTERNALS__;
@@ -1151,12 +1190,16 @@ pub fn build_usage_popup_init_script() -> &'static str {
 })();"#
 }
 
-/// Park the floating `usage-popup` WebView off-screen so it never blocks clicks when closed.
+/// Hide the floating `usage-popup` WebviewWindow cleanly (instant reopen, never blanks stage).
 pub fn park_usage_popup_webview(app: &AppHandle) {
-    park_webview(app, USAGE_POPUP_LABEL);
+    if let Some(win) = app.get_webview_window(USAGE_POPUP_LABEL) {
+        let _ = win.hide();
+    }
 }
 
-/// Open (or reposition if already live) the anchored `usage-popup` floating child WebView.
+/// Open (or reposition & show if already created) the frameless owned floating `usage-popup`
+/// `WebviewWindow` in screen logical coordinates right beneath `#usage-capsule`.
+/// Does NOT park stage or dock WebViews so the live workspace remains visible behind the popup.
 pub fn open_or_position_usage_popup_webview(
     app: &AppHandle,
     raw_url: &str,
@@ -1165,7 +1208,17 @@ pub fn open_or_position_usage_popup_webview(
     let parsed_url = validate_child_url(raw_url, false)?;
     let expected_origin = parsed_url.origin().ascii_serialization();
 
-    if let Some(existing) = app.get_webview(USAGE_POPUP_LABEL) {
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let scale = main_win.scale_factor().unwrap_or(1.0).max(0.5);
+    let origin_phys = main_win
+        .inner_position()
+        .map_err(|e| format!("Failed reading main window position: {e}"))?;
+    let screen_x = (origin_phys.x as f64) / scale + bounds.x;
+    let screen_y = (origin_phys.y as f64) / scale + bounds.y;
+
+    if let Some(existing) = app.get_webview_window(USAGE_POPUP_LABEL) {
         let current_origin = existing
             .url()
             .ok()
@@ -1173,24 +1226,44 @@ pub fn open_or_position_usage_popup_webview(
         if current_origin.as_deref() != Some(expected_origin.as_str()) {
             let _ = existing.navigate(parsed_url);
         }
-        position_webview(app, USAGE_POPUP_LABEL, bounds);
+        let _ = existing.set_size(LogicalSize::new(bounds.width, bounds.height));
+        let _ = existing.set_position(LogicalPosition::new(screen_x, screen_y));
+        let _ = existing.show();
+        let _ = existing.set_focus();
         return Ok(());
     }
 
-    let main_win = app
-        .get_window("main")
-        .ok_or_else(|| "Main window not found".to_string())?;
     let profile_dir = shared_webview2_profile_dir();
     let _ = std::fs::create_dir_all(&profile_dir);
 
-    let mut builder = WebviewBuilder::new(USAGE_POPUP_LABEL, WebviewUrl::External(parsed_url))
-        .data_directory(profile_dir)
-        .initialization_script(build_child_hotkey_relay_script())
-        .initialization_script(build_usage_popup_init_script());
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        USAGE_POPUP_LABEL,
+        WebviewUrl::External(parsed_url),
+    )
+    .title("Usage Monitor")
+    .decorations(false)
+    .shadow(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .always_on_top(true)
+    .focused(true)
+    .inner_size(bounds.width, bounds.height)
+    .position(screen_x, screen_y)
+    .data_directory(profile_dir)
+    .initialization_script(build_child_hotkey_relay_script())
+    .initialization_script(build_usage_popup_init_script());
 
     #[cfg(target_os = "windows")]
     {
         builder = builder.additional_browser_args(ANTI_THROTTLE_BROWSER_ARGS);
+        if let Some(owner_wv) = app.get_webview_window("main") {
+            if let Ok(owned) = builder.owner(&owner_wv) {
+                builder = owned;
+            } else {
+                return Err("Failed attaching Usage Monitor popup owner window.".into());
+            }
+        }
     }
 
     builder = builder.on_new_window(move |url, _features| {
@@ -1203,13 +1276,19 @@ pub fn open_or_position_usage_popup_webview(
         tauri::webview::NewWindowResponse::Deny
     });
 
-    main_win
-        .add_child(
-            builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width, bounds.height),
-        )
-        .map_err(|e| format!("Failed creating Usage Monitor popup WebView: {e}"))?;
+    let win = builder
+        .build()
+        .map_err(|e| format!("Failed creating Usage Monitor popup window: {e}"))?;
+
+    let app_for_blur = app.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(false) = event {
+            record_usage_popup_hidden_now();
+            if let Some(w) = app_for_blur.get_webview_window(USAGE_POPUP_LABEL) {
+                let _ = w.hide();
+            }
+        }
+    });
     Ok(())
 }
 
@@ -1778,22 +1857,30 @@ mod tests {
 
     #[test]
     fn computes_clamped_usage_popup_bounds_within_window() {
-        // Normal desktop window, auto width
-        let b = compute_usage_popup_bounds(1440.0, 900.0, 1180.0, 36.0, 580, "auto");
-        assert_eq!(b.width, USAGE_POPUP_DEFAULT_WIDTH);
+        // Normal desktop window, auto width scaled by fontScale (md=540, lg=564)
+        let b = compute_usage_popup_bounds(1440.0, 900.0, 1180.0, 36.0, 580, "auto", "md");
+        assert_eq!(b.width, 540.0);
         assert_eq!(b.height, USAGE_POPUP_DEFAULT_HEIGHT);
         assert_eq!(b.y, 42.0);
-        assert_eq!(b.x, 1180.0 - USAGE_POPUP_DEFAULT_WIDTH);
+        assert_eq!(b.x, 1180.0 - 540.0);
+
+        let b_lg = compute_usage_popup_bounds(1440.0, 900.0, 1180.0, 36.0, 580, "auto", "lg");
+        assert_eq!(b_lg.width, 564.0);
 
         // Fixed width from shared Antigravity settings.json (580px)
-        let bf = compute_usage_popup_bounds(1440.0, 900.0, 1200.0, 36.0, 580, "fixed");
+        let bf = compute_usage_popup_bounds(1440.0, 900.0, 1200.0, 36.0, 580, "fixed", "md");
         assert_eq!(bf.width, 580.0);
         assert_eq!(bf.x, 620.0);
 
         // Narrow window clamps both width and x/height inside window margins
-        let bn = compute_usage_popup_bounds(460.0, 500.0, 455.0, 36.0, 700, "fixed");
+        let bn = compute_usage_popup_bounds(460.0, 500.0, 455.0, 36.0, 700, "fixed", "lg");
         assert_eq!(bn.width, 436.0);
         assert_eq!(bn.x, 12.0);
         assert!(bn.y + bn.height <= 488.0);
+
+        // Init script hides standalone banner and relays Escape
+        let js = build_usage_popup_init_script();
+        assert!(js.contains(".app-bridge-banner-slot"));
+        assert!(js.contains("close_usage_popup"));
     }
 }

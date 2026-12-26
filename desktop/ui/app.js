@@ -546,13 +546,15 @@ const capRingSvg=(pct,tone='')=>{
 };
 function computeUsagePopupRect(vw,vh,anchorRect,config){
   const margin=12,safeW=Number.isFinite(+vw)?Math.max(360,+vw):1366,safeH=Number.isFinite(+vh)?Math.max(420,+vh):768;
-  const mode=String(config?.popoverWidthMode||'auto').toLowerCase(),cfgW=Number(config?.popoverWidth)||520;
-  const desiredW=mode==='fixed'&&cfgW>0?Math.max(420,Math.min(720,cfgW)):512;
+  const fs=String(config?.fontScale||'md').toLowerCase();
+  const scaledBase=fs==='xs'||fs==='sm'?520:fs==='lg'?564:fs==='xl'?592:540;
+  const mode=String(config?.popoverWidthMode||'auto').toLowerCase(),cfgW=Number(config?.popoverWidth)||540;
+  const desiredW=mode==='fixed'&&cfgW>0?Math.max(440,Math.min(720,cfgW)):scaledBase;
   const width=Math.round(Math.min(desiredW,Math.max(280,safeW-margin*2)));
   const aBottom=anchorRect&&Number.isFinite(+anchorRect.bottom)?+anchorRect.bottom:(anchorRect&&Number.isFinite(+anchorRect.top)?+anchorRect.top+(+anchorRect.height||26):36);
   const y=Math.round(Math.max(36,Math.min(aBottom+6,Math.max(36,safeH-200))));
-  const maxAvailH=Math.max(220,safeH-y-margin);
-  const height=Math.round(Math.max(Math.min(340,maxAvailH),Math.min(580,maxAvailH)));
+  const maxAvailH=Math.max(240,safeH-y-margin);
+  const height=Math.round(Math.max(Math.min(360,maxAvailH),Math.min(620,maxAvailH)));
   const aRight=anchorRect&&Number.isFinite(+anchorRect.right)?+anchorRect.right:(anchorRect&&Number.isFinite(+anchorRect.left)?+anchorRect.left+(+anchorRect.width||0):safeW-margin);
   const maxX=Math.max(margin,safeW-width-margin);
   const x=Math.round(Math.max(margin,Math.min(aRight-width,maxX)));
@@ -567,14 +569,14 @@ function rCap(){
     const cfg=um.config||{};
     const showMulti=cfg.showTopbarMultiSession!==false&&cfg.topbarMultiSessionMode!=='hide';
     const slots=isA(cfg.topbarCapsuleSlots)&&cfg.topbarCapsuleSlots.length?cfg.topbarCapsuleSlots:['tps','session_tokens','context','session_cost','gemini_quota'];
-    const useRem=String(cfg.quotaDisplayMode||'used').toLowerCase()==='remaining';
-    const nums=[um.quota5hPct,um.quotaWeeklyPct].filter(hasNum).map(Number),pk=nums.length?Math.max(...nums):0;
-    if(pk>=95)cap.classList.add('crit');else if(pk>=85)cap.classList.add('warn');
+    // Antigravity topbar capsule ALWAYS displays remaining % (warn <=25%, crit <=10% left);
+    // quotaDisplayMode only controls the quota bars inside the popup.
     const q5Used=hasNum(um.quota5hPct)?+um.quota5hPct:null,qwUsed=hasNum(um.quotaWeeklyPct)?+um.quotaWeeklyPct:null;
     const q5Rem=hasNum(um.quota5hRemainingPct)?+um.quota5hRemainingPct:(q5Used!=null?100-q5Used:null);
     const qwRem=hasNum(um.quotaWeeklyRemainingPct)?+um.quotaWeeklyRemainingPct:(qwUsed!=null?100-qwUsed:null);
-    const q5Disp=useRem?q5Rem:q5Used,qwDisp=useRem?qwRem:qwUsed;
-    const qTone=pk>=95?'crit':pk>=85?'warn':'ok';
+    const remNums=[q5Rem,qwRem].filter(hasNum).map(Number),minRem=remNums.length?Math.min(...remNums):100;
+    if(minRem<=10)cap.classList.add('crit');else if(minRem<=25)cap.classList.add('warn');
+    const qTone=minRem<=10?'crit':minRem<=25?'warn':'ok';
     const ctxPct=hasNum(um.contextUsedPct)?+um.contextUsedPct:null;
     const ctxTone=ctxPct!=null?(ctxPct>=90?'crit':ctxPct>=75?'warn':''):'';
     const poolPrefix=String(um.activePool||'Gemini').slice(0,1).toUpperCase()||'G';
@@ -600,9 +602,9 @@ function rCap(){
           parts.push(P('cc num',X(`$${(+um.sessionCostUsd).toFixed(2)}`)));
         }
       }else if(slot==='gemini_quota'||slot==='quota'){
-        const q5s=q5Disp!=null?fp(q5Disp):'--%';
-        const qws=qwDisp!=null?fp(qwDisp):'';
-        const ringPct=useRem?(q5Rem??0):(q5Used??0);
+        const q5s=q5Rem!=null?fp(q5Rem):'--%';
+        const qws=qwRem!=null?fp(qwRem):'';
+        const ringPct=q5Rem??0;
         const qBody=qws?`${P('',X(`${poolPrefix}5h ${q5s}`))}${P('cap-qw',X(` · w ${qws}`))}`:P('',X(`${poolPrefix}5h ${q5s}`));
         parts.push(P('cc cap-q num',`${capRingSvg(ringPct,qTone)}${qBody}`));
       }
@@ -1251,7 +1253,7 @@ function rAll(){
 }
 function syncOverlay(){
   ovSync=ovSync.then(()=>{
-    const want=Boolean(U.mod||U.go||U.uo);
+    const want=Boolean(U.mod||U.go);
     if(want===ovSent)return;
     ovSent=want;
     return inv('set_overlay_open',{open:want}).catch(()=>{ovSent=null;});
@@ -1294,25 +1296,26 @@ async function toggleUsagePopup(){
   if(!S.um?.installed){
     rUsagePopBody('missing');
     if(bg)bg.hidden=false;
-    await syncOverlay();
     return{ok:false,installed:false,handled:true};
   }
-  rUsagePopBody('loading');
-  if(bg)bg.hidden=false;
-  await syncOverlay();
-  if(seq!==U.ovSeq||!U.uo)return{ok:true,cancelled:true};
   try{
     const res=await inv('open_usage_popup',{anchorRight,anchorBottom});
     if(seq!==U.ovSeq||!U.uo)return res;
+    if(res?.toggledOff){
+      U.uo=false;U.umBounds=null;rCap();
+      return res;
+    }
     if(res&&res.installed===false){
       rUsagePopBody('missing');
+      if(bg)bg.hidden=false;
       return{ok:false,installed:false,handled:true};
     }
-    if(res?.bounds){U.umBounds=res.bounds;posUsagePopFrame(res.bounds);}
+    if(res?.bounds){U.umBounds=res.bounds;}
+    if(bg)bg.hidden=true;
     inv('refresh_usage_monitor').catch(NP);
     return res;
   }catch(err){
-    if(seq===U.ovSeq&&U.uo){rUsagePopBody('error',errTxt(err));}
+    if(seq===U.ovSeq&&U.uo){rUsagePopBody('error',errTxt(err));if(bg)bg.hidden=false;}
     return{ok:false,error:errTxt(err),handled:true};
   }
 }

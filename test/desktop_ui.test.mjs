@@ -1178,12 +1178,12 @@ test('desktop UI: Usage Monitor uses port 8787 and avoids fake zeroes when telem
   assert.match(getEl('stage').innerHTML, /-- t\/s/);
   assert.doesNotMatch(getEl('stage').innerHTML, /0\.0 t\/s/);
 
-  // 3. Real numeric values render properly (matching Antigravity rounded tok/s) and trigger warn/crit thresholds
+  // 3. Real numeric values render properly (matching Antigravity rounded tok/s + remaining %) and trigger warn/crit thresholds
   ui.S.um = { installed: true, tokensPerSec: 44.9, ttftSec: 2.4, quota5hPct: 86, quotaWeeklyPct: 38 };
   ui.rCap();
   assert.match(cap.innerHTML, /45 t\/s/);
-  assert.match(cap.innerHTML, /86%/);
-  assert.match(cap.innerHTML, /38%/);
+  assert.match(cap.innerHTML, /G5h 14%/);
+  assert.match(cap.innerHTML, /w 62%/);
   assert.equal(cap.classList.contains('warn'), true);
   assert.equal(cap.classList.contains('crit'), false);
 });
@@ -1765,7 +1765,8 @@ test('usage monitor capsule renders exact Antigravity parity honoring shared con
   assert.match(html, /G5h 85%/);
   assert.match(html, /w 37%/);
 
-  // Respects quotaDisplayMode === 'used' and hidden multi-session badge & slot filtering
+  // Topbar capsule ALWAYS shows remaining % matching Antigravity (even when quotaDisplayMode === 'used'),
+  // while respecting hidden multi-session badge & slot filtering.
   ui.S.um.config = {
     showTopbarMultiSession: false,
     topbarCapsuleSlots: ['tps', 'gemini_quota'],
@@ -1776,8 +1777,8 @@ test('usage monitor capsule renders exact Antigravity parity honoring shared con
   assert.doesNotMatch(usedHtml, /2 active/);
   assert.doesNotMatch(usedHtml, /1\.4M/);
   assert.doesNotMatch(usedHtml, /\$1\.07/);
-  assert.match(usedHtml, /G5h 15%/);
-  assert.match(usedHtml, /w 64%/);
+  assert.match(usedHtml, /G5h 85%/);
+  assert.match(usedHtml, /w 37%/);
 });
 
 test('usage monitor popup clamps rect and toggles without opening a full-screen tab', async () => {
@@ -1786,15 +1787,18 @@ test('usage monitor popup clamps rect and toggles without opening a full-screen 
     invokeImpl: async (cmd, args) => {
       calls.push({ cmd, args });
       if (cmd === 'open_usage_popup') {
-        return { ok: true, installed: true, panelUrl: 'http://127.0.0.1:8787', bounds: { x: 668, y: 42, width: 512, height: 580 } };
+        return { ok: true, installed: true, panelUrl: 'http://127.0.0.1:8787', bounds: { x: 640, y: 42, width: 540, height: 620 } };
       }
       return { ok: true };
     },
   });
 
-  // 1. Clamping helper
-  const normal = ui.computeUsagePopupRect(1440, 900, { right: 1180, bottom: 36 }, { popoverWidthMode: 'auto', popoverWidth: 580 });
-  assert.deepEqual({ ...normal }, { x: 668, y: 42, width: 512, height: 580 });
+  // 1. Clamping helper (base 540px md, 564px lg)
+  const normal = ui.computeUsagePopupRect(1440, 900, { right: 1180, bottom: 36 }, { popoverWidthMode: 'auto', popoverWidth: 580, fontScale: 'md' });
+  assert.deepEqual({ ...normal }, { x: 640, y: 42, width: 540, height: 620 });
+
+  const lgAuto = ui.computeUsagePopupRect(1440, 900, { right: 1180, bottom: 36 }, { popoverWidthMode: 'auto', fontScale: 'lg' });
+  assert.equal(lgAuto.width, 564);
 
   const fixed = ui.computeUsagePopupRect(1440, 900, { right: 1200, bottom: 36 }, { popoverWidthMode: 'fixed', popoverWidth: 580 });
   assert.equal(fixed.width, 580);
@@ -1805,14 +1809,15 @@ test('usage monitor popup clamps rect and toggles without opening a full-screen 
   assert.equal(narrow.x, 12);
   assert.ok(narrow.y + narrow.height <= 488);
 
-  // 2. Toggle open -> uses open_usage_popup (never open_usage_panel_tab)
+  // 2. Toggle open -> uses floating open_usage_popup (never open_usage_panel_tab and never set_overlay_open)
   ui.S.um = { installed: true, activeSessions: 1, tokensPerSec: 120, quota5hPct: 20, quotaWeeklyPct: 40, config: { popoverWidthMode: 'auto' } };
   await ui.toggleUsagePopup();
   assert.equal(ui.U.uo, true);
-  assert.equal(getEl('usage-pop-bg').hidden, false);
+  assert.equal(getEl('usage-pop-bg').hidden, true);
   assert.equal(getEl('usage-capsule').getAttribute('aria-expanded'), 'true');
   assert.ok(calls.some((c) => c.cmd === 'open_usage_popup'));
   assert.ok(!calls.some((c) => c.cmd === 'open_usage_panel_tab'));
+  assert.ok(!calls.some((c) => c.cmd === 'set_overlay_open'));
   assert.equal(ui.S.tabs.length, 0);
 
   // 3. Toggle closed -> calls close_usage_popup and hides backdrop
