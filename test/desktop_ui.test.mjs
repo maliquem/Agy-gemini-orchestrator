@@ -1728,3 +1728,72 @@ test('desktop UI: open_local_path wiring across NB3 modal, Diff modal, notices, 
   const demoFileRes = ui.DEMO.open_local_path({ path: 'C:\\out\\shot.png' });
   assert.deepEqual({ ...demoFileRes }, { ok: true, path: 'C:\\out\\shot.png', action: 'explorer' });
 });
+
+test('desktop UI: dock tab switcher toggles cleanly between Central AGY and Toolkit', () => {
+  const { ui, getEl } = loadDesktopUi();
+  ui.hydrateDemo();
+  assert.equal(ui.S.dockTab, 'central');
+  assert.equal(getEl('dk-central-pane').hidden, false);
+  assert.equal(getEl('dk-toolkit-pane').hidden, true);
+  assert.equal(getEl('dk-tab-central').getAttribute('aria-selected'), 'true');
+  assert.equal(getEl('dk-tab-toolkit').getAttribute('aria-selected'), 'false');
+
+  ui.patch({ dockTab: 'toolkit' });
+  assert.equal(ui.S.dockTab, 'toolkit');
+  assert.equal(getEl('dk-central-pane').hidden, true);
+  assert.equal(getEl('dk-toolkit-pane').hidden, false);
+  assert.equal(getEl('dk-tab-central').getAttribute('aria-selected'), 'false');
+  assert.equal(getEl('dk-tab-toolkit').getAttribute('aria-selected'), 'true');
+  assert.match(getEl('dk-toolkit-pane').innerHTML, /Host ao vivo e fila-build/);
+
+  // Ignore invalid dockTab values
+  ui.patch({ dockTab: 'bogus' });
+  assert.equal(ui.S.dockTab, 'toolkit');
+
+  // Switch back to central via DEMO command
+  assert.equal(ui.DEMO.set_dock_tab({ tab: 'central' }), 'central');
+  assert.equal(ui.S.dockTab, 'central');
+  assert.equal(getEl('dk-central-pane').hidden, false);
+  assert.equal(getEl('dk-toolkit-pane').hidden, true);
+});
+
+test('desktop UI: promotes and demotes Gemini conversations as first-class tabs in #tab-strip', () => {
+  const { ui, getEl } = loadDesktopUi();
+  ui.hydrateDemo();
+  const target = ui.S.tabs.find((t) => t.label === 'gemini-prisma');
+  assert.ok(target);
+  assert.equal(ui.isGemPinned(target), false);
+  assert.equal(ui.tTabs().some((t) => t.label === 'gemini-prisma'), false);
+
+  // Command palette offers "Fixar ... como aba" before pinning
+  let cmdItems = ui.buildCmdItems('fixar pipeline');
+  assert.ok(cmdItems.some((it) => it.id === 'pin:gemini-prisma' && it.t.includes('Fixar')));
+
+  // Promote Gemini conversation to tab strip
+  ui.DEMO.set_gemini_tab_pinned({ label: 'gemini-prisma', pinned: true });
+  assert.equal(ui.isGemPinned(target), true);
+  assert.equal(ui.tTabs().some((t) => t.label === 'gemini-prisma'), true);
+  // Still stays listed in gTabs() for #gem-pop & composer selector
+  assert.equal(ui.gTabs().some((t) => t.label === 'gemini-prisma'), true);
+
+  const stripHtml = getEl('tab-strip').innerHTML;
+  assert.match(stripHtml, /gem-pin/);
+  assert.match(stripHtml, /data-a="sw" data-l="gemini-prisma"/);
+  assert.match(stripHtml, /data-a="gpin" data-l="gemini-prisma" aria-label="Recolher para menu Gemini"/);
+  assert.match(stripHtml, /bcnt qask num">\?</);
+
+  // Dropdown row shows "Aba" indicator and unpin button
+  ui.rGemPop();
+  const popHtml = getEl('gem-list').innerHTML;
+  assert.match(popHtml, /data-a="gpin" data-l="gemini-prisma" aria-pressed="true"/);
+  assert.match(popHtml, />Aba</);
+
+  // Command palette switches to "Recolher ... para menu Gemini"
+  cmdItems = ui.buildCmdItems('recolher pipeline');
+  assert.ok(cmdItems.some((it) => it.id === 'pin:gemini-prisma' && it.t.includes('Recolher')));
+
+  // Demote back to dropdown
+  ui.DEMO.set_gemini_tab_pinned({ label: 'gemini-prisma', pinned: false });
+  assert.equal(ui.tTabs().some((t) => t.label === 'gemini-prisma'), false);
+  assert.equal(ui.gTabs().some((t) => t.label === 'gemini-prisma'), true);
+});

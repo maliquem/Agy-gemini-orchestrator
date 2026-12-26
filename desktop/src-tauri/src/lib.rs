@@ -46,8 +46,8 @@ use webview_manager::{
     build_click_continue_generating_script, build_export_recent_turns_script,
     build_retry_last_turn_script, clamp_dock_width, clamp_split_ratio, close_child_webview,
     eval_actuate_decision_with_wait, eval_script_in_webview,
-    open_or_focus_child_webview_in_bounds, relayout_all_children, resolve_pane_bounds,
-    sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
+    open_or_focus_child_webview_in_bounds, relayout_all_children, resolve_dock_toolkit_bounds,
+    resolve_pane_bounds, sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
     DecisionActuationRequest, DecisionCardPayload, GeminiLiveTelemetry, ImageAttachmentPayload,
     PendingQuestionPayload, TabEntry, TabKind, TabStatus, DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
 };
@@ -165,6 +165,18 @@ fn default_dock_width() -> f64 {
     DEFAULT_DOCK_WIDTH
 }
 
+fn default_dock_tab() -> String {
+    "central".into()
+}
+
+pub fn normalize_dock_tab(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("toolkit") {
+        "toolkit".into()
+    } else {
+        "central".into()
+    }
+}
+
 fn default_ram_guard_minutes() -> u32 {
     DEFAULT_RAM_GUARD_MINUTES
 }
@@ -188,6 +200,8 @@ pub struct PersistedTabRecord {
     pub repo_binding_source: Option<String>,
     #[serde(default)]
     pub auto_continue: bool,
+    #[serde(default)]
+    pub pinned_as_tab: bool,
     #[serde(default)]
     pub plugin_slug: Option<String>,
     #[serde(default)]
@@ -219,6 +233,8 @@ pub struct PersistedWorkspaceState {
     pub split_ratio: f64,
     #[serde(default = "default_dock_width")]
     pub dock_width: f64,
+    #[serde(default = "default_dock_tab")]
+    pub dock_tab: String,
     #[serde(default)]
     pub muted: bool,
     #[serde(default = "default_ram_guard_minutes")]
@@ -235,6 +251,7 @@ impl Default for PersistedWorkspaceState {
             secondary_tab_label: None,
             split_ratio: DEFAULT_SPLIT_RATIO,
             dock_width: DEFAULT_DOCK_WIDTH,
+            dock_tab: default_dock_tab(),
             muted: false,
             ram_guard_minutes: DEFAULT_RAM_GUARD_MINUTES,
         }
@@ -250,6 +267,8 @@ pub struct AppSnapshot {
     pub secondary_tab_label: Option<String>,
     pub split_ratio: f64,
     pub dock_width: f64,
+    #[serde(default = "default_dock_tab")]
+    pub dock_tab: String,
     pub muted: bool,
     pub ram_guard_minutes: u32,
     pub host_config: HostConfig,
@@ -273,6 +292,7 @@ struct CoreState {
     secondary_tab_label: Option<String>,
     split_ratio: f64,
     dock_width: f64,
+    dock_tab: String,
     overlay_open: bool,
     muted: bool,
     ram_guard_minutes: u32,
@@ -396,6 +416,7 @@ fn sanitize_persisted_workspace(mut raw: PersistedWorkspaceState) -> PersistedWo
         secondary_tab_label,
         split_ratio: clamp_split_ratio(raw.split_ratio),
         dock_width: clamp_dock_width(raw.dock_width),
+        dock_tab: normalize_dock_tab(&raw.dock_tab),
         muted: raw.muted,
         ram_guard_minutes: normalize_ram_guard_minutes(raw.ram_guard_minutes),
     }
@@ -439,6 +460,7 @@ impl CoreState {
             secondary_tab_label,
             split_ratio,
             dock_width,
+            dock_tab,
             muted,
             ram_guard_minutes,
         ) = if let Some(ws) = restored {
@@ -473,6 +495,7 @@ impl CoreState {
                         bound_repo: rec.bound_repo,
                         repo_binding_source: rec.repo_binding_source,
                         auto_continue: rec.auto_continue,
+                        pinned_as_tab: rec.pinned_as_tab,
                         status,
                         hibernated: rec.hibernated,
                         user_typing_active: false,
@@ -510,6 +533,7 @@ impl CoreState {
                 ws.secondary_tab_label,
                 ws.split_ratio,
                 ws.dock_width,
+                ws.dock_tab,
                 ws.muted,
                 ws.ram_guard_minutes,
             )
@@ -521,6 +545,7 @@ impl CoreState {
                 None,
                 DEFAULT_SPLIT_RATIO,
                 DEFAULT_DOCK_WIDTH,
+                default_dock_tab(),
                 false,
                 DEFAULT_RAM_GUARD_MINUTES,
             )
@@ -533,6 +558,7 @@ impl CoreState {
             secondary_tab_label,
             split_ratio,
             dock_width,
+            dock_tab,
             overlay_open: false,
             muted,
             ram_guard_minutes,
@@ -601,6 +627,7 @@ impl CoreState {
                     bound_repo: t.bound_repo.clone(),
                     repo_binding_source: t.repo_binding_source.clone(),
                     auto_continue: t.auto_continue,
+                    pinned_as_tab: t.pinned_as_tab,
                     plugin_slug: t.plugin_slug.clone(),
                     mentioned_cycle_ids: t
                         .mentioned_cycle_ids
@@ -632,6 +659,7 @@ impl CoreState {
             secondary_tab_label: self.secondary_tab_label.clone(),
             split_ratio: self.split_ratio,
             dock_width: self.dock_width,
+            dock_tab: self.dock_tab.clone(),
             muted: self.muted,
             ram_guard_minutes: self.ram_guard_minutes,
         }
@@ -651,6 +679,7 @@ impl CoreState {
             secondary_tab_label: self.secondary_tab_label.clone(),
             split_ratio: self.split_ratio,
             dock_width: self.dock_width,
+            dock_tab: self.dock_tab.clone(),
             muted: self.muted,
             ram_guard_minutes: self.ram_guard_minutes,
             host_config: self.host_config.clone(),
@@ -684,6 +713,7 @@ impl CoreState {
             active: self.active_tab_label.clone(),
             secondary: self.secondary_tab_label.clone(),
             dock_width: self.dock_width,
+            dock_tab: self.dock_tab.clone(),
             split_enabled: self.effective_split(),
             split_ratio: self.split_ratio,
             overlay_open: self.overlay_open,
@@ -1850,12 +1880,16 @@ struct LayoutSnapshot {
     active: Option<String>,
     secondary: Option<String>,
     dock_width: f64,
+    dock_tab: String,
     split_enabled: bool,
     split_ratio: f64,
     overlay_open: bool,
 }
 
 fn apply_layout(app: &AppHandle, layout: &LayoutSnapshot) {
+    let tk_in_stage = layout.active.as_deref() == Some("toolkit-monitor")
+        || (layout.split_enabled && layout.secondary.as_deref() == Some("toolkit-monitor"));
+    let dock_toolkit_active = layout.dock_tab == "toolkit" && !tk_in_stage;
     relayout_all_children(
         app,
         &layout.labels,
@@ -1865,6 +1899,7 @@ fn apply_layout(app: &AppHandle, layout: &LayoutSnapshot) {
         layout.split_enabled,
         layout.split_ratio,
         layout.overlay_open,
+        dock_toolkit_active,
     );
 }
 
@@ -2962,6 +2997,7 @@ async fn open_gemini_tab(
         bound_repo: bound_repo.clone(),
         repo_binding_source: bound_repo.as_ref().map(|_| "manual".to_string()),
         auto_continue: false,
+            pinned_as_tab: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -3121,6 +3157,7 @@ async fn open_colab_tab(
                 bound_repo: clean_repo,
                 repo_binding_source: None,
                 auto_continue: false,
+            pinned_as_tab: false,
                 status: TabStatus::Idle,
                 hibernated: false,
                 user_typing_active: false,
@@ -3268,6 +3305,7 @@ async fn open_antigravity_tab(
         bound_repo: None,
         repo_binding_source: None,
         auto_continue: false,
+            pinned_as_tab: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -3376,6 +3414,7 @@ async fn open_toolkit_tab(
         bound_repo: None,
         repo_binding_source: None,
         auto_continue: false,
+            pinned_as_tab: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -3496,6 +3535,7 @@ async fn open_usage_panel_tab(
         bound_repo: None,
         repo_binding_source: None,
         auto_continue: false,
+            pinned_as_tab: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -3617,6 +3657,7 @@ async fn open_plugin_panel_tab(
         bound_repo: None,
         repo_binding_source: None,
         auto_continue: false,
+            pinned_as_tab: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -3840,6 +3881,7 @@ async fn set_split_view(
                 bound_repo: None,
                 repo_binding_source: None,
                 auto_continue: false,
+            pinned_as_tab: false,
                 status: TabStatus::Idle,
                 hibernated: false,
                 user_typing_active: false,
@@ -3935,6 +3977,9 @@ async fn set_split_view(
             guard.split_ratio = clamped_ratio.unwrap_or(guard.split_ratio);
             guard.secondary_tab_label = Some(sec_label.clone());
             guard.split_enabled = guard.secondary_tab_label != guard.active_tab_label;
+            if sec_label == "toolkit-monitor" && guard.split_enabled {
+                guard.dock_tab = "central".into();
+            }
             Some((guard.snapshot(), guard.layout_state()))
         } else {
             None
@@ -4424,6 +4469,147 @@ async fn set_dock_width(
     apply_layout(&app, &layout_after);
     state.request_persist(false);
     Ok(clamped)
+}
+
+#[tauri::command]
+async fn set_dock_tab(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    tab: String,
+) -> Result<String, String> {
+    ensure_shell_webview(&webview)?;
+    let normalized = normalize_dock_tab(&tab);
+
+    if normalized == "toolkit" {
+        let host_url = match state
+            .services
+            .ensure_toolkit_dashboard_server(TOOLKIT_HOST_PORT)
+            .await
+        {
+            Ok(url) => url,
+            Err(err) => {
+                push_system_notice(&app, &state, "error", "AGY Toolkit indisponível", &err, false)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let layout_before = state.core.read().await.layout_state();
+        let dock_bounds = resolve_dock_toolkit_bounds(&app, layout_before.dock_width)?;
+        if let Err(wv_err) = open_or_focus_child_webview_in_bounds(
+            &app,
+            "toolkit-monitor",
+            TabKind::AgyToolkit,
+            &host_url,
+            dock_bounds,
+            layout_before.overlay_open,
+            None,
+        ) {
+            push_system_notice(
+                &app,
+                &state,
+                "error",
+                "Falha ao abrir AGY Toolkit",
+                &wv_err,
+                false,
+            )
+            .await;
+            return Err(wv_err);
+        }
+
+        let (layout_after, tabs_snap, active_snap, split_en, sec_snap, split_r, changed_stage) = {
+            let mut guard = state.core.write().await;
+            let mut changed_stage = false;
+            if guard.secondary_tab_label.as_deref() == Some("toolkit-monitor") {
+                guard.secondary_tab_label = None;
+                guard.split_enabled = false;
+                changed_stage = true;
+            }
+            if guard.active_tab_label.as_deref() == Some("toolkit-monitor") {
+                guard.active_tab_label = guard
+                    .tabs
+                    .iter()
+                    .find(|t| t.label != "toolkit-monitor")
+                    .map(|t| t.label.clone());
+                changed_stage = true;
+            }
+            guard.dock_tab = "toolkit".into();
+            (
+                guard.layout_state(),
+                guard.tabs.clone(),
+                guard.active_tab_label.clone(),
+                guard.split_enabled,
+                guard.secondary_tab_label.clone(),
+                guard.split_ratio,
+                changed_stage,
+            )
+        };
+        apply_layout(&app, &layout_after);
+        if changed_stage {
+            emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+        }
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "toolkit" }));
+        state.request_persist(true);
+        return Ok("toolkit".into());
+    }
+
+    let layout_after = {
+        let mut guard = state.core.write().await;
+        guard.dock_tab = "central".into();
+        guard.layout_state()
+    };
+    apply_layout(&app, &layout_after);
+    let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    state.request_persist(true);
+    Ok("central".into())
+}
+
+#[tauri::command]
+async fn set_gemini_tab_pinned(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    label: String,
+    pinned: bool,
+) -> Result<TabEntry, String> {
+    ensure_shell_webview(&webview)?;
+    let (updated, tabs_snap, cycles_snap, active_snap, split_en, sec_snap, split_r) = {
+        let mut guard = state.core.write().await;
+        let tab = guard
+            .tabs
+            .iter_mut()
+            .find(|t| t.label == label)
+            .ok_or_else(|| format!("Tab '{label}' not found."))?;
+        if tab.kind != TabKind::Gemini {
+            return Err("Somente conversas Gemini podem ser fixadas ou recolhidas como aba.".into());
+        }
+        tab.pinned_as_tab = pinned;
+        tab.updated_at = now_iso_utc();
+        let cloned = tab.clone();
+        guard.refresh_cycle_links();
+        (
+            cloned,
+            guard.tabs.clone(),
+            guard.cycles.clone(),
+            guard.active_tab_label.clone(),
+            guard.split_enabled,
+            guard.secondary_tab_label.clone(),
+            guard.split_ratio,
+        )
+    };
+    emit_tabs_and_cycles_event(
+        &app,
+        &tabs_snap,
+        &cycles_snap,
+        &active_snap,
+        split_en,
+        &sec_snap,
+        split_r,
+    );
+    state.request_persist(true);
+    spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -6712,6 +6898,7 @@ async fn spawn_handoff_gemini_tab_inner(
         bound_repo: source_tab.bound_repo.clone(),
         repo_binding_source: source_tab.repo_binding_source.clone(),
         auto_continue: source_tab.auto_continue,
+                pinned_as_tab: false,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -7718,6 +7905,7 @@ async fn activate_project_workspace(
             bound_repo: Some(bounded_repo.clone()),
             repo_binding_source: Some("manual".into()),
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -7809,6 +7997,7 @@ async fn activate_project_workspace(
                     bound_repo: None,
                     repo_binding_source: None,
                     auto_continue: false,
+            pinned_as_tab: false,
                     status: TabStatus::Idle,
                     hibernated: false,
                     user_typing_active: false,
@@ -7825,6 +8014,7 @@ async fn activate_project_workspace(
             guard.active_tab_label = Some(tab_label.clone());
             guard.secondary_tab_label = Some("toolkit-monitor".into());
             guard.split_enabled = true;
+            guard.dock_tab = "central".into();
         } else {
             if guard.split_enabled && guard.secondary_tab_label.as_deref() == Some(tab_label.as_str()) {
                 if let Some(prev) = guard.active_tab_label.clone().filter(|p| p != &tab_label) {
@@ -10092,6 +10282,8 @@ pub fn run() {
             wake_tab,
             close_tab,
             set_dock_width,
+            set_dock_tab,
+            set_gemini_tab_pinned,
             set_overlay_open,
             set_notifications_muted,
             set_ram_guard_minutes,
@@ -10367,6 +10559,7 @@ mod tests {
             bound_repo: None,
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -10401,6 +10594,7 @@ mod tests {
             bound_repo: Some("Agy-gemini-orchestrator".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -10527,6 +10721,7 @@ mod tests {
             bound_repo: Some("Agy-gemini-orchestrator".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             plugin_slug: None,
             mentioned_cycle_ids: vec![],
             mentioned_conversation_ids: vec![],
@@ -10552,6 +10747,7 @@ mod tests {
             secondary_tab_label: Some("gemini-12".into()),
             split_ratio: 0.99,
             dock_width: 999.0,
+            dock_tab: "toolkit".into(),
             muted: true,
             ram_guard_minutes: 2,
         };
@@ -10634,6 +10830,7 @@ mod tests {
             bound_repo: None,
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -10668,6 +10865,7 @@ mod tests {
             bound_repo: None,
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -10927,6 +11125,7 @@ mod tests {
                 bound_repo: Some("MyRepo".into()),
                 repo_binding_source: None,
                 auto_continue: false,
+            pinned_as_tab: false,
                 status: TabStatus::Idle,
                 hibernated: false,
                 user_typing_active: false,
@@ -10950,6 +11149,7 @@ mod tests {
                 bound_repo: Some("MyRepo".into()),
                 repo_binding_source: None,
                 auto_continue: false,
+            pinned_as_tab: false,
                 status: TabStatus::Hibernated,
                 hibernated: true,
                 user_typing_active: false,
@@ -10983,6 +11183,7 @@ mod tests {
             bound_repo: Some(long_repo.chars().take(80).collect()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -11012,6 +11213,7 @@ mod tests {
             bound_repo: Some(r"C:\src\ShadowHearts\".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -11292,6 +11494,7 @@ mod tests {
             bound_repo: Some("QuoVadis".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -11327,6 +11530,7 @@ mod tests {
                     bound_repo: None,
                     repo_binding_source: None,
                     auto_continue: false,
+            pinned_as_tab: false,
                     plugin_slug: None,
                     mentioned_cycle_ids: vec![],
                     mentioned_conversation_ids: vec![],
@@ -11345,6 +11549,7 @@ mod tests {
                     bound_repo: Some("QuoVadis".into()),
                     repo_binding_source: None,
                     auto_continue: false,
+            pinned_as_tab: false,
                     plugin_slug: None,
                     mentioned_cycle_ids: vec![],
                     mentioned_conversation_ids: vec![],
@@ -11358,6 +11563,7 @@ mod tests {
             secondary_tab_label: None,
             split_ratio: DEFAULT_SPLIT_RATIO,
             dock_width: DEFAULT_DOCK_WIDTH,
+            dock_tab: default_dock_tab(),
             muted: false,
             ram_guard_minutes: DEFAULT_RAM_GUARD_MINUTES,
         };
@@ -11380,6 +11586,7 @@ mod tests {
                 bound_repo: None,
                 repo_binding_source: None,
                 auto_continue: false,
+            pinned_as_tab: false,
                 plugin_slug: None,
                 mentioned_cycle_ids: vec![],
                 mentioned_conversation_ids: vec![],
@@ -11392,10 +11599,54 @@ mod tests {
             secondary_tab_label: None,
             split_ratio: DEFAULT_SPLIT_RATIO,
             dock_width: DEFAULT_DOCK_WIDTH,
+            dock_tab: default_dock_tab(),
             muted: false,
             ram_guard_minutes: DEFAULT_RAM_GUARD_MINUTES,
         };
         assert!(sanitize_persisted_workspace(forged_ws).tabs.is_empty());
+    }
+
+    #[test]
+    fn dock_tab_and_pinned_gemini_tab_persistence_round_trip() {
+        assert_eq!(normalize_dock_tab("toolkit"), "toolkit");
+        assert_eq!(normalize_dock_tab(" TOOLKIT "), "toolkit");
+        assert_eq!(normalize_dock_tab("central"), "central");
+        assert_eq!(normalize_dock_tab("invalid"), "central");
+
+        let mut ws = PersistedWorkspaceState::default();
+        ws.dock_tab = "TOOLKIT".into();
+        ws.tabs.push(PersistedTabRecord {
+            label: "gemini-pin-1".into(),
+            kind: TabKind::Gemini,
+            title: "Pinned Chat".into(),
+            custom_title: true,
+            detected_title: None,
+            url: "https://gemini.google.com/app/pin1".into(),
+            chat_id: None,
+            bound_repo: Some("Agy-gemini-orchestrator".into()),
+            repo_binding_source: None,
+            auto_continue: false,
+            pinned_as_tab: true,
+            plugin_slug: None,
+            mentioned_cycle_ids: vec![],
+            mentioned_conversation_ids: vec![],
+            hibernated: false,
+            last_active_unix_secs: 1000,
+            updated_at: now_iso_utc(),
+        });
+        ws.active_tab_label = Some("gemini-pin-1".into());
+
+        let sanitized = sanitize_persisted_workspace(ws);
+        assert_eq!(sanitized.dock_tab, "toolkit");
+        assert!(sanitized.tabs[0].pinned_as_tab);
+
+        let core = CoreState::from_persisted(HostConfig::default(), Some(sanitized), 10_000);
+        assert_eq!(core.dock_tab, "toolkit");
+        assert!(core.tabs[0].pinned_as_tab);
+
+        let persisted_back = core.to_persisted_workspace();
+        assert_eq!(persisted_back.dock_tab, "toolkit");
+        assert!(persisted_back.tabs[0].pinned_as_tab);
     }
 
     #[test]
@@ -11411,6 +11662,7 @@ mod tests {
             bound_repo: Some("Prisma".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::WaitingQuestion,
             hibernated: false,
             user_typing_active: false,
@@ -11504,6 +11756,7 @@ mod tests {
             bound_repo: Some("RepoA".into()),
             repo_binding_source: Some("manual".into()),
             auto_continue: true,
+                pinned_as_tab: false,
             status: TabStatus::Idle,
             hibernated: false,
             user_typing_active: false,
@@ -11527,6 +11780,7 @@ mod tests {
             bound_repo: None,
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Hibernated,
             hibernated: true,
             user_typing_active: false,
@@ -11600,6 +11854,7 @@ mod tests {
             bound_repo: Some("ShadowHearts".into()),
             repo_binding_source: None,
             auto_continue: false,
+            pinned_as_tab: false,
             status: TabStatus::Hibernated,
             hibernated: true,
             user_typing_active: false,

@@ -66,15 +66,19 @@
   </header>
 
   <div class="ws">
-    <aside id="dock" class="dock col" aria-label="Central AGY">
+    <aside id="dock" class="dock col" aria-label="Central AGY e Toolkit">
       <div class="dk-hd btw">
-        <h1 class="dk-t">Central AGY</h1>
-        <div class="row">
+        <div class="dk-tabs" role="tablist" aria-label="Painel lateral">
+          <button type="button" id="dk-tab-central" class="dk-tab on" role="tab" aria-selected="true" aria-controls="dk-central-pane" data-a="dkt" data-t="central">Central AGY</button>
+          <button type="button" id="dk-tab-toolkit" class="dk-tab" role="tab" aria-selected="false" aria-controls="dk-toolkit-pane" data-a="dkt" data-t="toolkit">Toolkit</button>
+        </div>
+        <div class="row dk-stat">
           <span id="mcp-p" class="pill" title="Bridge MCP 24/7"><span class="dot d-ok" aria-hidden="true"></span><span>MCP quente</span></span>
           <span id="q-p" class="pill num" title="fila-build"><i data-ic="stk"></i><span id="q-c">0</span></span>
           <button type="button" id="b-mute" class="b-ico" data-a="mu" aria-pressed="false" aria-label="Silenciar" title="Silenciar"><span id="b-on"><i data-ic="bon"></i></span><span id="b-off" hidden><i data-ic="bof"></i></span></button>
         </div>
       </div>
+      <div id="dk-central-pane" class="dk-pane col" role="tabpanel" aria-labelledby="dk-tab-central">
       <div id="tun-bar" class="tun-bar btw" role="status" hidden>
         <span class="row tun-tx"><span class="dot d-warn" aria-hidden="true"></span><span>Túnel MCP instável</span></span>
         <button type="button" class="btn bs xs" data-a="rt" title="Restaurar Tailscale Funnel">Reparar túnel</button>
@@ -105,6 +109,8 @@
         </div>
         <p id="c-msg" class="fb" role="status" hidden></p>
       </form>
+      </div>
+      <div id="dk-toolkit-pane" class="dk-pane dk-tk-pane col" role="tabpanel" aria-labelledby="dk-tab-toolkit" hidden></div>
       <div id="dock-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Redimensionar painel" aria-valuemin="320" aria-valuemax="520" aria-valuenow="388" tabindex="0"></div>
     </aside>
     <main id="stage" class="stage" aria-label="Área principal"></main>
