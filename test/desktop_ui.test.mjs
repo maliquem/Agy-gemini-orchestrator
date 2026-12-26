@@ -1178,11 +1178,12 @@ test('desktop UI: Usage Monitor uses port 8787 and avoids fake zeroes when telem
   assert.match(getEl('stage').innerHTML, /-- t\/s/);
   assert.doesNotMatch(getEl('stage').innerHTML, /0\.0 t\/s/);
 
-  // 3. Real numeric values render properly and trigger warn/crit thresholds
+  // 3. Real numeric values render properly (matching Antigravity rounded tok/s) and trigger warn/crit thresholds
   ui.S.um = { installed: true, tokensPerSec: 44.9, ttftSec: 2.4, quota5hPct: 86, quotaWeeklyPct: 38 };
   ui.rCap();
-  assert.match(cap.innerHTML, /44\.9 t\/s/);
+  assert.match(cap.innerHTML, /45 t\/s/);
   assert.match(cap.innerHTML, /86%/);
+  assert.match(cap.innerHTML, /38%/);
   assert.equal(cap.classList.contains('warn'), true);
   assert.equal(cap.classList.contains('crit'), false);
 });
@@ -1727,4 +1728,97 @@ test('desktop UI: open_local_path wiring across NB3 modal, Diff modal, notices, 
   assert.deepEqual({ ...demoHtmlRes }, { ok: true, path: 'C:\\out\\page.html', action: 'browser' });
   const demoFileRes = ui.DEMO.open_local_path({ path: 'C:\\out\\shot.png' });
   assert.deepEqual({ ...demoFileRes }, { ok: true, path: 'C:\\out\\shot.png', action: 'explorer' });
+});
+
+test('usage monitor capsule renders exact Antigravity parity honoring shared config', () => {
+  const { ui, getEl } = loadDesktopUi();
+  ui.S.um = {
+    installed: true,
+    activeSessions: 2,
+    tokensPerSec: 144.9,
+    ttftSec: 4.4,
+    contextUsedPct: 34.9,
+    sessionTokens: 1425119,
+    sessionCostUsd: 1.07,
+    quota5hPct: 14.9,
+    quota5hRemainingPct: 85.1,
+    quotaWeeklyPct: 63.5,
+    quotaWeeklyRemainingPct: 36.5,
+    activePool: 'Gemini',
+    quotaIsStale: false,
+    config: {
+      showTopbarMultiSession: true,
+      topbarMultiSessionMode: 'show',
+      topbarCapsuleSlots: ['tps', 'session_tokens', 'context', 'session_cost', 'gemini_quota'],
+      quotaDisplayMode: 'remaining',
+    },
+  };
+  ui.rCap();
+  const html = getEl('usage-capsule').innerHTML;
+  assert.match(html, /cap-dot/);
+  assert.match(html, /2 active/);
+  assert.match(html, /145 t\/s/);
+  assert.match(html, /1\.4M/);
+  assert.match(html, /cap-ring/);
+  assert.match(html, /35%/);
+  assert.match(html, /\$1\.07/);
+  assert.match(html, /G5h 85%/);
+  assert.match(html, /w 37%/);
+
+  // Respects quotaDisplayMode === 'used' and hidden multi-session badge & slot filtering
+  ui.S.um.config = {
+    showTopbarMultiSession: false,
+    topbarCapsuleSlots: ['tps', 'gemini_quota'],
+    quotaDisplayMode: 'used',
+  };
+  ui.rCap();
+  const usedHtml = getEl('usage-capsule').innerHTML;
+  assert.doesNotMatch(usedHtml, /2 active/);
+  assert.doesNotMatch(usedHtml, /1\.4M/);
+  assert.doesNotMatch(usedHtml, /\$1\.07/);
+  assert.match(usedHtml, /G5h 15%/);
+  assert.match(usedHtml, /w 64%/);
+});
+
+test('usage monitor popup clamps rect and toggles without opening a full-screen tab', async () => {
+  const calls = [];
+  const { ui, getEl } = loadDesktopUi({
+    invokeImpl: async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === 'open_usage_popup') {
+        return { ok: true, installed: true, panelUrl: 'http://127.0.0.1:8787', bounds: { x: 668, y: 42, width: 512, height: 580 } };
+      }
+      return { ok: true };
+    },
+  });
+
+  // 1. Clamping helper
+  const normal = ui.computeUsagePopupRect(1440, 900, { right: 1180, bottom: 36 }, { popoverWidthMode: 'auto', popoverWidth: 580 });
+  assert.deepEqual({ ...normal }, { x: 668, y: 42, width: 512, height: 580 });
+
+  const fixed = ui.computeUsagePopupRect(1440, 900, { right: 1200, bottom: 36 }, { popoverWidthMode: 'fixed', popoverWidth: 580 });
+  assert.equal(fixed.width, 580);
+  assert.equal(fixed.x, 620);
+
+  const narrow = ui.computeUsagePopupRect(460, 500, { right: 455, bottom: 36 }, { popoverWidthMode: 'fixed', popoverWidth: 700 });
+  assert.equal(narrow.width, 436);
+  assert.equal(narrow.x, 12);
+  assert.ok(narrow.y + narrow.height <= 488);
+
+  // 2. Toggle open -> uses open_usage_popup (never open_usage_panel_tab)
+  ui.S.um = { installed: true, activeSessions: 1, tokensPerSec: 120, quota5hPct: 20, quotaWeeklyPct: 40, config: { popoverWidthMode: 'auto' } };
+  await ui.toggleUsagePopup();
+  assert.equal(ui.U.uo, true);
+  assert.equal(getEl('usage-pop-bg').hidden, false);
+  assert.equal(getEl('usage-capsule').getAttribute('aria-expanded'), 'true');
+  assert.ok(calls.some((c) => c.cmd === 'open_usage_popup'));
+  assert.ok(!calls.some((c) => c.cmd === 'open_usage_panel_tab'));
+  assert.equal(ui.S.tabs.length, 0);
+
+  // 3. Toggle closed -> calls close_usage_popup and hides backdrop
+  await ui.toggleUsagePopup();
+  assert.equal(ui.U.uo, false);
+  assert.equal(getEl('usage-pop-bg').hidden, true);
+  assert.equal(getEl('usage-capsule').getAttribute('aria-expanded'), 'false');
+  assert.ok(calls.some((c) => c.cmd === 'close_usage_popup'));
 });

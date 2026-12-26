@@ -64,6 +64,97 @@ pub struct UsageQuotaPool {
     pub reset_weekly_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageMonitorConfig {
+    #[serde(default = "default_true_bool")]
+    pub show_topbar_multi_session: bool,
+    #[serde(default = "default_show_str")]
+    pub topbar_multi_session_mode: String,
+    #[serde(default = "default_full_str")]
+    pub multi_session_capsule_style: String,
+    #[serde(default = "default_capsule_slots")]
+    pub topbar_capsule_slots: Vec<String>,
+    #[serde(default = "default_used_str")]
+    pub quota_display_mode: String,
+    #[serde(default = "default_relative_str")]
+    pub quota_reset_time_format: String,
+    #[serde(default = "default_auto_str")]
+    pub popover_width_mode: String,
+    #[serde(default = "default_popover_width")]
+    pub popover_width: u32,
+    #[serde(default = "default_compact_str")]
+    pub token_unit_mode: String,
+    #[serde(default = "default_auto_str")]
+    pub display_currency: String,
+    #[serde(default = "default_auto_str")]
+    pub language: String,
+    #[serde(default = "default_md_str")]
+    pub font_scale: String,
+    #[serde(default = "default_host_str")]
+    pub theme_accent: String,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+fn default_show_str() -> String {
+    "show".into()
+}
+fn default_full_str() -> String {
+    "full".into()
+}
+fn default_used_str() -> String {
+    "used".into()
+}
+fn default_relative_str() -> String {
+    "relative".into()
+}
+fn default_auto_str() -> String {
+    "auto".into()
+}
+fn default_compact_str() -> String {
+    "compact".into()
+}
+fn default_md_str() -> String {
+    "md".into()
+}
+fn default_host_str() -> String {
+    "host".into()
+}
+fn default_popover_width() -> u32 {
+    520
+}
+fn default_capsule_slots() -> Vec<String> {
+    vec![
+        "tps".into(),
+        "session_tokens".into(),
+        "context".into(),
+        "session_cost".into(),
+        "gemini_quota".into(),
+    ]
+}
+
+impl Default for UsageMonitorConfig {
+    fn default() -> Self {
+        Self {
+            show_topbar_multi_session: true,
+            topbar_multi_session_mode: default_show_str(),
+            multi_session_capsule_style: default_full_str(),
+            topbar_capsule_slots: default_capsule_slots(),
+            quota_display_mode: default_used_str(),
+            quota_reset_time_format: default_relative_str(),
+            popover_width_mode: default_auto_str(),
+            popover_width: default_popover_width(),
+            token_unit_mode: default_compact_str(),
+            display_currency: default_auto_str(),
+            language: default_auto_str(),
+            font_scale: default_md_str(),
+            theme_accent: default_host_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageMonitorTelemetry {
@@ -99,6 +190,14 @@ pub struct UsageMonitorTelemetry {
     pub ai_credits: Option<f64>,
     #[serde(default)]
     pub pools: Vec<UsageQuotaPool>,
+    #[serde(default)]
+    pub step_count: Option<u64>,
+    #[serde(default)]
+    pub session_tokens: Option<u64>,
+    #[serde(default)]
+    pub latest_step_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub config: Option<UsageMonitorConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1182,6 +1281,11 @@ pub fn parse_usage_snapshot_json(raw: &str) -> Option<UsageMonitorTelemetry> {
     let active_model = conv.and_then(|c| {
         non_empty_str(c.get("modelDisplayName").or_else(|| c.get("model")))
     });
+    let step_count = conv.and_then(|c| c.get("stepCount")).and_then(Value::as_u64);
+    let session_tokens = conv.and_then(|c| c.get("totalTokens")).and_then(Value::as_u64);
+    let latest_step_cost_usd = conv
+        .and_then(|c| c.get("latestStepCostUsd"))
+        .and_then(Value::as_f64);
 
     let mut telemetry = UsageMonitorTelemetry {
         installed: true,
@@ -1196,6 +1300,9 @@ pub fn parse_usage_snapshot_json(raw: &str) -> Option<UsageMonitorTelemetry> {
         session_cost_usd,
         cache_hit_pct,
         active_model,
+        step_count,
+        session_tokens,
+        latest_step_cost_usd,
         updated_at: now_iso_utc(),
         ..Default::default()
     };
@@ -1270,6 +1377,15 @@ pub fn parse_usage_api_telemetry_json(raw: &str) -> Option<UsageMonitorTelemetry
         .get("account")
         .and_then(|a| a.get("aiCredits"))
         .and_then(Value::as_f64);
+    let step_count = conv
+        .and_then(|c| c.get("stepCount"))
+        .and_then(Value::as_u64);
+    let session_tokens = agg
+        .and_then(|c| c.get("totalTokens").or_else(|| c.get("sessionTotalTokens")))
+        .and_then(Value::as_u64);
+    let latest_step_cost_usd = agg
+        .and_then(|c| c.get("latestStepCostUsd"))
+        .and_then(Value::as_f64);
 
     let mut telemetry = UsageMonitorTelemetry {
         installed: true,
@@ -1285,6 +1401,9 @@ pub fn parse_usage_api_telemetry_json(raw: &str) -> Option<UsageMonitorTelemetry
         cache_hit_pct,
         active_model,
         ai_credits,
+        step_count,
+        session_tokens,
+        latest_step_cost_usd,
         updated_at: now_iso_utc(),
         ..Default::default()
     };
@@ -1572,6 +1691,74 @@ fn read_fresh_snapshot_file(home_dir: &Path) -> Option<(UsageMonitorTelemetry, b
     Some((telemetry, is_fresh))
 }
 
+/// Parse the shared `usage-monitor` plugin `settings.json` written by Antigravity.
+pub fn parse_usage_settings_json(raw: &str) -> UsageMonitorConfig {
+    let mut cfg = UsageMonitorConfig::default();
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return cfg;
+    };
+    if let Some(b) = val.get("showTopbarMultiSession").and_then(Value::as_bool) {
+        cfg.show_topbar_multi_session = b;
+    }
+    if let Some(s) = non_empty_str(val.get("topbarMultiSessionMode")) {
+        cfg.topbar_multi_session_mode = s;
+    }
+    if let Some(s) = non_empty_str(val.get("multiSessionCapsuleStyle")) {
+        cfg.multi_session_capsule_style = s;
+    }
+    if let Some(arr) = val.get("topbarCapsuleSlots").and_then(Value::as_array) {
+        let slots: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !slots.is_empty() {
+            cfg.topbar_capsule_slots = slots;
+        }
+    }
+    if let Some(s) = non_empty_str(val.get("quotaDisplayMode")) {
+        cfg.quota_display_mode = s;
+    }
+    if let Some(s) = non_empty_str(val.get("quotaResetTimeFormat")) {
+        cfg.quota_reset_time_format = s;
+    }
+    if let Some(s) = non_empty_str(val.get("popoverWidthMode")) {
+        cfg.popover_width_mode = s;
+    }
+    if let Some(w) = val.get("popoverWidth").and_then(Value::as_u64) {
+        cfg.popover_width = w.clamp(380, 900) as u32;
+    }
+    if let Some(s) = non_empty_str(val.get("tokenUnitMode")) {
+        cfg.token_unit_mode = s;
+    }
+    if let Some(s) = non_empty_str(val.get("displayCurrency")) {
+        cfg.display_currency = s;
+    }
+    if let Some(s) = non_empty_str(val.get("language")) {
+        cfg.language = s;
+    }
+    if let Some(s) = non_empty_str(val.get("fontScale")) {
+        cfg.font_scale = s;
+    }
+    if let Some(s) = non_empty_str(val.get("themeAccent")) {
+        cfg.theme_accent = s;
+    }
+    cfg
+}
+
+/// Read the exact same `settings.json` used by Antigravity's `usage-monitor` plugin.
+pub fn read_usage_monitor_settings(home_dir: &Path) -> UsageMonitorConfig {
+    for dir in candidate_usage_data_dirs(home_dir) {
+        let settings_path = dir.join("settings.json");
+        if let Ok(raw) = fs::read_to_string(settings_path) {
+            return parse_usage_settings_json(&raw);
+        }
+    }
+    UsageMonitorConfig::default()
+}
+
 /// Fast synchronous startup read (<1ms) so `CoreState` knows immediately whether Usage Monitor
 /// is installed and hydrates any fresh snapshot before the async poller loop finishes its first tick.
 pub fn read_initial_usage_monitor_telemetry(
@@ -1588,8 +1775,10 @@ pub fn read_initial_usage_monitor_telemetry(
         };
     };
     let plugin_dir_str = plugin_dir.to_string_lossy().to_string();
+    let cfg = Some(read_usage_monitor_settings(home_dir));
     if let Some((mut tele, is_fresh)) = read_fresh_snapshot_file(home_dir) {
         tele.plugin_dir = Some(plugin_dir_str);
+        tele.config = cfg;
         if !is_fresh {
             tele.source = "snapshot_stale".into();
         }
@@ -1600,6 +1789,7 @@ pub fn read_initial_usage_monitor_telemetry(
         plugin_dir: Some(plugin_dir_str),
         source: "initializing".into(),
         raw_summary: "Usage Monitor pronto".into(),
+        config: cfg,
         updated_at: now_iso_utc(),
         ..Default::default()
     }
@@ -1714,12 +1904,14 @@ pub async fn poll_usage_monitor_telemetry(
     };
 
     let plugin_dir_str = plugin_dir.to_string_lossy().to_string();
+    let cfg = Some(read_usage_monitor_settings(home_dir));
 
     // Tier 1: Direct zero-CPU read of live snapshot JSON
     let stale_snapshot = match read_fresh_snapshot_file(home_dir) {
         Some((mut tele, true)) => {
             tele.plugin_dir = Some(plugin_dir_str);
             tele.panel_url = cached_panel_url;
+            tele.config = cfg;
             return tele;
         }
         Some((tele, false)) => Some(tele),
@@ -1732,6 +1924,7 @@ pub async fn poll_usage_monitor_telemetry(
     {
         tele.plugin_dir = Some(plugin_dir_str);
         tele.panel_url = Some(cached_panel_url.unwrap_or(resolved_url));
+        tele.config = cfg;
         if let Some(ref donor) = stale_snapshot {
             merge_quotas_if_missing(&mut tele, donor);
         }
@@ -1759,6 +1952,7 @@ pub async fn poll_usage_monitor_telemetry(
             {
                 tele.plugin_dir = Some(plugin_dir_str);
                 tele.panel_url = cached_panel_url;
+                tele.config = cfg;
                 if let Some(ref donor) = stale_snapshot {
                     merge_quotas_if_missing(&mut tele, donor);
                 }
@@ -1788,6 +1982,7 @@ pub async fn poll_usage_monitor_telemetry(
             {
                 tele.plugin_dir = Some(plugin_dir_str);
                 tele.panel_url = cached_panel_url;
+                tele.config = cfg;
                 if let Some(ref donor) = stale_snapshot {
                     merge_quotas_if_missing(&mut tele, donor);
                 }
@@ -1802,6 +1997,7 @@ pub async fn poll_usage_monitor_telemetry(
         tele.panel_url = cached_panel_url;
         tele.source = "snapshot_stale".into();
         tele.quota_is_stale = true;
+        tele.config = cfg;
         return tele;
     }
 
@@ -1811,6 +2007,7 @@ pub async fn poll_usage_monitor_telemetry(
         source: "installed_idle".into(),
         raw_summary: "Usage Monitor pronto".into(),
         panel_url: cached_panel_url,
+        config: cfg,
         updated_at: now_iso_utc(),
         ..Default::default()
     }
@@ -2337,6 +2534,75 @@ mod tests {
         assert_eq!(tele.active_sessions, 1);
         assert_eq!(tele.tokens_per_sec, Some(68.4));
         assert_eq!(tele.quota_5h_pct, Some(18.0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_shared_usage_monitor_settings_and_extended_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("agy_um_cfg_{}", now_unix_ms()));
+        let data_dir = tmp
+            .join(".gemini")
+            .join("antigravity")
+            .join("sidecar_data")
+            .join("usage-monitor")
+            .join("panel")
+            .join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{
+              "showTopbarMultiSession": true,
+              "topbarMultiSessionMode": "show",
+              "multiSessionCapsuleStyle": "full",
+              "topbarCapsuleSlots": ["tps", "session_tokens", "context", "session_cost", "gemini_quota"],
+              "quotaDisplayMode": "remaining",
+              "quotaResetTimeFormat": "relative",
+              "popoverWidthMode": "fixed",
+              "popoverWidth": 580,
+              "fontScale": "lg",
+              "themeAccent": "host"
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = read_usage_monitor_settings(&tmp);
+        assert!(cfg.show_topbar_multi_session);
+        assert_eq!(cfg.topbar_capsule_slots.len(), 5);
+        assert_eq!(cfg.topbar_capsule_slots[0], "tps");
+        assert_eq!(cfg.topbar_capsule_slots[4], "gemini_quota");
+        assert_eq!(cfg.quota_display_mode, "remaining");
+        assert_eq!(cfg.popover_width_mode, "fixed");
+        assert_eq!(cfg.popover_width, 580);
+        assert_eq!(cfg.font_scale, "lg");
+
+        // Snapshot extended fields (exact Antigravity parity)
+        let snap = r#"{
+          "updatedAtMs": 1798310165748,
+          "runningCount": 2,
+          "activeConversation": {
+            "stepCount": 11,
+            "totalTokens": 1425119,
+            "latestStepCostUsd": 0.0981,
+            "sessionCostUsd": 1.07,
+            "usedPct": 34.9,
+            "latestTokPerSec": 144.9,
+            "avgTokPerSec": 120.9,
+            "latestTtftSec": 4.425
+          }
+        }"#;
+        let t = parse_usage_snapshot_json(snap).expect("extended snapshot");
+        assert_eq!(t.active_sessions, 2);
+        assert_eq!(t.step_count, Some(11));
+        assert_eq!(t.session_tokens, Some(1425119));
+        assert_eq!(t.latest_step_cost_usd, Some(0.0981));
+        assert_eq!(t.session_cost_usd, Some(1.07));
+        assert_eq!(t.context_used_pct, Some(34.9));
+
+        // Invalid JSON falls back cleanly to defaults
+        let def = parse_usage_settings_json("{not json");
+        assert!(def.show_topbar_multi_session);
+        assert_eq!(def.popover_width_mode, "auto");
 
         let _ = fs::remove_dir_all(&tmp);
     }
