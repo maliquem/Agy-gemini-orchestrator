@@ -3319,7 +3319,7 @@ async fn open_antigravity_tab(
         plugin_slug: None,
     };
 
-    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after, dock_reset) = {
         let mut guard = state.core.write().await;
         if let Some(existing) = guard.tabs.iter_mut().find(|t| t.label == label) {
             existing.url = entry.url.clone();
@@ -3335,6 +3335,11 @@ async fn open_antigravity_tab(
                 guard.secondary_tab_label = Some(prev);
             }
         }
+        let mut dock_reset = false;
+        if label == "toolkit-monitor" && guard.dock_tab == "toolkit" {
+            guard.dock_tab = "central".into();
+            dock_reset = true;
+        }
         guard.active_tab_label = Some(label);
         (
             guard.tabs.clone(),
@@ -3343,10 +3348,14 @@ async fn open_antigravity_tab(
             guard.secondary_tab_label.clone(),
             guard.split_ratio,
             guard.layout_state(),
+            dock_reset,
         )
     };
     apply_layout(&app, &layout_after);
     emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     Ok(entry)
 }
@@ -3428,7 +3437,7 @@ async fn open_toolkit_tab(
         plugin_slug: None,
     };
 
-    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after, dock_reset) = {
         let mut guard = state.core.write().await;
         if let Some(existing) = guard.tabs.iter_mut().find(|t| t.label == label) {
             existing.url = entry.url.clone();
@@ -3444,6 +3453,11 @@ async fn open_toolkit_tab(
                 guard.secondary_tab_label = Some(prev);
             }
         }
+        let mut dock_reset = false;
+        if label == "toolkit-monitor" && guard.dock_tab == "toolkit" {
+            guard.dock_tab = "central".into();
+            dock_reset = true;
+        }
         guard.active_tab_label = Some(label);
         (
             guard.tabs.clone(),
@@ -3452,10 +3466,14 @@ async fn open_toolkit_tab(
             guard.secondary_tab_label.clone(),
             guard.split_ratio,
             guard.layout_state(),
+            dock_reset,
         )
     };
     apply_layout(&app, &layout_after);
     emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     Ok(entry)
 }
@@ -3549,7 +3567,7 @@ async fn open_usage_panel_tab(
         plugin_slug: None,
     };
 
-    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after, dock_reset) = {
         let mut guard = state.core.write().await;
         guard.usage_monitor.panel_url = Some(panel_url);
         if let Some(existing) = guard.tabs.iter_mut().find(|t| t.label == label) {
@@ -3566,6 +3584,11 @@ async fn open_usage_panel_tab(
                 guard.secondary_tab_label = Some(prev);
             }
         }
+        let mut dock_reset = false;
+        if label == "toolkit-monitor" && guard.dock_tab == "toolkit" {
+            guard.dock_tab = "central".into();
+            dock_reset = true;
+        }
         guard.active_tab_label = Some(label);
         (
             guard.tabs.clone(),
@@ -3574,10 +3597,14 @@ async fn open_usage_panel_tab(
             guard.secondary_tab_label.clone(),
             guard.split_ratio,
             guard.layout_state(),
+            dock_reset,
         )
     };
     apply_layout(&app, &layout_after);
     emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     Ok(entry)
 }
@@ -3671,7 +3698,7 @@ async fn open_plugin_panel_tab(
         plugin_slug: Some(plugin_slug_val.clone()),
     };
 
-    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = {
+    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after, dock_reset) = {
         let mut guard = state.core.write().await;
         if let Some(existing) = guard.tabs.iter_mut().find(|t| t.label == label) {
             existing.url = entry.url.clone();
@@ -3688,6 +3715,11 @@ async fn open_plugin_panel_tab(
                 guard.secondary_tab_label = Some(prev);
             }
         }
+        let mut dock_reset = false;
+        if label == "toolkit-monitor" && guard.dock_tab == "toolkit" {
+            guard.dock_tab = "central".into();
+            dock_reset = true;
+        }
         guard.active_tab_label = Some(label);
         (
             guard.tabs.clone(),
@@ -3696,10 +3728,14 @@ async fn open_plugin_panel_tab(
             guard.secondary_tab_label.clone(),
             guard.split_ratio,
             guard.layout_state(),
+            dock_reset,
         )
     };
     apply_layout(&app, &layout_after);
     emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     Ok(entry)
 }
@@ -3768,14 +3804,19 @@ async fn switch_tab(
                     guard.secondary_tab_label = Some(prev);
                 }
             }
+            let mut dock_reset = false;
+            if label == "toolkit-monitor" && guard.dock_tab == "toolkit" {
+                guard.dock_tab = "central".into();
+                dock_reset = true;
+            }
             guard.active_tab_label = Some(label.clone());
             guard.refresh_cycle_links();
-            Some((guard.snapshot(), guard.layout_state()))
+            Some((guard.snapshot(), guard.layout_state(), dock_reset))
         } else {
             None
         }
     };
-    let Some((snap, layout_after)) = write_res else {
+    let Some((snap, layout_after, dock_reset)) = write_res else {
         close_child_webview(&app, &label);
         return Err(format!("Tab '{label}' was closed."));
     };
@@ -3789,6 +3830,9 @@ async fn switch_tab(
         &snap.secondary_tab_label,
         snap.split_ratio,
     );
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
     Ok(snap)
@@ -3977,16 +4021,18 @@ async fn set_split_view(
             guard.split_ratio = clamped_ratio.unwrap_or(guard.split_ratio);
             guard.secondary_tab_label = Some(sec_label.clone());
             guard.split_enabled = guard.secondary_tab_label != guard.active_tab_label;
-            if sec_label == "toolkit-monitor" && guard.split_enabled {
+            let mut dock_reset = false;
+            if sec_label == "toolkit-monitor" && guard.split_enabled && guard.dock_tab == "toolkit" {
                 guard.dock_tab = "central".into();
+                dock_reset = true;
             }
-            Some((guard.snapshot(), guard.layout_state()))
+            Some((guard.snapshot(), guard.layout_state(), dock_reset))
         } else {
             None
         }
     };
 
-    let Some((snap, layout_after)) = write_res else {
+    let Some((snap, layout_after, dock_reset)) = write_res else {
         close_child_webview(&app, &sec_label);
         return Err(format!("Tab '{sec_label}' was closed."));
     };
@@ -4000,6 +4046,9 @@ async fn set_split_view(
         &snap.secondary_tab_label,
         snap.split_ratio,
     );
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     Ok(snap)
 }
@@ -4394,7 +4443,7 @@ async fn close_tab(
     ensure_shell_webview(&webview)?;
     close_child_webview(&app, &label);
 
-    let (layout_after, tabs_snap, cycles_snap, next_active, split_en, sec_snap, split_r) = {
+    let (layout_after, tabs_snap, cycles_snap, next_active, split_en, sec_snap, split_r, dock_reset) = {
         let mut guard = state.core.write().await;
         let before = guard.tabs.len();
         guard.tabs.retain(|t| t.label != label);
@@ -4426,6 +4475,11 @@ async fn close_tab(
             guard.secondary_tab_label = None;
             guard.split_enabled = false;
         }
+        let mut dock_reset = false;
+        if label == "toolkit-monitor" && guard.dock_tab == "toolkit" {
+            guard.dock_tab = "central".into();
+            dock_reset = true;
+        }
         guard.refresh_cycle_links();
         (
             guard.layout_state(),
@@ -4435,6 +4489,7 @@ async fn close_tab(
             guard.split_enabled,
             guard.secondary_tab_label.clone(),
             guard.split_ratio,
+            dock_reset,
         )
     };
     apply_layout(&app, &layout_after);
@@ -4447,6 +4502,9 @@ async fn close_tab(
         &sec_snap,
         split_r,
     );
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     spawn_push_desktop_tab_state(state.core.clone(), state.http.clone(), false);
     Ok(true)
@@ -6898,7 +6956,7 @@ async fn spawn_handoff_gemini_tab_inner(
         bound_repo: source_tab.bound_repo.clone(),
         repo_binding_source: source_tab.repo_binding_source.clone(),
         auto_continue: source_tab.auto_continue,
-                pinned_as_tab: false,
+                pinned_as_tab: source_tab.pinned_as_tab,
         status: TabStatus::Idle,
         hibernated: false,
         user_typing_active: false,
@@ -8011,10 +8069,23 @@ async fn activate_project_workspace(
                     plugin_slug: None,
                 });
             }
+            let mut dock_reset = false;
             guard.active_tab_label = Some(tab_label.clone());
             guard.secondary_tab_label = Some("toolkit-monitor".into());
             guard.split_enabled = true;
-            guard.dock_tab = "central".into();
+            if guard.dock_tab == "toolkit" {
+                guard.dock_tab = "central".into();
+                dock_reset = true;
+            }
+            (
+                guard.tabs.clone(),
+                guard.active_tab_label.clone(),
+                guard.split_enabled,
+                guard.secondary_tab_label.clone(),
+                guard.split_ratio,
+                guard.layout_state(),
+                dock_reset,
+            )
         } else {
             if guard.split_enabled && guard.secondary_tab_label.as_deref() == Some(tab_label.as_str()) {
                 if let Some(prev) = guard.active_tab_label.clone().filter(|p| p != &tab_label) {
@@ -8022,21 +8093,23 @@ async fn activate_project_workspace(
                 }
             }
             guard.active_tab_label = Some(tab_label.clone());
+            (
+                guard.tabs.clone(),
+                guard.active_tab_label.clone(),
+                guard.split_enabled,
+                guard.secondary_tab_label.clone(),
+                guard.split_ratio,
+                guard.layout_state(),
+                false,
+            )
         }
-
-        (
-            guard.tabs.clone(),
-            guard.active_tab_label.clone(),
-            guard.split_enabled,
-            guard.secondary_tab_label.clone(),
-            guard.split_ratio,
-            guard.layout_state(),
-        )
     };
-
-    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after) = write_res;
+    let (tabs_snap, active_snap, split_en, sec_snap, split_r, layout_after, dock_reset) = write_res;
     apply_layout(&app, &layout_after);
     emit_tabs_event(&app, &tabs_snap, &active_snap, split_en, &sec_snap, split_r);
+    if dock_reset {
+        let _ = app.emit("agy:state-sync", json!({ "dockTab": "central" }));
+    }
     state.request_persist(true);
     Ok(json!({
         "ok": true,
@@ -10033,7 +10106,7 @@ fn spawn_startup_workspace_restore(
     persister: WorkspacePersister,
 ) {
     tauri::async_runtime::spawn(async move {
-        let (primary_tab, secondary_tab) = {
+        let (primary_tab, secondary_tab, want_dock_toolkit) = {
             let guard = core.read().await;
             let primary = guard
                 .active_tab_label
@@ -10049,10 +10122,13 @@ fn spawn_startup_workspace_restore(
             } else {
                 None
             };
-            (primary, secondary)
+            let tk_in_stage = primary.as_ref().map(|t| t.label.as_str()) == Some("toolkit-monitor")
+                || secondary.as_ref().map(|t| t.label.as_str()) == Some("toolkit-monitor");
+            let want_dock_tk = guard.dock_tab == "toolkit" && !tk_in_stage;
+            (primary, secondary, want_dock_tk)
         };
 
-        if primary_tab.is_none() && secondary_tab.is_none() {
+        if primary_tab.is_none() && secondary_tab.is_none() && !want_dock_toolkit {
             return;
         }
 
@@ -10225,6 +10301,41 @@ fn spawn_startup_workspace_restore(
             }
             if let Some(notice) = pane_notice {
                 let _ = app.emit("agy:notice", &notice);
+            }
+        }
+
+        if want_dock_toolkit && app.get_webview("toolkit-monitor").is_none() {
+            if let Ok(host_url) = services
+                .ensure_toolkit_dashboard_server(TOOLKIT_HOST_PORT)
+                .await
+            {
+                let (still_want, layout_now) = {
+                    let guard = core.read().await;
+                    let tk_in_stage = guard.active_tab_label.as_deref()
+                        == Some("toolkit-monitor")
+                        || (guard.effective_split()
+                            && guard.secondary_tab_label.as_deref() == Some("toolkit-monitor"));
+                    (guard.dock_tab == "toolkit" && !tk_in_stage, guard.layout_state())
+                };
+                if still_want {
+                    if let Ok(dock_bounds) =
+                        resolve_dock_toolkit_bounds(&app, layout_now.dock_width)
+                    {
+                        if open_or_focus_child_webview_in_bounds(
+                            &app,
+                            "toolkit-monitor",
+                            TabKind::AgyToolkit,
+                            &host_url,
+                            dock_bounds,
+                            layout_now.overlay_open,
+                            None,
+                        )
+                        .is_ok()
+                        {
+                            apply_layout(&app, &layout_now);
+                        }
+                    }
+                }
             }
         }
     });
