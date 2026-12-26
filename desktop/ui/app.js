@@ -42,7 +42,7 @@ const tInv=()=>W.__TAURI__?.core?.invoke||W.__TAURI_INTERNALS__?.invoke||null,tE
 const DEF_DS=()=>({connected:false,backend:'api',accountEmail:null,defaultFolder:'AGY-Colab',storageUsedBytes:null,storageLimitBytes:null,oauthConfigured:false,localDriveRoot:null,activeTransfers:[],watchedJobs:[]});
 const DEF_NB3=()=>({running:false,paused:false,pauseReason:null,resumeAt:null,concurrency:4,weeklyReservePct:10,legacyDir:null,legacyActive:false,legacyLockHeld:false,legacyPendingCount:0,counts:{queued:0,running:0,validating:0,completed:0,failed:0,cancelled:0,paused:0,total:0},quota:null,activeItems:[],recentItems:[],batches:[],updatedAt:null});
 const S={tabs:[],act:null,sp:false,sec:null,sr:.54,dw:388,dockTab:'central',muted:false,rg:20,hc:{mode:'local',baseUrl:BR,token:'',antigravityHubUrl:HUB,antigravityRemoteUrl:REM},bs:{connected:true,connectorWarm:true,url:BR,mode:'local',publicUrl:null,tunnelHealthy:null},ds:DEF_DS(),nb3:DEF_NB3(),cycles:[],repos:[],notices:[],plugins:[],um:null,tk:null};
-const U={f:'all',men:true,tgt:'',mod:null,go:false,eg:null,repoQ:'',winMax:false,lf:null,dr:new Map(),qr:new Map(),ccBusy:new Set(),rm:null,rt:0,fb:new Map(),hm:'local',busy:new Set(),ci:0,cmdItems:[],ovSeq:0,dmId:null,dmVisIdx:0,dmReq:0,dmData:null,dmBusy:false,dmErr:'',dmDiffKey:'',dmVisKey:'',dmFilesKey:'',cycKey:'',drvKey:'',cmdListKey:'',qaKey:'',dTab:'files',drvCfgOpen:false,drvCfgDirty:false,drvPath:'',drvPathEdited:false,drvQuery:'',drvFiles:[],drvFilesBusy:false,drvFilesErr:'',drvFilesKey:'',drvRepoKey:'',drvXferKey:'',drvJobsKey:'',drvReq:0,nb3Tab:'queue',nb3AddOpen:false,nb3SupConfirm:false,nb3SupTimer:0,nb3ListKey:'',nb3SelectKey:''};
+const U={f:'all',men:true,tgt:'',mod:null,go:false,uo:false,umBounds:null,eg:null,repoQ:'',winMax:false,lf:null,dr:new Map(),qr:new Map(),ccBusy:new Set(),rm:null,rt:0,fb:new Map(),hm:'local',busy:new Set(),ci:0,cmdItems:[],ovSeq:0,dmId:null,dmVisIdx:0,dmReq:0,dmData:null,dmBusy:false,dmErr:'',dmDiffKey:'',dmVisKey:'',dmFilesKey:'',cycKey:'',drvKey:'',cmdListKey:'',qaKey:'',dTab:'files',drvCfgOpen:false,drvCfgDirty:false,drvPath:'',drvPathEdited:false,drvQuery:'',drvFiles:[],drvFilesBusy:false,drvFilesErr:'',drvFilesKey:'',drvRepoKey:'',drvXferKey:'',drvJobsKey:'',drvReq:0,nb3Tab:'queue',nb3AddOpen:false,nb3SupConfirm:false,nb3SupTimer:0,nb3ListKey:'',nb3SelectKey:''};
 const V_CACHE=new Map(),V_INFLIGHT=new Map(),V_MAX=48,V_MAX_BYTES=24*1024*1024,V_ERR_TTL=60000;
 let vCacheBytes=0,dragEndTs=0,ovSync=Promise.resolve(),ovSent=false;
 
@@ -288,6 +288,9 @@ const DEMO={
   open_colab_tab:a=>{const u=a.url||'https://colab.research.google.com/';const existing=S.tabs.find(t=>t.kind==='colab'&&t.url===u);const l=existing?existing.label:`colab-${S.tabs.filter(t=>t.kind==='colab').length+1}`;let t=fTab(l);if(!t){t=mkT(l,'colab',a.title||(a.boundRepo?`Colab · ${a.boundRepo}`:'Google Colab'),u,{customTitle:!!a.title,boundRepo:a.boundRepo||null});S.tabs.push(t);}t.hibernated=false;if(a.splitRight&&S.act&&S.act!==l){S.sec=l;S.sp=true;}else{if(S.sp&&S.sec===l){S.sec=null;S.sp=false;}S.act=l;}rAll();return t;},
   open_antigravity_tab:a=>a.mode==='remote'?oDT('agy-remote','agy-remote','Antigravity Remoto',REM):oDT('agy-hub','agy-hub','Antigravity Hub',HUB),
   open_toolkit_tab:()=>oDT('toolkit-monitor','agy-toolkit','AGY Toolkit',TK),open_usage_panel_tab:()=>oDT('usage-panel','usage-panel','Usage Monitor',UM),
+  open_usage_popup:({anchorRight,anchorBottom}={})=>({ok:true,installed:Boolean(S.um?.installed),panelUrl:UM,bounds:computeUsagePopupRect(W.innerWidth||1366,W.innerHeight||768,{right:anchorRight??((W.innerWidth||1366)-180),bottom:anchorBottom??36},S.um?.config)}),
+  close_usage_popup:()=>({ok:true}),
+  reposition_usage_popup:({anchorRight,anchorBottom}={})=>computeUsagePopupRect(W.innerWidth||1366,W.innerHeight||768,{right:anchorRight??((W.innerWidth||1366)-180),bottom:anchorBottom??36},S.um?.config),
   open_local_path:a=>{const p=String(a.path||'').trim();if(!p)return{ok:false,error:'Caminho inválido.'};const act=a.action||(isHtmlPath(p)?'browser':'explorer');addN({category:'system',severity:'info',title:act==='browser'?'Abrindo no navegador padrão':'Abrindo no Windows Explorer',detail:p});rNotices();return{ok:true,path:p,action:act};},
   window_minimize:()=>({ok:true}),
   window_toggle_maximize:()=>{U.winMax=!U.winMax;rWinCtrls();return U.winMax;},
@@ -412,7 +415,7 @@ function hydrateDemo(){
   };
   U.drvPath=S.ds.defaultFolder;
   U.drvFiles=DEMO_DRIVE_TREE['AGY-Colab'];
-  S.um=m==='no-usage'?{installed:false}:{installed:true,tokensPerSec:44.9,ttftSec:3.1,quota5hPct:20,quotaWeeklyPct:38,activePool:'Gemini',quotaIsStale:false,panelUrl:UM};
+  S.um=m==='no-usage'?{installed:false}:{installed:true,activeSessions:2,subagentSessions:0,tokensPerSec:144.9,avgTokensPerSec:120.9,ttftSec:4.4,contextUsedPct:34.9,sessionTokens:1425119,sessionCostUsd:1.07,latestStepCostUsd:0.0981,stepCount:11,quota5hPct:14.9,quota5hRemainingPct:85.1,quotaWeeklyPct:63.5,quotaWeeklyRemainingPct:36.5,activePool:'Gemini',activeModel:'Gemini Neon (High)',quotaIsStale:false,panelUrl:UM,config:{showTopbarMultiSession:true,topbarMultiSessionMode:'show',multiSessionCapsuleStyle:'full',topbarCapsuleSlots:['tps','session_tokens','context','session_cost','gemini_quota'],quotaDisplayMode:'remaining',quotaResetTimeFormat:'relative',popoverWidthMode:'auto',popoverWidth:580}};
   S.tk={lsConnected:true,queueRunning:1,queuePending:1,cpuPct:31,gpuPct:14,ramPct:52,activeJobs:[{name:'cargo check desktop',kind:'Build',state:'running'},{name:'node --test bridge',kind:'Teste',state:'pending'}]};
   S.cycles=(m==='split'?[
     {id:'c1',title:'AGY 10x Phase 4 — Unified Desktop UI',repoName:'Agy-gemini-orchestrator',repoPath:'C:\\src\\Agy-gemini-orchestrator',status:'executing',antigravityRunning:true,iteration:2,maxIterations:3,executorModel:'neon-high',updatedAt:new Date(ts-25000).toISOString(),latestStep:'Validação visual 1366x768',progressPct:80,diffStatShort:'3 files +248 -31',durationMs:134000,combinedTotalTokens:124600,linkedTabLabel:'gemini-carbon',linkedTabTitle:'AGY 10x — Desktop UI',linkedTabStatus:'idle',linkedTabHibernated:false,linkedTabQuestion:null,visualArtifacts:[{index:0,fileName:'split.png',label:'Split 50:50'}]}
@@ -547,22 +550,91 @@ function rTop(){
   rCap();rWinCtrls();sBusy();
 }
 const hasNum=v=>v!=null&&Number.isFinite(+v);
+const fmtCapTok=v=>{const n=+v;if(!Number.isFinite(n)||n<0)return'--';if(n>=1e9)return`${(n/1e9).toFixed(2)}B`;if(n>=1e6)return`${(n/1e6).toFixed(1)}M`;if(n>=1000)return`${Math.round(n/1000)}k`;return String(Math.round(n));};
+const capRingSvg=(pct,tone='')=>{
+  const p=Number.isFinite(+pct)?Math.max(0,Math.min(100,+pct)):0;
+  const r=4.5,c=2*Math.PI*r,off=c*(1-p/100);
+  return `<svg class="cap-ring" viewBox="0 0 12 12" aria-hidden="true"><circle class="cap-ring-bg" cx="6" cy="6" r="${r}"/><circle class="cap-ring-fg${tone?` ${tone}`:''}" cx="6" cy="6" r="${r}" stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${off.toFixed(2)}"/></svg>`;
+};
+function computeUsagePopupRect(vw,vh,anchorRect,config){
+  const margin=12,safeW=Number.isFinite(+vw)?Math.max(360,+vw):1366,safeH=Number.isFinite(+vh)?Math.max(420,+vh):768;
+  const fs=String(config?.fontScale||'md').toLowerCase();
+  const scaledBase=fs==='xs'||fs==='sm'?520:fs==='lg'?564:fs==='xl'?592:540;
+  const mode=String(config?.popoverWidthMode||'auto').toLowerCase(),cfgW=Number(config?.popoverWidth)||540;
+  const desiredW=mode==='fixed'&&cfgW>0?Math.max(440,Math.min(720,cfgW)):scaledBase;
+  const width=Math.round(Math.min(desiredW,Math.max(280,safeW-margin*2)));
+  const aBottom=anchorRect&&Number.isFinite(+anchorRect.bottom)?+anchorRect.bottom:(anchorRect&&Number.isFinite(+anchorRect.top)?+anchorRect.top+(+anchorRect.height||26):36);
+  const y=Math.round(Math.max(36,Math.min(aBottom+6,Math.max(36,safeH-200))));
+  const maxAvailH=Math.max(240,safeH-y-margin);
+  const height=Math.round(Math.max(Math.min(360,maxAvailH),Math.min(620,maxAvailH)));
+  const aRight=anchorRect&&Number.isFinite(+anchorRect.right)?+anchorRect.right:(anchorRect&&Number.isFinite(+anchorRect.left)?+anchorRect.left+(+anchorRect.width||0):safeW-margin);
+  const maxX=Math.max(margin,safeW-width-margin);
+  const x=Math.round(Math.max(margin,Math.min(aRight-width,maxX)));
+  return{x,y,width,height};
+}
 function rCap(){
-  const cap=$('usage-capsule'),um=S.um;cap.classList.remove('warn','crit');
+  const cap=$('usage-capsule'),um=S.um;if(!cap)return;
+  cap.classList.remove('warn','crit');
+  cap.classList.toggle('open',Boolean(U.uo));
+  sa(cap,'aria-expanded',Boolean(U.uo));
   if(um?.installed){
-    const nums=[um.quota5hPct,um.quotaWeeklyPct].filter(hasNum).map(Number),pk=nums.length?Math.max(...nums):0;
-    if(pk>=95)cap.classList.add('crit');else if(pk>=85)cap.classList.add('warn');
-    const tps=hasNum(um.tokensPerSec)?`${f1(um.tokensPerSec)} t/s`:'-- t/s',q5s=hasNum(um.quota5hPct)?fp(um.quota5hPct):'--%',qws=hasNum(um.quotaWeeklyPct)?fp(um.quotaWeeklyPct):'--%',ttft=hasNum(um.ttftSec)?`${f1(um.ttftSec)}s`:'--';
+    const cfg=um.config||{};
+    const showMulti=cfg.showTopbarMultiSession!==false&&cfg.topbarMultiSessionMode!=='hide';
+    const slots=isA(cfg.topbarCapsuleSlots)&&cfg.topbarCapsuleSlots.length?cfg.topbarCapsuleSlots:['tps','session_tokens','context','session_cost','gemini_quota'];
+    // Antigravity topbar capsule ALWAYS displays remaining % (warn <=25%, crit <=10% left);
+    // quotaDisplayMode only controls the quota bars inside the popup.
+    const q5Used=hasNum(um.quota5hPct)?+um.quota5hPct:null,qwUsed=hasNum(um.quotaWeeklyPct)?+um.quotaWeeklyPct:null;
+    const q5Rem=hasNum(um.quota5hRemainingPct)?+um.quota5hRemainingPct:(q5Used!=null?100-q5Used:null);
+    const qwRem=hasNum(um.quotaWeeklyRemainingPct)?+um.quotaWeeklyRemainingPct:(qwUsed!=null?100-qwUsed:null);
+    const remNums=[q5Rem,qwRem].filter(hasNum).map(Number),minRem=remNums.length?Math.min(...remNums):100;
+    if(minRem<=10)cap.classList.add('crit');else if(minRem<=25)cap.classList.add('warn');
+    const qTone=minRem<=10?'crit':minRem<=25?'warn':'ok';
+    const ctxPct=hasNum(um.contextUsedPct)?+um.contextUsedPct:null;
+    const ctxTone=ctxPct!=null?(ctxPct>=90?'crit':ctxPct>=75?'warn':''):'';
+    const poolPrefix=String(um.activePool||'Gemini').slice(0,1).toUpperCase()||'G';
+    const parts=[];
+    const activeN=Number(um.activeSessions)||0;
+    if(showMulti&&activeN>0){
+      parts.push(P('cc cap-act num',`<span class="cap-dot" aria-hidden="true"></span>${X(`${activeN} active`)}`));
+    }
+    for(const slot of slots){
+      if(slot==='tps'){
+        const tpsTxt=hasNum(um.tokensPerSec)?`${Math.round(+um.tokensPerSec)} t/s`:'-- t/s';
+        parts.push(P('cc cap-tps num',X(tpsTxt)));
+      }else if(slot==='session_tokens'){
+        if(hasNum(um.sessionTokens)){
+          parts.push(P('cc cap-tok num',X(fmtCapTok(um.sessionTokens))));
+        }
+      }else if(slot==='context'){
+        if(ctxPct!=null){
+          parts.push(P('cc num',`${capRingSvg(ctxPct,ctxTone)}${X(fp(ctxPct))}`));
+        }
+      }else if(slot==='session_cost'){
+        if(hasNum(um.sessionCostUsd)){
+          parts.push(P('cc num',X(`$${(+um.sessionCostUsd).toFixed(2)}`)));
+        }
+      }else if(slot==='gemini_quota'||slot==='quota'){
+        const q5s=q5Rem!=null?fp(q5Rem):'--%';
+        const qws=qwRem!=null?fp(qwRem):'';
+        const ringPct=q5Rem??0;
+        const qBody=qws?`${P('',X(`${poolPrefix}5h ${q5s}`))}${P('cap-qw',X(` · w ${qws}`))}`:P('',X(`${poolPrefix}5h ${q5s}`));
+        parts.push(P('cc cap-q num',`${capRingSvg(ringPct,qTone)}${qBody}`));
+      }
+    }
+    if(!parts.length){
+      parts.push(P('cc num',X(hasNum(um.tokensPerSec)?`${f1(um.tokensPerSec)} t/s`:'Usage Monitor')));
+    }
+    const ttft=hasNum(um.ttftSec)?`${f1(um.ttftSec)}s`:'--';
     const rst=um.quota5hResetAt?`Reset ${ft(um.quota5hResetAt)}`:'';
     const meta=[um.activeModel||'',um.activePool?`Pool ${um.activePool}`:'',`TTFT ${ttft}`,rst,um.quotaIsStale?'cota em cache':''].filter(Boolean).join(' · ');
     cap.title=`Usage Monitor (${meta})`;
-    cap.innerHTML=[P('cc num',X(tps)),P('cc num',`${P('ck','5h')} ${X(q5s)}`),P('cc num',`${P('ck','Sem')} ${X(qws)}`)].join('<span class="cd"></span>');
+    cap.innerHTML=parts.join('<span class="cap-sep" aria-hidden="true"></span>');
   }else if(um?.source==='initializing'){
     cap.title='Carregando Usage Monitor...';
-    cap.innerHTML=`${P('cc','Usage Monitor')}<span class="cd"></span>${P('ci','Carregando...')}`;
+    cap.innerHTML=`${P('cc','Usage Monitor')}<span class="cap-sep" aria-hidden="true"></span>${P('ci','Carregando...')}`;
   }else{
     cap.title='Instalar Usage Monitor';
-    cap.innerHTML=`${P('cc','Usage Monitor')}<span class="cd"></span>${P('ci','Instalar')}`;
+    cap.innerHTML=`${P('cc','Usage Monitor')}<span class="cap-sep" aria-hidden="true"></span>${P('ci','Instalar')}`;
   }
 }
 function rDockTab(){
@@ -1200,6 +1272,7 @@ async function setRamGuard(minutes){
 }
 function handleHotkey(action){
   if(action==='command_palette')return toggleCmd().catch(NP);
+  if(action==='close_usage_popup'&&U.uo)return closeUsagePopup().catch(NP);
   if(action==='toggle_split')return inv('set_split_view',{enabled:!S.sp,secondaryLabel:null,ratio:S.sr}).catch(e=>repErr(errTxt(e)));
   if(action==='swap_split'&&S.sp)return inv('swap_split_panes').catch(e=>repErr(errTxt(e)));
 }
@@ -1217,15 +1290,85 @@ function rAll(){
 }
 function syncOverlay(){
   ovSync=ovSync.then(()=>{
-    const want=Boolean(U.mod||U.go);
+    const want=Boolean(U.mod||U.go||(U.uo&&!S.um?.installed));
     if(want===ovSent)return;
     ovSent=want;
     return inv('set_overlay_open',{open:want}).catch(()=>{ovSent=null;});
   });
   return ovSync;
 }
+function posUsagePopFrame(rect){
+  const fr=$('usage-pop-frame');if(!fr||!rect)return;
+  fr.style.left=`${rect.x}px`;
+  fr.style.top=`${rect.y}px`;
+  fr.style.width=`${rect.width}px`;
+  fr.style.height=`${rect.height}px`;
+}
+function rUsagePopBody(mode,msg=''){
+  const body=$('usage-pop-body');if(!body)return;
+  if(mode==='loading'){
+    body.innerHTML=`${H('h3','upop-t','Usage Monitor')}${H('p','sub','Conectando ao painel ao vivo...')}`;
+  }else if(mode==='missing'){
+    body.innerHTML=`${H('h3','upop-t','Usage Monitor não instalado')}${H('p','sub','Instale o plugin usage-monitor para visualizar velocidade, contexto e cotas no mesmo formato do Antigravity.')}${btn('bp sm','mp','Abrir Plugins')}`;
+  }else if(mode==='error'){
+    body.innerHTML=`${H('h3','upop-t','Falha ao abrir Usage Monitor')}${H('p','fb err',X(msg||'Erro desconhecido'))}${btn('bs sm','ou','Tentar novamente')}`;
+  }else{
+    body.innerHTML='';
+  }
+}
+async function toggleUsagePopup(){
+  if(U.uo)return closeUsagePopup();
+  if(!U.mod&&!U.go&&!U.uo)U.lf=D.activeElement;
+  if(U.go){U.go=false;U.eg=null;$('gem-pop-bg').hidden=true;rGemBtn();}
+  if(U.mod){$(U.mod).hidden=true;U.mod=null;}
+  const cap=$('usage-capsule'),rc=cap?.getBoundingClientRect?.()||{right:(W.innerWidth||1366)-180,bottom:36};
+  const anchorRight=Number.isFinite(+rc.right)?+rc.right:(+rc.left||0)+(+rc.width||180);
+  const anchorBottom=Number.isFinite(+rc.bottom)?+rc.bottom:(+rc.top||0)+(+rc.height||36);
+  const localRect=computeUsagePopupRect(W.innerWidth||1366,W.innerHeight||768,{right:anchorRight,bottom:anchorBottom},S.um?.config);
+  U.uo=true;U.umBounds=localRect;
+  const seq=++U.ovSeq;
+  posUsagePopFrame(localRect);
+  rCap();
+  const bg=$('usage-pop-bg');
+  if(!S.um?.installed){
+    rUsagePopBody('missing');
+    if(bg)bg.hidden=false;
+    await syncOverlay();
+    return{ok:false,installed:false,handled:true};
+  }
+  try{
+    const res=await inv('open_usage_popup',{anchorRight,anchorBottom});
+    if(seq!==U.ovSeq||!U.uo)return res;
+    if(res?.toggledOff){
+      U.uo=false;U.umBounds=null;rCap();
+      return res;
+    }
+    if(res&&res.installed===false){
+      rUsagePopBody('missing');
+      if(bg)bg.hidden=false;
+      return{ok:false,installed:false,handled:true};
+    }
+    if(res?.bounds){U.umBounds=res.bounds;}
+    if(bg)bg.hidden=true;
+    inv('refresh_usage_monitor').catch(NP);
+    return res;
+  }catch(err){
+    if(seq===U.ovSeq&&U.uo){rUsagePopBody('error',errTxt(err));if(bg)bg.hidden=false;}
+    return{ok:false,error:errTxt(err),handled:true};
+  }
+}
+async function closeUsagePopup(){
+  if(!U.uo)return;
+  U.uo=false;U.umBounds=null;++U.ovSeq;
+  const bg=$('usage-pop-bg');if(bg)bg.hidden=true;
+  rCap();
+  await inv('close_usage_popup').catch(NP);
+  await syncOverlay();
+  if(!U.mod&&!U.go&&!U.uo){const f=U.lf;U.lf=null;f?.focus?.();}
+}
 async function oPop(){
   if(U.go)return cPop();
+  if(U.uo)await closeUsagePopup();
   if(!U.mod&&!U.go)U.lf=D.activeElement;
   if(U.mod){$(U.mod).hidden=true;U.mod=null;}
   U.go=true;
@@ -1248,7 +1391,8 @@ async function cPop(){
 }
 async function oMod(id){
   if(U.mod===id){if(id==='diff-modal')rDiffModal(true);return;}
-  if(!U.mod&&!U.go)U.lf=D.activeElement;
+  if(!U.mod&&!U.go&&!U.uo)U.lf=D.activeElement;
+  if(U.uo)await closeUsagePopup();
   if(U.go){U.go=false;U.eg=null;$('gem-pop-bg').hidden=true;rGemBtn();}
   if(U.mod)$(U.mod).hidden=true;
   U.mod=id;
@@ -1294,6 +1438,7 @@ async function oMod(id){
   }
 }
 async function cMod(){
+  if(U.uo)return closeUsagePopup();
   if(U.go)return cPop();
   if(!U.mod)return;
   $(U.mod).hidden=true;U.mod=null;U.rm=null;U.nb3SupConfirm=false;++U.ovSeq;
@@ -1444,7 +1589,7 @@ function bindEvents(){
     dkt:d=>inv('set_dock_tab',{tab:d.t==='toolkit'?'toolkit':'central'}).then(r=>{if(r==='toolkit'||r==='central'){S.dockTab=r;rDockTab();}return r;}),
     ot:()=>{const next=S.dockTab==='toolkit'?'central':'toolkit';return inv('set_dock_tab',{tab:next}).then(r=>{if(r==='toolkit'||r==='central'){S.dockTab=r;rDockTab();}return r;});},
     gpin:d=>{const t=fTab(d.l);if(!t||t.kind!=='gemini')return;const next=!t.pinnedAsTab;return inv('set_gemini_tab_pinned',{label:d.l,pinned:next}).then(r=>{if(r&&r.label){t.pinnedAsTab=Boolean(r.pinnedAsTab);rAll();}return r;});},
-    ou:()=>(S.um?.installed?inv('open_usage_panel_tab').then(r=>{inv('refresh_usage_monitor').catch(NP);return r;}):oMod('plugins-modal')),
+    ou:()=>toggleUsagePopup(),
     mp:()=>oMod('plugins-modal'),mh:()=>oMod('host-modal'),md:()=>oMod('drive-modal'),mn3:()=>oMod('nb3-modal'),
     n3tog:()=>{U.nb3AddOpen=!U.nb3AddOpen;rNb3Modal();if(U.nb3AddOpen)$('n3-in')?.focus();},
     n3tab:d=>{U.nb3Tab=['queue','done','batches'].includes(d.t)?d.t:'queue';rNb3Modal(true);},
@@ -1480,11 +1625,11 @@ function bindEvents(){
     cy:d=>inv('control_cycle',{cycleId:d.c,action:d.m}),
     sd:d=>subDec(d.k,d.l),pr:d=>addPlg(d.s),
     op:d=>{const a=getDecs().find(x=>x.k===d.k),i=parseInt(d.i,10);if(!a||!Number.isInteger(i))return;const dr=getDr(d.k,a.c);if(d.m==='1')dr.sel.has(i)?dr.sel.delete(i):dr.sel.add(i);else{dr.sel.clear();dr.sel.add(i);}dr.err='';rDecs();},
-    po:async d=>{await cMod();await(d.m==='1'?inv('open_usage_panel_tab'):inv('open_plugin_panel_tab',{slug:d.s}));},
+    po:async d=>{await cMod();await(d.m==='1'?toggleUsagePopup():inv('open_plugin_panel_tab',{slug:d.s}));},
     pu:d=>plg('update_third_party_plugin',d.s,`Plugin ${d.s} atualizado.`),
     pd:d=>{if(U.rm!==d.s){U.rm=d.s;clearTimeout(U.rt);U.rt=setTimeout(()=>{U.rm=null;if(U.mod==='plugins-modal')rPlugins();},4000);return rPlugins();}U.rm=null;clearTimeout(U.rt);return plg('remove_third_party_plugin',d.s,`Plugin ${d.s} removido.`);}
   };
-  const BUSY=new Set(['oh','or','og','ot','dkt','gpin','ou','oc','ocr','ocu','ocur','sw','gsw','sp','swp','sr','hb','wk','cl','cy','po','pu','pw','pws','rt','rg','doa','ddis','drs','ddl','cjc','n3r','n3p','n3imp','n3sup','dmdiff','dmvis','open-path']),LMSG={oh:'Iniciando Antigravity...',or:'Abrindo Remoto...',og:'Abrindo Gemini...',ot:'Alternando Toolkit...',oc:'Abrindo Google Colab...',ocr:'Abrindo Colab na direita...',pw:'Abrindo workspace...',pws:'Abrindo workspace + Toolkit...'};
+  const BUSY=new Set(['oh','or','og','ot','dkt','gpin','oc','ocr','ocu','ocur','sw','gsw','sp','swp','sr','hb','wk','cl','cy','po','pu','pw','pws','rt','rg','doa','ddis','drs','ddl','cjc','n3r','n3p','n3imp','n3sup','dmdiff','dmvis','open-path']),LMSG={oh:'Iniciando Antigravity...',or:'Abrindo Remoto...',og:'Abrindo Gemini...',ot:'Alternando Toolkit...',oc:'Abrindo Google Colab...',ocr:'Abrindo Colab na direita...',pw:'Abrindo workspace...',pws:'Abrindo workspace + Toolkit...'};
   on(D,'click',e=>{if(dragEndTs&&now()-dragEndTs<140){e.preventDefault();e.stopPropagation();}},true);
   on(D,'click',e=>{
     const ci=e.target.closest('[data-cmd-i]');
@@ -1528,10 +1673,11 @@ function bindEvents(){
   $('d-dl-form').onsubmit=async e=>{e.preventDefault();const repo=$('d-dl-repo').value,src=$('d-dl-src').value.trim(),localPath=$('d-dl-loc').value.trim();if(!repo||!src||!localPath)return setFb('d-msg','Preencha repositório, origem no Drive e destino local.','err');const isId=!src.includes('/')&&!src.includes('.')&&/^[A-Za-z0-9_-]{18,}$/.test(src);const r=await runFb('d-msg','b-ddl',()=>inv('drive_download_file',{repo,localPath,fileId:isId?src:null,drivePath:isId?null:src}),`Baixado em ${localPath}.`);if(r&&r.ok!==false)$('d-dl-loc').value='';};
   $('d-watch-form').onsubmit=async e=>{e.preventDefault();const repo=$('d-w-repo').value,src=$('d-w-dp').value.trim(),localPath=$('d-w-loc').value.trim(),nbRaw=$('d-w-nb').value.trim(),notebookUrl=nbRaw?safeColabUrl(nbRaw):null;if(nbRaw&&!notebookUrl)return setFb('d-msg','URL do notebook deve ser colab.research.google.com ou drive.google.com.','err');if(!repo||!src||!localPath)return setFb('d-msg','Preencha repositório, caminho ou ID no Drive e destino local.','err');const isId=!src.includes('/')&&!src.includes('.')&&/^[A-Za-z0-9_-]{18,}$/.test(src);const r=await runFb('d-msg','b-dw',async()=>{const res=await inv('manage_colab_watch_job',{action:'watch',job:{repo,drivePath:isId?null:src,fileId:isId?src:null,localPath,notebookUrl,onlyNewer:true}});if(isA(res?.jobs)){S.ds.watchedJobs=res.jobs;rTop();rDriveSlot();rDriveJobs();}return res;},'Lote Colab registrado.');if(r&&r.ok!==false){$('d-w-dp').value='';$('d-w-loc').value='';$('d-w-nb').value='';}};
   $('nb3-add-form').onsubmit=async e=>{e.preventDefault();const repo=$('n3-repo').value,inputPath=$('n3-in').value.trim(),destDir=$('n3-out').value.trim(),prompt=$('n3-prompt').value.trim(),aspectRatio=$('n3-ar').value||'auto',rawPri=parseInt($('n3-pri').value,10),priority=Number.isFinite(rawPri)?cl(rawPri,0,10):5,tabLabel=$('n3-wake').value||'',conversationId=$('n3-conv').value.trim();if(!inputPath||!prompt)return setFb('n3-msg','Informe caminho de entrada e prompt.','err');const payload={repo:repo||undefined,inputPath,prompt,aspectRatio,priority,...(destDir?{delivery:{destDir,onBatchComplete:true}}:{}),...(tabLabel||conversationId?{sourceSession:{kind:tabLabel?'gemini_tab':'antigravity',...(tabLabel?{tabLabel}:{}),...(conversationId?{conversationId}:{}),wakeMode:conversationId?'resume_session':'wake_tab'}}:{})};const r=await runFb('n3-msg','b-n3-add',async()=>{const res=await inv('enqueue_nb3_item',payload);if(res?.status)mergeNb3Status(res.status);else if(res&&typeof res==='object'&&res.counts)mergeNb3Status(res);rTop();if(U.mod==='nb3-modal')rNb3Modal();return res;},'Item adicionado à fila NB3.');if(r&&r.ok!==false){$('n3-in').value='';$('n3-prompt').value='';}};
-  [$('plugins-modal'),$('host-modal'),$('drive-modal'),$('nb3-modal'),$('cmd-modal'),$('diff-modal'),$('gem-pop-bg')].forEach(m=>(m.onclick=e=>{if(e.target===m)cMod();}));
+  [$('plugins-modal'),$('host-modal'),$('drive-modal'),$('nb3-modal'),$('cmd-modal'),$('diff-modal'),$('gem-pop-bg'),$('usage-pop-bg')].forEach(m=>{if(m)m.onclick=e=>{if(e.target===m)cMod();};});
+  on(W,'resize',()=>{if(!U.uo)return;const rc=$('usage-capsule')?.getBoundingClientRect?.();if(!rc)return;const lr=computeUsagePopupRect(W.innerWidth||1366,W.innerHeight||768,rc,S.um?.config);U.umBounds=lr;posUsagePopFrame(lr);inv('reposition_usage_popup',{anchorRight:rc.right,anchorBottom:rc.bottom}).catch(NP);});
   on(D,'keydown',e=>{
     if(e.repeat)return;
-    if(e.key==='Escape'&&(U.mod||U.go)){e.preventDefault();return cMod();}
+    if(e.key==='Escape'&&(U.mod||U.go||U.uo)){e.preventDefault();return cMod();}
     const mod=(e.ctrlKey||e.metaKey)&&!e.altKey;
     if(!mod)return;
     if(!e.shiftKey&&e.key.toLowerCase()==='k'){e.preventDefault();return toggleCmd();}
@@ -1562,6 +1708,11 @@ function patch(p){
   else if(p.bridgeStatus&&typeof p.bridgeStatus==='object'&&p.bridgeStatus.driveStatus&&typeof p.bridgeStatus.driveStatus==='object')becameConn=mergeDriveStatus(p.bridgeStatus.driveStatus);
   if(p.nb3Status&&typeof p.nb3Status==='object')mergeNb3Status(p.nb3Status);
   else if(p.bridgeStatus&&typeof p.bridgeStatus==='object'&&p.bridgeStatus.nb3Status&&typeof p.bridgeStatus.nb3Status==='object')mergeNb3Status(p.bridgeStatus.nb3Status);
+  if(p.usagePopupOpen===false&&U.uo){
+    U.uo=false;U.umBounds=null;
+    const bg=$('usage-pop-bg');if(bg)bg.hidden=true;
+    syncOverlay();
+  }
   rAll();
   if(becameConn)onDriveConnectedInModal();
 }
@@ -1584,7 +1735,7 @@ async function bindTauri(){
 }
 async function init(){
   if(W.__AGY_UI_TEST__){
-    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtBytes,fmtRate,fmtStorage,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rDockTab,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
+    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtCapTok,fmtBytes,fmtRate,fmtStorage,capRingSvg,computeUsagePopupRect,toggleUsagePopup,closeUsagePopup,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,buildCmdItems,renderUnifiedDiff,patch,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rWinCtrls,rCap,rDockTab,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
     return;
   }
   bindEvents();setDock(S.dw);setSpUi(S.sr);rWinCtrls();

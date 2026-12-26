@@ -34,7 +34,7 @@
         </div>
       </div>
       <div class="tb-r row">
-        <button type="button" id="usage-capsule" class="cap row" data-a="ou" aria-label="Usage Monitor"></button>
+        <button type="button" id="usage-capsule" class="cap row" data-a="ou" aria-haspopup="dialog" aria-expanded="false" aria-controls="usage-pop-bg" aria-label="Usage Monitor"></button>
         <span class="vsep" aria-hidden="true"></span>
         <button type="button" id="b-drv" class="btn bg" data-a="md" aria-haspopup="dialog" aria-controls="drive-modal" title="Google Drive e Colab"><span id="drv-dot" class="dot d-slp" aria-hidden="true"></span><span>Drive</span><span id="drv-cnt" class="bcnt num" hidden>0</span></button>
         <button type="button" id="b-nb3" class="btn bg" data-a="mn3" aria-haspopup="dialog" aria-controls="nb3-modal" title="Fila NB3 (Nano Banana 3)"><span id="nb3-dot" class="dot d-slp" aria-hidden="true"></span><span id="nb3-lbl">NB3</span><span id="nb3-cnt" class="bcnt num" hidden>0</span></button>
@@ -115,6 +115,12 @@
     </aside>
     <main id="stage" class="stage" aria-label="Área principal"></main>
   </div>
+</div>
+
+<div id="usage-pop-bg" class="pop-bg upop-bg" hidden>
+  <section id="usage-pop-frame" class="upop-frame col" role="dialog" aria-modal="true" aria-label="Usage Monitor">
+    <div id="usage-pop-body" class="upop-body col"></div>
+  </section>
 </div>
 
 <div id="gem-pop-bg" class="pop-bg" hidden>

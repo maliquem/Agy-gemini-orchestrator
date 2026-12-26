@@ -45,11 +45,14 @@ use tokio::sync::{oneshot, watch, Mutex, Notify, RwLock};
 use webview_manager::{
     build_click_continue_generating_script, build_export_recent_turns_script,
     build_retry_last_turn_script, clamp_dock_width, clamp_split_ratio, close_child_webview,
-    eval_actuate_decision_with_wait, eval_script_in_webview,
-    open_or_focus_child_webview_in_bounds, relayout_all_children, resolve_dock_toolkit_bounds,
-    resolve_pane_bounds, sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
+    compute_usage_popup_bounds, eval_actuate_decision_with_wait, eval_script_in_webview,
+    open_or_focus_child_webview_in_bounds, open_or_position_usage_popup_webview,
+    park_usage_popup_webview, record_usage_popup_hidden_now, relayout_all_children,
+    resolve_dock_toolkit_bounds, resolve_pane_bounds, should_suppress_usage_popup_reopen,
+    sync_hub_webview_after_failover, validate_child_url, validate_colab_url,
     DecisionActuationRequest, DecisionCardPayload, GeminiLiveTelemetry, ImageAttachmentPayload,
-    PendingQuestionPayload, TabEntry, TabKind, TabStatus, DEFAULT_DOCK_WIDTH, DEFAULT_SPLIT_RATIO,
+    PendingQuestionPayload, StageBounds, TabEntry, TabKind, TabStatus, DEFAULT_DOCK_WIDTH,
+    DEFAULT_SPLIT_RATIO, USAGE_POPUP_REOPEN_DEBOUNCE_MS,
 };
 
 const MAX_NOTICES: usize = 200;
@@ -294,6 +297,8 @@ struct CoreState {
     dock_width: f64,
     dock_tab: String,
     overlay_open: bool,
+    usage_popup_open: bool,
+    usage_popup_bounds: Option<StageBounds>,
     muted: bool,
     ram_guard_minutes: u32,
     bridge_ready_counts: HashMap<String, u64>,
@@ -560,6 +565,8 @@ impl CoreState {
             dock_width,
             dock_tab,
             overlay_open: false,
+            usage_popup_open: false,
+            usage_popup_bounds: None,
             muted,
             ram_guard_minutes,
             bridge_ready_counts: HashMap::new(),
@@ -717,6 +724,8 @@ impl CoreState {
             split_enabled: self.effective_split(),
             split_ratio: self.split_ratio,
             overlay_open: self.overlay_open,
+            usage_popup_open: self.usage_popup_open,
+            usage_popup_bounds: self.usage_popup_bounds,
         }
     }
 
@@ -1789,7 +1798,10 @@ fn find_matching_colab_tab<'a>(tabs: &'a [TabEntry], parsed: &url::Url) -> Optio
 }
 
 fn is_allowed_child_hotkey_action(action: &str) -> bool {
-    matches!(action, "command_palette" | "toggle_split" | "swap_split")
+    matches!(
+        action,
+        "command_palette" | "toggle_split" | "swap_split" | "close_usage_popup"
+    )
 }
 
 fn sanitize_artifact_mime(raw_content_type: Option<&str>) -> Result<&'static str, String> {
@@ -1884,6 +1896,8 @@ struct LayoutSnapshot {
     split_enabled: bool,
     split_ratio: f64,
     overlay_open: bool,
+    usage_popup_open: bool,
+    usage_popup_bounds: Option<StageBounds>,
 }
 
 fn apply_layout(app: &AppHandle, layout: &LayoutSnapshot) {
@@ -1901,6 +1915,9 @@ fn apply_layout(app: &AppHandle, layout: &LayoutSnapshot) {
         layout.overlay_open,
         dock_toolkit_active,
     );
+    if !layout.usage_popup_open {
+        park_usage_popup_webview(app);
+    }
 }
 
 fn apply_tab_order(tabs: &mut Vec<TabEntry>, ordered_labels: &[String]) {
@@ -3476,6 +3493,187 @@ async fn open_toolkit_tab(
     }
     state.request_persist(true);
     Ok(entry)
+}
+
+fn resolve_usage_popup_bounds_for_window(
+    app: &AppHandle,
+    anchor_right: f64,
+    anchor_bottom: f64,
+    config: Option<&plugins::UsageMonitorConfig>,
+) -> Result<StageBounds, String> {
+    let main_win = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let scale = main_win.scale_factor().unwrap_or(1.0).max(0.5);
+    let phys = main_win
+        .inner_size()
+        .map_err(|e| format!("Failed reading window size: {e}"))?;
+    let win_w = (phys.width as f64) / scale;
+    let win_h = (phys.height as f64) / scale;
+    let cfg_width = config.map(|c| c.popover_width).unwrap_or(540);
+    let cfg_mode = config.map(|c| c.popover_width_mode.as_str()).unwrap_or("auto");
+    let cfg_font = config.map(|c| c.font_scale.as_str()).unwrap_or("md");
+    Ok(compute_usage_popup_bounds(
+        win_w,
+        win_h,
+        anchor_right,
+        anchor_bottom,
+        cfg_width,
+        cfg_mode,
+        cfg_font,
+    ))
+}
+
+#[tauri::command]
+async fn open_usage_popup(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    anchor_right: f64,
+    anchor_bottom: f64,
+) -> Result<Value, String> {
+    ensure_shell_webview(&webview)?;
+    // If clicking #usage-capsule just blurred & hid the floating popup, treat this as toggle-off.
+    if should_suppress_usage_popup_reopen(now_unix_ms(), USAGE_POPUP_REOPEN_DEBOUNCE_MS) {
+        let mut guard = state.core.write().await;
+        guard.usage_popup_open = false;
+        guard.usage_popup_bounds = None;
+        return Ok(json!({
+            "ok": true,
+            "installed": true,
+            "closed": true,
+            "toggledOff": true
+        }));
+    }
+    let plugins_dir = default_plugins_dir()
+        .ok_or_else(|| "USAGE_MONITOR_NOT_INSTALLED: plugins directory unavailable".to_string())?;
+    let Some(plugin_dir) = find_usage_monitor_dir(&plugins_dir) else {
+        return Ok(json!({
+            "ok": false,
+            "installed": false,
+            "error": "USAGE_MONITOR_NOT_INSTALLED"
+        }));
+    };
+
+    let cfg = user_home_dir().map(|h| plugins::read_usage_monitor_settings(&h));
+    let bounds = resolve_usage_popup_bounds_for_window(
+        &app,
+        anchor_right,
+        anchor_bottom,
+        cfg.as_ref(),
+    )?;
+
+    let panel_url = match state
+        .services
+        .ensure_usage_monitor_panel(&plugin_dir, USAGE_PANEL_PORT)
+        .await
+    {
+        Ok(u) => u,
+        Err(err) => {
+            push_system_notice(
+                &app,
+                &state,
+                "error",
+                "Falha ao iniciar Usage Monitor",
+                &err,
+                false,
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let layout_after = {
+        let mut guard = state.core.write().await;
+        guard.usage_monitor.panel_url = Some(panel_url.clone());
+        if let Some(ref c) = cfg {
+            guard.usage_monitor.config = Some(c.clone());
+        }
+        guard.usage_popup_open = true;
+        guard.usage_popup_bounds = Some(bounds);
+        guard.layout_state()
+    };
+    apply_layout(&app, &layout_after);
+
+    if let Err(wv_err) = open_or_position_usage_popup_webview(&app, &panel_url, bounds) {
+        let rollback = {
+            let mut guard = state.core.write().await;
+            guard.usage_popup_open = false;
+            guard.usage_popup_bounds = None;
+            guard.layout_state()
+        };
+        apply_layout(&app, &rollback);
+        return Err(wv_err);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "installed": true,
+        "panelUrl": panel_url,
+        "bounds": {
+            "x": bounds.x,
+            "y": bounds.y,
+            "width": bounds.width,
+            "height": bounds.height
+        }
+    }))
+}
+
+#[tauri::command]
+async fn close_usage_popup(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    ensure_shell_webview(&webview)?;
+    let layout_after = {
+        let mut guard = state.core.write().await;
+        guard.usage_popup_open = false;
+        guard.usage_popup_bounds = None;
+        guard.layout_state()
+    };
+    record_usage_popup_hidden_now();
+    apply_layout(&app, &layout_after);
+    Ok(())
+}
+
+#[tauri::command]
+async fn reposition_usage_popup(
+    app: AppHandle,
+    webview: Webview,
+    state: State<'_, AppState>,
+    anchor_right: f64,
+    anchor_bottom: f64,
+) -> Result<Option<Value>, String> {
+    ensure_shell_webview(&webview)?;
+    let (is_open, cfg) = {
+        let guard = state.core.read().await;
+        (guard.usage_popup_open, guard.usage_monitor.config.clone())
+    };
+    if !is_open {
+        return Ok(None);
+    }
+    let bounds = resolve_usage_popup_bounds_for_window(
+        &app,
+        anchor_right,
+        anchor_bottom,
+        cfg.as_ref(),
+    )?;
+    let layout_after = {
+        let mut guard = state.core.write().await;
+        if !guard.usage_popup_open {
+            return Ok(None);
+        }
+        guard.usage_popup_bounds = Some(bounds);
+        guard.layout_state()
+    };
+    apply_layout(&app, &layout_after);
+    Ok(Some(json!({
+        "x": bounds.x,
+        "y": bounds.y,
+        "width": bounds.width,
+        "height": bounds.height
+    })))
 }
 
 #[tauri::command]
@@ -10381,6 +10579,9 @@ pub fn run() {
             open_colab_tab,
             open_antigravity_tab,
             open_toolkit_tab,
+            open_usage_popup,
+            close_usage_popup,
+            reposition_usage_popup,
             open_usage_panel_tab,
             open_plugin_panel_tab,
             switch_tab,
@@ -10501,6 +10702,26 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             if window.label() == "main" {
+                if let WindowEvent::Moved(_) = event {
+                    let app_handle = window.app_handle().clone();
+                    let core_ref = core_resize.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let was_open = {
+                            let mut guard = core_ref.write().await;
+                            let prev = guard.usage_popup_open;
+                            if prev {
+                                guard.usage_popup_open = false;
+                                guard.usage_popup_bounds = None;
+                            }
+                            prev
+                        };
+                        if was_open {
+                            record_usage_popup_hidden_now();
+                            park_usage_popup_webview(&app_handle);
+                            let _ = app_handle.emit("agy:state-sync", json!({ "usagePopupOpen": false }));
+                        }
+                    });
+                }
                 if let WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } = event {
                     let maximized = window.is_maximized().unwrap_or(false);
                     let next_flag = if maximized { 1i8 } else { 0i8 };
@@ -10511,8 +10732,20 @@ pub fn run() {
                     }
                     let core_ref = core_resize.clone();
                     tauri::async_runtime::spawn(async move {
-                        let layout = core_ref.read().await.layout_state();
+                        let (was_open, layout) = {
+                            let mut guard = core_ref.write().await;
+                            let prev = guard.usage_popup_open;
+                            if prev {
+                                guard.usage_popup_open = false;
+                                guard.usage_popup_bounds = None;
+                                record_usage_popup_hidden_now();
+                            }
+                            (prev, guard.layout_state())
+                        };
                         apply_layout(&app_handle, &layout);
+                        if was_open {
+                            let _ = app_handle.emit("agy:state-sync", json!({ "usagePopupOpen": false }));
+                        }
                     });
                 }
             }
