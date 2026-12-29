@@ -71,6 +71,16 @@ const safeColabUrl=u=>{
     return p.href;
   }catch{return'';}
 };
+const fmtPaneUrl=u=>{
+  const s=String(u||'').trim().replace(/^https?:\/\//i,'').replace(/\/+$/,'');
+  if(!s||s.length<=18)return s;
+  const i=s.indexOf('/');
+  if(i>0&&i<=12){
+    const room=18-i-2;
+    return `${s.slice(0,i)}/…${s.slice(-room)}`;
+  }
+  return `${s.slice(0,10)}…${s.slice(-7)}`;
+};
 const isHtmlPath=p=>/\.html?([?#].*)?$/i.test(String(p||'').trim());
 const isAbsOrUriPath=p=>/^(?:file:\/\/|https?:\/\/|[a-zA-Z]:[\\/]|\\\\)/i.test(String(p||'').trim());
 const findRepoPath=rn=>{const k=String(rn||'').trim().toLowerCase();if(!k)return'';const hit=(S.repos||[]).find(r=>typeof r==='object'&&String(r.name||'').trim().toLowerCase()===k&&r.path);return hit?String(hit.path).trim():'';};
@@ -1063,7 +1073,7 @@ const cycList=wb=>{const v=getVisibleCycles(S.cycles);return v.length?v.slice(0,
 const jobList=tk=>tk.activeJobs?.length?tk.activeJobs.slice(0,3).map(j=>E('crow btw',P('cnm row',dot(j.state==='running'?'d-info':'d-warn')+P('mono',X(j.name)))+P('pm',X(j.kind)))).join(''):E('empty','fila-build livre.');
 function paneBody(tab,side){
   if(!tab)return E('sback row',P('',`Sem aba (${side})`));if(tab.hibernated)return hibCard(tab);if(isT())return E('sback row',dot(dTab(tab))+P('',X(tab.title||tab.label)));
-  const tk=S.tk||{cpuPct:0,gpuPct:0,ramPct:0,activeJobs:[]},hd=E('pbar btw',P('row',dot(dTab(tab))+P('pt',X(tab.title))+P(`ptag ${side==='Direita'?'dir':'ctr'}`,side))+P('sub mono',X((tab.url||'').replace(/^https?:\/\//,''))));
+  const tk=S.tk||{cpuPct:0,gpuPct:0,ramPct:0,activeJobs:[]},rawUrl=String(tab.url||'').trim().replace(/^https?:\/\//i,'').replace(/\/+$/,''),shortUrl=fmtPaneUrl(tab.url),hd=E('pbar btw',P('row',dot(dTab(tab))+P('pt',X(tab.title))+P(`ptag ${side==='Direita'?'dir':'ctr'}`,side))+(shortUrl?`<span class="sub mono" title="${X(rawUrl)}">${X(shortUrl)}</span>`:''));
   if(tab.kind==='colab'){
     const ds=S.ds||DEF_DS(),jobs=sortWatchJobs(ds.watchedJobs),xfers=sortTransfers(ds.activeTransfers);
     const rows=jobs.length?jobs.slice(0,3).map(j=>E('crow btw',P('cnm row',dot(dWatchJob(j.status))+P('mono drow-t',X(j.drivePath||j.id)))+P('pm',X(lWatchJob(j.status))))).join(''):E('empty','Nenhum lote vigiado neste notebook.');
@@ -2263,7 +2273,7 @@ async function bindTauri(){
 }
 async function init(){
   if(W.__AGY_UI_TEST__){
-    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtCapTok,fmtBytes,fmtRate,fmtStorage,capRingSvg,computeUsagePopupRect,computeOverlayCutoutRects,clampCutoutRect,toggleUsagePopup,closeUsagePopup,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,getDecs,getPermissions,playAlertChime,rAlertBanner,buildCmdItems,renderUnifiedDiff,patch,flushPendingPatch,applyTabTelemetry,patchTabStripSelection,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rAll,rWinCtrls,syncStreamScrollClip,rCap,rDockTab,rDockCentralAlert,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindEvents,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
+    W.__AGY_UI_EXPORTS__={S,U,V_CACHE,V_INFLIGHT,UM,safeImgUrl,safeColabUrl,fmtPaneUrl,isHtmlPath,resolveRepoLocalPath,extractDiffFiles,linkifyLocalPaths,getFilteredRepos,openLocalPath,fmtDur,fmtTok,fmtCapTok,fmtBytes,fmtRate,fmtStorage,capRingSvg,computeUsagePopupRect,computeOverlayCutoutRects,clampCutoutRect,toggleUsagePopup,closeUsagePopup,lDriveBackend,lWatchJob,dWatchJob,dXfer,fXfer,isXferRunning,isWatchJobActive,sortTransfers,sortWatchJobs,dCycle,fCycle,lCycle,cPc,cStageMeta,getVisibleCycles,canContinueCycle,cycleContinueLabel,dTab,lTab,fmtTelSub,isTelLive,isTelErr,vKey,isBgHibernatable,isGemPinned,tTabs,gTabs,getDecs,getPermissions,playAlertChime,rAlertBanner,buildCmdItems,renderUnifiedDiff,patch,flushPendingPatch,applyTabTelemetry,patchTabStripSelection,mergeDriveStatus,mergeNb3Status,vCacheGet,vCacheSet,vCacheDel,ensureArtifact,rTop,rAll,rWinCtrls,syncStreamScrollClip,rCap,rDockTab,rDockCentralAlert,rGemBtn,rGemRepos,rGemPop,rDecs,rCycles,rDriveSlot,rDriveModal,rDriveFiles,rDriveTransfers,rDriveJobs,rNb3Pill,rNb3Modal,rNotices,rComp,rQaStrip,rStage,rCmd,setCmdActive,rDiffModal,openDiffModal,continueCycleAct,subDec,subQReply,runGeminiQuickAction,resolveDiffTargetTab,oMod,cMod,oPop,cPop,bindEvents,bindTauri,runFb,runTunnelRepair,hibernateBgGemini,DEMO,hydrateDemo,getCacheBytes:()=>vCacheBytes};
     return;
   }
   bindEvents();setDock(S.dw);setSpUi(S.sr);rWinCtrls();

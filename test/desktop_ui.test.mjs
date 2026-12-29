@@ -2769,3 +2769,19 @@ test('desktop UI: syncStreamScrollClip clips offscreen/straddling #live-stream n
   assert.equal(scrollReg.opts?.passive, true);
 });
 
+test('desktop UI: fmtPaneUrl compacts long split-pane URLs while preserving full title tooltip', () => {
+  const { ui, getEl } = loadDesktopUi({ search: '?demo=split' });
+  assert.equal(ui.fmtPaneUrl('http://127.0.0.1:64612/'), '127.0.0.1:64612');
+  const shortHostPath = ui.fmtPaneUrl('https://github.com/maliquem/Agy-gemini-orchestrator');
+  assert.ok(shortHostPath.length <= 18, `expected <= 18 chars, got ${shortHostPath.length}: ${shortHostPath}`);
+  assert.ok(shortHostPath.startsWith('github.com/…'));
+  const colabShort = ui.fmtPaneUrl('https://colab.research.google.com/drive/1AbC_upscale4xNb01');
+  assert.ok(colabShort.length <= 18, `expected <= 18 chars, got ${colabShort.length}: ${colabShort}`);
+  assert.ok(colabShort.includes('…'));
+
+  ui.hydrateDemo();
+  const stageHtml = getEl('stage').innerHTML;
+  assert.match(stageHtml, /title="colab\.research\.google\.com\/drive\/1AbC_upscale4xNb01"/);
+  assert.ok(stageHtml.includes(colabShort), 'split pane header should render compacted URL');
+});
+
