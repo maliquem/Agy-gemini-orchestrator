@@ -60,6 +60,7 @@ import {
   LoopExecutor,
   buildAnaliseFixPrompt,
   buildAnalisePrompt,
+  buildFastUnifiedBuildDirectiveBlock,
   buildFixPrompt,
   buildImplementPrompt,
   buildMaxQualityDirectiveBlock,
@@ -2193,6 +2194,16 @@ test('12. Pareto 5-model frontier mapping, fallbackClassifyCycle, CLI --no-anali
     assert.equal(guide.default_wait_mode, 'detached');
     assert.ok(guide.workflow.some((step) => /DETACHED FIRE-AND-YIELD/i.test(step)));
     assert.ok(guide.workflow.some((step) => /AUTONOMOUS FULL-PLAN LOOP/i.test(step)));
+    assert.ok(
+      guide.workflow.some((step) => /^3\.\s+/i.test(step) && /unified-build cycles\/phases/i.test(step)),
+      'orchestrator_guide workflow step 3 must mandate unified-build batching for multi-change tasks',
+    );
+    assert.ok(guide.fast_unified_build_policy, 'orchestrator_guide must expose fast_unified_build_policy');
+    assert.match(guide.fast_unified_build_policy, /CARGO_TARGET_DIR/);
+    assert.match(guide.fast_unified_build_policy, /%TEMP%\\<repo>_cargo_target/);
+    assert.match(guide.fast_unified_build_policy, /fast-release/i);
+    assert.match(guide.fast_unified_build_policy, /lto\s*=\s*false/i);
+    assert.match(guide.fast_unified_build_policy, /unified build/i);
     assert.ok(guide.user_response_style_policy, 'orchestrator_guide must expose user_response_style_policy');
     assert.match(guide.user_response_style_policy, /Two-layer communication contract/i);
     assert.match(guide.user_response_style_policy, /what was done.*what was fixed.*what was NOT done/i);
@@ -5706,6 +5717,27 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
   assert.match(maxQualityBlock, /^[\r\n]+Max-Quality & Optimization Contract \(Anti-MVP — implicit default\):/);
   assert.match(maxQualityBlock, /SOTA/);
   assert.match(maxQualityBlock, /slow polling over events/);
+
+  const fastBuildBlock = buildFastUnifiedBuildDirectiveBlock();
+  assert.match(fastBuildBlock, /^[\r\n]+Fast & Unified Build Discipline/);
+  assert.match(fastBuildBlock, /NEVER wipe precompiled dependency caches \(`deps`\)/);
+  assert.match(fastBuildBlock, /CARGO_TARGET_DIR.*%TEMP%\\<repo>_cargo_target/);
+  assert.match(fastBuildBlock, /\[profile\.dev\.package\."\*"] debug = false/);
+  assert.match(fastBuildBlock, /fast-release.*lto = false/);
+  assert.match(fastBuildBlock, /1 unified build & test pass/);
+  assert.match(fastBuildBlock, /1 final unified verification build/);
+
+  for (const vp of ['recomp_gfx', 'game_l10n', 'desktop_ui', 'headless_core']) {
+    const vpImpl = buildImplementPrompt({ ...baseCycle, verificationProfile: vp }, { autoAnalise: false });
+    const vpFix = buildFixPrompt(
+      { ...baseCycle, verificationProfile: vp },
+      { verdict: 'changes_requested', summary: 'Fix', feedback: 'Check build' },
+      false,
+      { autoAnalise: false },
+    );
+    assert.match(vpImpl, /Fast & Unified Build Discipline/, `buildImplementPrompt (${vp}) must inject Fast & Unified Build Discipline`);
+    assert.match(vpFix, /Fast & Unified Build Discipline/, `buildFixPrompt (${vp}) must inject Fast & Unified Build Discipline`);
+  }
 
   const l10nPrompt = buildImplementPrompt(
     { ...baseCycle, executorModel: 'claude-opus-5-5-high', verificationProfile: 'game_l10n' },

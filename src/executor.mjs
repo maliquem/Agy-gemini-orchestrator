@@ -259,6 +259,17 @@ export function buildMaxQualityDirectiveBlock({ mode = 'gold' } = {}) {
   );
 }
 
+/**
+ * Compact implicit Fast & Unified Build Discipline directive injected into implementation and fix prompts.
+ */
+export function buildFastUnifiedBuildDirectiveBlock() {
+  return (
+    `\n\nFast & Unified Build Discipline (mandatory across all code/build tasks):\n` +
+    `- Warm Cache & Fast Test Builds: NEVER wipe precompiled dependency caches (\`deps\`) between rounds; if a clean working tree is required, point \`CARGO_TARGET_DIR\` (or external build dir) to \`%TEMP%\\<repo>_cargo_target\`. For Rust/C++, disable external crate debug symbols (\`[profile.dev.package."*"] debug = false\`, \`[profile.dev] debug = "line-tables-only"\`), use \`lld-link\` with multi-core jobs (\`-j 6..8\`), skip unchanged nested \`build.rs\` sub-crates via source-hash stamps, and use a \`fast-release\` profile (\`lto = false\`, \`codegen-units = 32\`, \`incremental = true\`) for intermediate/test builds — reserving full \`lto = "fat"/"thin"\` + \`codegen-units = 1\` strictly for final release packaging.\n` +
+    `- Unified Multi-Change Build Loop (N edits -> 1 build -> test -> fix -> 1 build): When executing >=2 changes, bugfixes, or features in the same repository, NEVER run a separate full build per item. Apply all independent edits first, run 1 unified build & test pass, fix all test + \`/analise\` findings together in 1 unified pass, and run 1 final unified verification build.`
+  );
+}
+
 export function buildVerificationLoopBlock(cycle = {}, { enableVisualQaLoop = true } = {}) {
   const requested = String(cycle?.requestedVerificationProfile || 'auto').trim().toLowerCase();
   const forceHeadless = enableVisualQaLoop === false && (!requested || requested === 'auto');
@@ -1299,6 +1310,7 @@ export function buildImplementPrompt(
   const tail =
     buildModelDirectiveBlock(effectiveModel, cycle) +
     buildMaxQualityDirectiveBlock({ mode: effectiveGoldMode }) +
+    buildFastUnifiedBuildDirectiveBlock() +
     buildVerificationLoopBlock(cycle, { enableVisualQaLoop }) +
     (autoAnalise ? buildInSessionAnaliseBlock({ goldMode: effectiveGoldMode }) : '');
   const prefix =
@@ -1381,6 +1393,7 @@ export function buildFixPrompt(
   const tail =
     buildModelDirectiveBlock(effectiveModel, cycle) +
     buildMaxQualityDirectiveBlock({ mode: effectiveGoldMode }) +
+    buildFastUnifiedBuildDirectiveBlock() +
     buildVerificationLoopBlock(cycle, { enableVisualQaLoop }) +
     (autoAnalise ? buildInSessionAnaliseBlock({ goldMode: effectiveGoldMode }) : '');
   const header = isResume
