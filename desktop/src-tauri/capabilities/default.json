@@ -7,6 +7,8 @@
   "webviews": ["main", "agy-*", "toolkit-*", "usage-*", "plugin-*"],
   "permissions": [
     "core:default",
-    "notification:default"
+    "notification:default",
+    "allow-shell-commands",
+    "allow-child-hotkey-event"
   ]
 }

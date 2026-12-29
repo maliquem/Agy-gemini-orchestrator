@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-colab-dom-event"
+description = "Allows Google Colab child WebViews to emit DOM bridge events to Rust."
+commands.allow = ["colab_dom_event"]

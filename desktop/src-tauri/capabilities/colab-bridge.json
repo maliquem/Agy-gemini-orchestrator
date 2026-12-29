@@ -11,6 +11,8 @@
     ]
   },
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-colab-dom-event",
+    "allow-child-hotkey-event"
   ]
 }

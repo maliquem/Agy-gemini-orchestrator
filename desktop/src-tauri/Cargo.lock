@@ -20,6 +20,8 @@ dependencies = [
  "tauri-plugin-notification",
  "tokio",
  "url",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]

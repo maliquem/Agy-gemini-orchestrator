@@ -5,6 +5,7 @@ import { resolveLiveAllowedRepos } from './config.mjs';
 import { BridgeEventHub, detectDriveCandidatesAsync, handleBridgeRequest, isLoopbackRemote } from './browser_bridge.mjs';
 import { createDriveService } from './gdrive.mjs';
 import { Nb3QueueService } from './nb3_queue.mjs';
+import { PlanQueueService } from './plan_queue.mjs';
 import { OAuth2Server } from './oauth.mjs';
 import { createMcpDispatcher, SUPPORTED_PROTOCOL_VERSIONS } from './mcp.mjs';
 
@@ -80,6 +81,7 @@ export function createOrchestratorHttpServer({
   executor,
   driveService = null,
   nb3Service = null,
+  planQueueService = null,
   onDiagnostic = null,
 }) {
   const instanceId = `orch_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
@@ -135,7 +137,9 @@ export function createOrchestratorHttpServer({
   };
   let activeDriveService = null;
   let activeNb3Service = null;
+  let activePlanQueueService = null;
   let nb3Stopped = false;
+  let planQueueStopped = false;
   const bridgeEvents = new BridgeEventHub({
     maxEvents: 120,
     heartbeatMs: Math.max(25, Number(config.bridgeHeartbeatMs) || 15_000),
@@ -217,12 +221,31 @@ export function createOrchestratorHttpServer({
   if (typeof activeNb3Service?.start === 'function') {
     activeNb3Service.start();
   }
+  const publishPlanQueueEvent = (type, data) => {
+    bridgeEvents.emit(type, data);
+  };
+  activePlanQueueService =
+    planQueueService ||
+    new PlanQueueService({
+      dataDir: store.dataDir,
+      config,
+      store,
+      executor,
+      onEvent: publishPlanQueueEvent,
+    });
+  if (planQueueService && !planQueueService.onEvent) {
+    planQueueService.onEvent = publishPlanQueueEvent;
+  }
+  if (typeof activePlanQueueService?.start === 'function') {
+    activePlanQueueService.start();
+  }
   const mcp = createMcpDispatcher({
     config,
     store,
     executor,
     driveService: activeDriveService,
     nb3Service: activeNb3Service,
+    planQueueService: activePlanQueueService,
   });
   let unsubscribeStoreEvents =
     typeof store?.addEventListener === 'function'
@@ -443,6 +466,7 @@ export function createOrchestratorHttpServer({
           executor,
           driveService: activeDriveService,
           nb3Service: activeNb3Service,
+          planQueueService: activePlanQueueService,
           readBody,
           sendJson,
           bridgeEvents,
@@ -1048,6 +1072,14 @@ export function createOrchestratorHttpServer({
         // non-fatal nb3 shutdown error
       }
     }
+    if (!planQueueStopped) {
+      planQueueStopped = true;
+      try {
+        activePlanQueueService?.stop?.();
+      } catch {
+        // non-fatal planQueue shutdown error
+      }
+    }
   };
 
   const origClose = server.close.bind(server);
@@ -1081,6 +1113,7 @@ export function createOrchestratorHttpServer({
     mcp,
     driveService: activeDriveService,
     nb3Service: activeNb3Service,
+    planQueueService: activePlanQueueService,
     stopKeepalive,
     bridgeEvents,
     getMcpTelemetry,

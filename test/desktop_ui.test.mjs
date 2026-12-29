@@ -757,7 +757,7 @@ test('desktop UI: Gemini waiting_question, hibernation breakdown, wake_tab witho
 
   assert.equal(ui.dTab(ui.S.tabs[1]), 'd-acc');
   assert.equal(ui.lTab(ui.S.tabs[1]), 'Fez uma pergunta');
-  assert.equal(ui.isBgHibernatable(ui.S.tabs[1]), false, 'waiting_question tab must be protected from hibernation');
+  assert.equal(ui.isBgHibernatable(ui.S.tabs[1]), true, 'waiting_question tab is allowed to hibernate while question remains live in Central AGY');
 
   ui.rGemBtn();
   assert.equal(getEl('gem-hib').hidden, false);
@@ -996,6 +996,46 @@ test('desktop UI: Wave 2 live telemetry (thinking/MCP/generating/error/hung/mode
 
   assert.equal(ui.fmtTelSub(ui.S.tabs[0]), 'Pensando · 12s');
   assert.equal(ui.fmtTelSub(ui.S.tabs[1]), 'MCP: Agy Orchestrator · 7s');
+  assert.equal(
+    ui.fmtTelSub({
+      kind: 'gemini',
+      hibernated: false,
+      liveTelemetry: { activity: 'calling_tool', activeToolLabel: 'Tool', streamingElapsedMs: 7000 },
+    }),
+    'MCP · 7s',
+  );
+  assert.equal(
+    ui.fmtTelSub({
+      kind: 'gemini',
+      hibernated: false,
+      liveTelemetry: { activity: 'calling_tool', activeToolLabel: null, streamingElapsedMs: 7000 },
+    }),
+    'MCP · 7s',
+  );
+  assert.equal(
+    ui.fmtTelSub({
+      kind: 'gemini',
+      hibernated: false,
+      liveTelemetry: { activity: 'calling_tool', activeToolLabel: 'MCP', streamingElapsedMs: 7000 },
+    }),
+    'MCP · 7s',
+  );
+  assert.equal(
+    ui.fmtTelSub({
+      kind: 'gemini',
+      hibernated: false,
+      liveTelemetry: { activity: 'calling_tool', activeToolLabel: 'Ferramenta', streamingElapsedMs: 7000 },
+    }),
+    'MCP · 7s',
+  );
+  assert.equal(
+    ui.fmtTelSub({
+      kind: 'gemini',
+      hibernated: false,
+      liveTelemetry: { activity: 'calling_tool', activeToolLabel: 'Agy Gemini Orchestrator', streamingElapsedMs: 7000 },
+    }),
+    'MCP: Agy Gemini Orchest · 7s',
+  );
   assert.equal(ui.fmtTelSub(ui.S.tabs[2]), 'Gerando · 129 ch/s · 14s');
   assert.equal(ui.fmtTelSub(ui.S.tabs[3]), 'Limite atingido');
   assert.equal(ui.fmtTelSub(ui.S.tabs[4]), 'Stream travado · 47s');
@@ -2192,3 +2232,540 @@ test('desktop UI: cross-feature integration (promoted Gemini permission tab + Ce
   });
   assert.equal(centralBadge.hidden, true);
 });
+
+test('desktop UI: #gem-grp locks width aligned to left dock so #tab-strip never shifts horizontally', () => {
+  const stylesPath = path.resolve(__dirname, '..', 'desktop', 'ui', 'styles.css');
+  const css = fs.readFileSync(stylesPath, 'utf8');
+
+  assert.match(
+    css,
+    /\.ggrp\{[^}]*width:calc\(var\(--dock-width\) - 19px\);[^}]*min-width:301px;[^}]*max-width:501px;[^}]*flex:0 0 calc\(var\(--dock-width\) - 19px\)/,
+  );
+  assert.match(css, /\.gbtn\{[^}]*flex:1 1 0;[^}]*min-width:0;[^}]*max-width:none/);
+  assert.match(css, /\.gbtn \.tab-t\{[^}]*flex:1 1 auto;[^}]*min-width:36px;[^}]*max-width:none/);
+  assert.match(css, /\.gbtn:has\(\.gsub:not\(\[hidden\]\)\) \.tab-t\{[^}]*flex:0 1 auto;[^}]*max-width:118px/);
+  assert.match(css, /\.gsub\{[^}]*flex:1 1 auto;[^}]*min-width:0;[^}]*max-width:none/);
+  assert.match(css, /\.gadd\{[^}]*flex:0 0 26px;[^}]*width:26px/);
+});
+
+test('desktop UI Phase 2: RAM Guard 10m default, memoized zero-rewrite rAll(), and in-place #tab-strip selection', () => {
+  const { ui, getEl } = loadDesktopUi();
+  assert.equal(ui.S.rg, 10, 'default RAM Guard must be 10 min');
+
+  const rgIds = [...ui.buildCmdItems('guardiao de ram').map((it) => it.id)];
+  assert.deepEqual(rgIds, ['act:rg0', 'act:rg5', 'act:rg10', 'act:rg20']);
+
+  ui.hydrateDemo();
+  ui.U.go = true;
+  ui.rGemPop();
+
+  const trackedIds = ['tab-strip', 'gem-list', 'gp-repo-list', 'repo-dl', 'dec-slot', 'not-slot', 'usage-capsule', 'c-tgt', 'mcp-p', 'stage'];
+  const before = Object.fromEntries(trackedIds.map((id) => [id, getEl(id).innerHTMLWrites]));
+  for (const id of trackedIds) {
+    assert.ok(before[id] >= 1, `${id} should have rendered initially`);
+  }
+
+  // Steady-state rAll() calls must do ZERO innerHTML writes across all memoized containers
+  ui.patch({ tabs: [...ui.S.tabs] });
+  ui.rTop();
+  ui.rGemPop();
+  ui.rDecs();
+  ui.rNotices();
+  ui.rCap();
+  ui.rComp();
+  ui.rStage();
+  for (const id of trackedIds) {
+    assert.equal(getEl(id).innerHTMLWrites, before[id], `Steady-state re-render must not rewrite #${id} innerHTML`);
+  }
+
+  // Wire mock child .tab nodes on #tab-strip to verify in-place selection switching with 0 innerHTML writes
+  const strip = getEl('tab-strip');
+  const topTabs = ui.tTabs();
+  assert.ok(topTabs.length >= 2);
+  const mockTabNodes = topTabs.map((t) => {
+    const selBtn = createMockElement('');
+    selBtn.dataset = { a: 'sw', l: t.label };
+    selBtn.setAttribute('aria-selected', String(t.label === ui.S.act));
+    const tabNode = createMockElement('');
+    tabNode.dataset = { l: t.label };
+    if (t.label === ui.S.act) tabNode.classList.add('on');
+    tabNode.querySelector = (sel) => (sel === '.tab-sel' ? selBtn : null);
+    return { tabNode, selBtn, label: t.label };
+  });
+  strip.querySelectorAll = (sel) => (sel === '.tab[data-l]' ? mockTabNodes.map((x) => x.tabNode) : []);
+
+  const targetLabel = topTabs.find((t) => t.label !== ui.S.act).label;
+  const writesBeforeSwitch = strip.innerHTMLWrites;
+  ui.S.act = targetLabel;
+  ui.rTop();
+  assert.equal(strip.innerHTMLWrites, writesBeforeSwitch, 'Active tab switch must patch .on/aria-selected in-place without rewriting #tab-strip innerHTML');
+  for (const { tabNode, selBtn, label } of mockTabNodes) {
+    assert.equal(tabNode.classList.contains('on'), label === targetLabel);
+    assert.equal(selBtn.getAttribute('aria-selected'), String(label === targetLabel));
+  }
+});
+
+test('desktop UI Phase 2: O(1) agy:tab-telemetry updates #gem-btn and open #gem-list row without rAll() or #tab-strip rewrites', async () => {
+  const listeners = new Map();
+  const { ui, getEl } = loadDesktopUi({
+    invokeImpl: async () => ({ ok: true }),
+    listenImpl: async (ev, fn) => {
+      listeners.set(ev, fn);
+      return () => {};
+    },
+  });
+
+  await ui.bindTauri();
+  assert.ok(listeners.has('agy:tab-telemetry'), 'bindTauri must subscribe to agy:tab-telemetry');
+
+  ui.patch({
+    activeTabLabel: 'gemini-1',
+    tabs: [
+      { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+      {
+        label: 'gemini-1',
+        kind: 'gemini',
+        title: 'Carbon Loop',
+        status: 'streaming',
+        hibernated: false,
+        liveTelemetry: { activity: 'thinking', streamingElapsedMs: 3000, detectedModel: 'Gemini 2.5 Pro' },
+      },
+    ],
+  });
+
+  ui.U.go = true;
+  ui.rGemPop();
+
+  const rowDot = createMockElement('');
+  const rowTel = createMockElement('');
+  const mockRow = createMockElement('');
+  mockRow.querySelector = (sel) => (sel === '.dot' ? rowDot : sel === '.tel-tag' ? rowTel : null);
+  getEl('gem-list').querySelector = (sel) => (sel.includes('gemini-1') ? mockRow : null);
+
+  const stripWrites = getEl('tab-strip').innerHTMLWrites;
+  const gemListWrites = getEl('gem-list').innerHTMLWrites;
+  const decWrites = getEl('dec-slot').innerHTMLWrites;
+  const notWrites = getEl('not-slot').innerHTMLWrites;
+
+  listeners.get('agy:tab-telemetry')({
+    payload: {
+      label: 'gemini-1',
+      status: 'streaming',
+      liveTelemetry: { activity: 'generating', charsPerSec: 185, streamingElapsedMs: 9000, detectedModel: 'Gemini 2.5 Pro' },
+    },
+  });
+
+  assert.equal(getEl('gem-sub').hidden, false);
+  assert.match(getEl('gem-sub').textContent, /Gerando · 185 ch\/s · 9s/);
+  assert.equal(rowTel.textContent, 'Gerando · 185 ch/s · 9s');
+  assert.equal(rowDot.className, 'dot d-info');
+  assert.equal(getEl('tab-strip').innerHTMLWrites, stripWrites, 'agy:tab-telemetry must not rewrite #tab-strip innerHTML');
+  assert.equal(getEl('gem-list').innerHTMLWrites, gemListWrites, 'agy:tab-telemetry must patch matching #gem-list row in O(1)');
+  assert.equal(getEl('dec-slot').innerHTMLWrites, decWrites, 'agy:tab-telemetry must not trigger rDecs');
+  assert.equal(getEl('not-slot').innerHTMLWrites, notWrites, 'agy:tab-telemetry must not trigger rNotices');
+});
+
+test('desktop UI Phase 2: instant pointerdown tab switch suppresses duplicate mouseup click while preserving keyboard click', async () => {
+  const switchCalls = [];
+  const docListeners = new Map();
+  const stripListeners = new Map();
+  const { ui, getEl, doc, advanceNow } = loadDesktopUi({
+    invokeImpl: async (cmd, args) => {
+      if (cmd === 'switch_tab') switchCalls.push(args.label);
+      return { ok: true };
+    },
+  });
+
+  doc.addEventListener = (ev, fn) => {
+    if (!docListeners.has(ev)) docListeners.set(ev, []);
+    docListeners.get(ev).push(fn);
+  };
+  const strip = getEl('tab-strip');
+  strip.addEventListener = (ev, fn) => {
+    if (!stripListeners.has(ev)) stripListeners.set(ev, []);
+    stripListeners.get(ev).push(fn);
+  };
+
+  ui.bindEvents();
+  ui.patch({
+    activeTabLabel: 'agy-hub',
+    tabs: [
+      { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+      { label: 'agy-rem', kind: 'agy-remote', title: 'Antigravity Remoto', status: 'idle', hibernated: false },
+    ],
+  });
+
+  const makeTabNode = (label, active) => {
+    const selBtn = createMockElement('');
+    selBtn.dataset = { a: 'sw', l: label };
+    selBtn.setAttribute('aria-selected', String(active));
+    selBtn.closest = (sel) => {
+      if (sel === '.ta') return null;
+      if (sel === '[data-a="sw"]' || sel === '[data-a],[data-x]') return selBtn;
+      if (sel === '#tab-strip') return strip;
+      return null;
+    };
+    const node = createMockElement('');
+    node.dataset = { l: label };
+    if (active) node.classList.add('on');
+    node.querySelector = (sel) => (sel === '.tab-sel' ? selBtn : null);
+    return { node, selBtn };
+  };
+
+  const t1 = makeTabNode('agy-hub', true);
+  const t2 = makeTabNode('agy-rem', false);
+  strip.querySelectorAll = (sel) => (sel === '.tab[data-l]' ? [t1.node, t2.node] : []);
+  const stripWrites = strip.innerHTMLWrites;
+
+  // 1. Left-button pointerdown immediately highlights and invokes switch_tab
+  for (const fn of stripListeners.get('pointerdown') || []) {
+    fn({ button: 0, clientX: 100, clientY: 50, target: t2.selBtn });
+  }
+  assert.equal(ui.S.act, 'agy-rem', 'pointerdown must optimistically update S.act');
+  assert.equal(t2.node.classList.contains('on'), true);
+  assert.equal(t1.node.classList.contains('on'), false);
+  assert.equal(t2.selBtn.getAttribute('aria-selected'), 'true');
+  assert.equal(strip.innerHTMLWrites, stripWrites, 'optimistic highlight must be in-place');
+
+  await Promise.resolve();
+  assert.deepEqual(switchCalls, ['agy-rem'], 'pointerdown must invoke switch_tab immediately');
+
+  // 2. Follow-up mouseup click (detail: 1) on same tab must NOT double-invoke switch_tab
+  advanceNow(40);
+  for (const fn of docListeners.get('click') || []) {
+    fn({ detail: 1, target: t2.selBtn, preventDefault() {}, stopPropagation() {} });
+  }
+  await Promise.resolve();
+  assert.deepEqual(switchCalls, ['agy-rem'], 'follow-up mouseup click must be suppressed');
+
+  // 3. Action button (.ta) inside tab must be ignored by pointerdown switcher
+  const closeBtn = createMockElement('');
+  closeBtn.dataset = { a: 'cl', l: 'agy-hub' };
+  closeBtn.closest = (sel) => (sel === '.ta' ? closeBtn : null);
+  for (const fn of stripListeners.get('pointerdown') || []) {
+    fn({ button: 0, clientX: 80, clientY: 50, target: closeBtn });
+  }
+  await Promise.resolve();
+  assert.deepEqual(switchCalls, ['agy-rem'], '.ta button must not trigger pointerdown tab switch');
+
+  // 4. Keyboard click (detail: 0) still invokes switch_tab cleanly
+  for (const fn of docListeners.get('click') || []) {
+    fn({ detail: 0, target: t1.selBtn, preventDefault() {}, stopPropagation() {} });
+  }
+  await Promise.resolve();
+  assert.deepEqual(switchCalls, ['agy-rem', 'agy-hub'], 'keyboard activation (detail===0) must continue working');
+});
+
+test('desktop UI Phase 2: set_overlay_open forwards cutoutRects, refreshes after unhide, and preserves oMod/cMod cancellation', async () => {
+  const overlayPayloads = [];
+  let holdFirst = true;
+  let resolveFirst;
+  const { ui, getEl } = loadDesktopUi({
+    invokeImpl: (cmd, args) => {
+      if (cmd === 'set_overlay_open') {
+        overlayPayloads.push({ open: args?.open, cutoutRects: args?.cutoutRects });
+        if (holdFirst) {
+          holdFirst = false;
+          return new Promise((r) => { resolveFirst = () => r({ ok: true }); });
+        }
+      }
+      return Promise.resolve({ ok: true });
+    },
+  });
+
+  // 1. Cancellation while in flight still serializes [true, false] with empty cutouts on close and keeps modal hidden
+  const hostMod = getEl('host-modal');
+  hostMod.hidden = true;
+  const pOpen = ui.oMod('host-modal');
+  await Promise.resolve();
+  await Promise.resolve();
+  const pClose = ui.cMod();
+  assert.equal(overlayPayloads.length, 1);
+  assert.equal(overlayPayloads[0].open, true);
+  assert.equal(overlayPayloads[0].cutoutRects.length, 1);
+  assert.ok(overlayPayloads[0].cutoutRects[0].width > 0 && overlayPayloads[0].cutoutRects[0].height > 0);
+  resolveFirst();
+  await Promise.all([pOpen, pClose]);
+  assert.equal(overlayPayloads.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(overlayPayloads[1])), { open: false, cutoutRects: [] });
+  assert.equal(hostMod.hidden, true);
+
+  // 2. Opening a modal with a live .md card that measures differently after unhide refreshes cutoutRects
+  overlayPayloads.length = 0;
+  const liveCard = createMockElement('');
+  liveCard.getBoundingClientRect = () => ({ left: 360, top: 120, width: 612, height: 500 });
+  hostMod.querySelector = (sel) => (sel === '.md' ? liveCard : null);
+  await ui.oMod('host-modal');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(hostMod.hidden, false);
+  assert.equal(overlayPayloads.length, 2, 'must refresh cutoutRects when live rect differs from pre-open fallback');
+  assert.deepEqual(JSON.parse(JSON.stringify(overlayPayloads[1])), {
+    open: true,
+    cutoutRects: [{ x: 360, y: 120, width: 612, height: 500 }],
+  });
+
+  await ui.cMod();
+  assert.deepEqual(JSON.parse(JSON.stringify(overlayPayloads[overlayPayloads.length - 1])), { open: false, cutoutRects: [] });
+});
+
+test('desktop UI Phase 2 /analise regressions: hibernated question stays live, async coalescer dedupes chimes & telemetry, key sync, pointerdown rollback, negative clamp', async () => {
+  // 1. Hibernating a waiting_question tab preserves live question across #dec-slot, #d-cnt, #alert-banner, #gem-q, #gem-list
+  {
+    const { ui, getEl } = loadDesktopUi();
+    ui.patch({
+      activeTabLabel: 'agy-hub',
+      tabs: [
+        { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+        {
+          label: 'g-q-hib',
+          kind: 'gemini',
+          title: 'std::sync::Mutex Chat',
+          boundRepo: 'psxrecomp',
+          status: 'hibernated',
+          hibernated: true,
+          pendingQuestion: {
+            kind: 'clarification',
+            questionText: 'Posso continuar com 10 min de RAM Guard?',
+            confidence: 'high',
+            turnHash: 'q-hib-1',
+          },
+        },
+      ],
+    });
+    ui.U.go = true;
+    ui.rGemPop();
+    assert.equal(getEl('d-cnt').textContent, '1');
+    assert.match(getEl('dec-slot').innerHTML, /Posso continuar com 10 min de RAM Guard\?/);
+    assert.equal(getEl('alert-banner').hidden, false);
+    assert.match(getEl('alert-banner').innerHTML, /Posso continuar com 10 min de RAM Guard\?/);
+    assert.equal(getEl('gem-q').hidden, false);
+    assert.equal(getEl('gem-q').textContent, '1?');
+    assert.match(getEl('gem-list').innerHTML, /Pergunta/);
+    assert.match(getEl('gem-list').innerHTML, /Hibernada/);
+
+    // Negative overhang clampCutoutRect trims far edge properly
+    const clamped = ui.clampCutoutRect({ x: -20, y: -10, width: 100, height: 60 }, 1366, 768);
+    assert.deepEqual(JSON.parse(JSON.stringify(clamped)), { x: 0, y: 0, width: 80, height: 50 });
+
+    // hydrateDemo defaults S.rg to 10; fmtTelSub trims trailing space after slice(0,18)
+    ui.hydrateDemo();
+    assert.equal(ui.S.rg, 10);
+    const sub = ui.fmtTelSub({
+      hibernated: false,
+      liveTelemetry: { activity: 'calling_tool', activeToolLabel: '12345678901234567 extra', streamingElapsedMs: 4000 },
+    });
+    assert.equal(sub, 'MCP: 12345678901234567 · 4s');
+  }
+
+  // 2. Async coalescer flushes pending tabs-updated before notice (no double chime) & before tab-telemetry (no stale clobber)
+  {
+    const listeners = new Map();
+    const { ui } = loadDesktopUi({
+      invokeImpl: async () => ({ ok: true }),
+      listenImpl: async (ev, fn) => {
+        listeners.set(ev, fn);
+        return () => {};
+      },
+    });
+    await ui.bindTauri();
+    ui.U.hydrated = true;
+    ui.U.forceAsyncCoalesce = true;
+
+    listeners.get('agy:tabs-updated')({
+      payload: {
+        activeTabLabel: 'agy-hub',
+        tabs: [
+          { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+          {
+            label: 'g-live',
+            kind: 'gemini',
+            title: 'Live Chat',
+            status: 'waiting_permission',
+            hibernated: false,
+            liveTelemetry: { activity: 'thinking', streamingElapsedMs: 1000, detectedModel: '2.5 Pro' },
+            pendingPermission: {
+              kind: 'permission_request',
+              promptText: 'Allow MCP?',
+              actionButtons: ['Allow'],
+              source: 'dialog',
+              permissionHash: 'p_coalesce_1',
+            },
+          },
+        ],
+      },
+    });
+    listeners.get('agy:notice')({
+      payload: {
+        id: 'n_coalesce_1',
+        ts: Date.now(),
+        category: 'decision',
+        severity: 'warn',
+        alertKind: 'permission_request',
+        title: 'Permissão necessária',
+        detail: 'Allow MCP?',
+        tabLabel: 'g-live',
+        resolved: false,
+      },
+    });
+    assert.equal(ui.U.chimeCount, 1, 'tabs-updated + notice in same frame must chime exactly once');
+
+    listeners.get('agy:tabs-updated')({
+      payload: {
+        tabs: [
+          ui.S.tabs[0],
+          { ...ui.S.tabs[1], status: 'streaming', pendingPermission: null, liveTelemetry: { activity: 'thinking', streamingElapsedMs: 2000 } },
+        ],
+      },
+    });
+    listeners.get('agy:tab-telemetry')({
+      payload: {
+        label: 'g-live',
+        status: 'streaming',
+        liveTelemetry: { activity: 'generating', charsPerSec: 220, streamingElapsedMs: 5000 },
+      },
+    });
+    ui.flushPendingPatch();
+    assert.equal(ui.S.tabs[1].liveTelemetry.charsPerSec, 220, 'tab-telemetry must not be clobbered by queued tabs-updated');
+  }
+
+  // 3. Pinned tab with :: in title keeps O(1) selection fast-path, and failed pointerdown switch rolls back S.act
+  {
+    const stripListeners = new Map();
+    const { ui, getEl } = loadDesktopUi({
+      invokeImpl: async (cmd) => (cmd === 'switch_tab' ? { ok: false, error: 'Tab dead' } : { ok: true }),
+    });
+    const strip = getEl('tab-strip');
+    strip.addEventListener = (ev, fn) => {
+      if (!stripListeners.has(ev)) stripListeners.set(ev, []);
+      stripListeners.get(ev).push(fn);
+    };
+    ui.bindEvents();
+    ui.patch({
+      activeTabLabel: 'agy-hub',
+      tabs: [
+        { label: 'agy-hub', kind: 'agy-hub', title: 'Antigravity Hub', status: 'idle', hibernated: false },
+        { label: 'g-cpp', kind: 'gemini', title: 'std::sync::Mutex', pinnedAsTab: true, status: 'idle', hibernated: false },
+      ],
+    });
+    const makeNode = (label, active) => {
+      const btn = createMockElement('');
+      btn.dataset = { a: 'sw', l: label };
+      btn.closest = (s) => (s === '.ta' ? null : s === '[data-a="sw"]' ? btn : null);
+      const n = createMockElement('');
+      n.dataset = { l: label };
+      if (active) n.classList.add('on');
+      n.querySelector = (s) => (s === '.tab-sel' ? btn : null);
+      return { n, btn };
+    };
+    const a = makeNode('agy-hub', true);
+    const b = makeNode('g-cpp', false);
+    strip.querySelectorAll = (s) => (s === '.tab[data-l]' ? [a.n, b.n] : []);
+
+    for (const fn of stripListeners.get('pointerdown') || []) {
+      fn({ button: 0, clientX: 50, clientY: 50, target: b.btn });
+    }
+    assert.equal(ui.S.act, 'g-cpp');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ui.S.act, 'agy-hub', 'failed switch_tab must roll back optimistic S.act');
+    assert.equal(a.n.classList.contains('on'), true);
+    assert.equal(b.n.classList.contains('on'), false);
+  }
+});
+
+test('desktop UI: syncStreamScrollClip clips offscreen/straddling #live-stream nodes and clears on scroll back', () => {
+  const streamListeners = [];
+  const { ui, getEl } = loadDesktopUi();
+
+  // 1. Default 0x0 / missing rect must be a safe no-op
+  const stream = getEl('live-stream');
+  stream.getBoundingClientRect = () => ({ top: 0, bottom: 0, width: 0, height: 0 });
+  const dummyCard = createMockElement('');
+  dummyCard.classList.add('dcard');
+  stream.querySelectorAll = (sel) => (sel.includes('.dcard') ? [dummyCard] : []);
+  ui.syncStreamScrollClip();
+  assert.equal(dummyCard.classList.contains('sc-hide'), false);
+
+  // 2. Real scrollport clipping: top-straddling, bottom-straddling, and fully below + read-before-write batching
+  let writes = 0;
+  let readsAfterWrite = 0;
+  const makeNode = (cls, rect, kids = []) => {
+    const n = createMockElement('');
+    cls.split(/\s+/).filter(Boolean).forEach((c) => n.classList.add(c));
+    const origAdd = n.classList.add;
+    const origRem = n.classList.remove;
+    n.classList.add = (...cs) => { writes += 1; return origAdd(...cs); };
+    n.classList.remove = (...cs) => { writes += 1; return origRem(...cs); };
+    n.getBoundingClientRect = () => {
+      if (writes > 0) readsAfterWrite += 1;
+      return rect;
+    };
+    n.querySelectorAll = () => kids;
+    n.contains = (other) => kids.includes(other);
+    return n;
+  };
+  const childAbove = makeNode('sub', { top: 80, bottom: 96, width: 60, height: 16 });
+  const childTopStraddle = makeNode('ntitle', { top: 94, bottom: 112, width: 200, height: 18 });
+  const childInView = makeNode('dq', { top: 150, bottom: 170, width: 200, height: 20 });
+  const childStraddle = makeNode('btn', { top: 390, bottom: 416, width: 80, height: 26 });
+  const childBelow = makeNode('sub', { top: 418, bottom: 434, width: 90, height: 16 });
+
+  const cardAbove = makeNode('dcard', { top: 10, bottom: 98, width: 350, height: 88 });
+  const cardTopStraddle = makeNode('nrow', { top: 75, bottom: 145, width: 350, height: 70 }, [
+    childAbove,
+    childTopStraddle,
+  ]);
+  const cardBottomStraddle = makeNode('crow', { top: 320, bottom: 440, width: 350, height: 120 }, [
+    childInView,
+    childStraddle,
+    childBelow,
+  ]);
+  const cardBelow = makeNode('empty', { top: 444, bottom: 520, width: 350, height: 76 });
+  const tagged = [cardAbove, cardTopStraddle, cardBottomStraddle, cardBelow, childAbove, childTopStraddle, childInView, childStraddle, childBelow];
+
+  stream.getBoundingClientRect = () => ({ top: 100, bottom: 400, width: 360, height: 300 });
+  stream.querySelectorAll = (sel) => {
+    if (sel === '.sc-hide,.sc-pe') return tagged.filter((el) => el.classList.contains('sc-hide') || el.classList.contains('sc-pe'));
+    if (sel.includes('.dcard')) return [cardAbove, cardTopStraddle, cardBottomStraddle, cardBelow];
+    return [];
+  };
+  stream.contains = (other) => tagged.includes(other);
+
+  ui.syncStreamScrollClip();
+  assert.equal(readsAfterWrite, 0, 'all getBoundingClientRect reads must finish before any classList writes');
+  assert.ok(writes > 0);
+  assert.equal(cardAbove.classList.contains('sc-hide'), true, 'card fully above scrollport should get .sc-hide');
+  assert.equal(cardTopStraddle.classList.contains('sc-hide'), false, 'top-straddling card must stay visible');
+  assert.equal(childAbove.classList.contains('sc-hide'), true, 'child above scrollport inside top-straddling card gets .sc-hide');
+  assert.equal(childTopStraddle.classList.contains('sc-pe'), true, 'top-edge-straddling child gets .sc-pe');
+  assert.equal(cardBottomStraddle.classList.contains('sc-hide'), false, 'bottom-straddling card must stay visible');
+  assert.equal(childInView.classList.contains('sc-hide'), false);
+  assert.equal(childInView.classList.contains('sc-pe'), false);
+  assert.equal(childStraddle.classList.contains('sc-pe'), true, 'bottom-edge-straddling child gets .sc-pe');
+  assert.equal(childBelow.classList.contains('sc-hide'), true, 'child below scrollport inside straddling card gets .sc-hide');
+  assert.equal(cardBelow.classList.contains('sc-hide'), true, '.empty placeholder fully below scrollport gets .sc-hide');
+
+  // Re-running with identical rects must perform 0 DOM writes
+  const writesBeforeNoop = writes;
+  ui.syncStreamScrollClip();
+  assert.equal(writes, writesBeforeNoop, 'identical geometry must produce zero classList mutations');
+
+  // 3. Scrolling back into view clears stale .sc-hide and .sc-pe classes
+  cardBelow.getBoundingClientRect = () => ({ top: 200, bottom: 280, width: 350, height: 80 });
+  childStraddle.getBoundingClientRect = () => ({ top: 290, bottom: 316, width: 80, height: 26 });
+  childBelow.getBoundingClientRect = () => ({ top: 320, bottom: 336, width: 90, height: 16 });
+  cardBottomStraddle.getBoundingClientRect = () => ({ top: 180, bottom: 340, width: 350, height: 160 });
+
+  ui.syncStreamScrollClip();
+  assert.equal(cardBelow.classList.contains('sc-hide'), false);
+  assert.equal(childStraddle.classList.contains('sc-pe'), false);
+  assert.equal(childBelow.classList.contains('sc-hide'), false);
+
+  // 4. bindEvents attaches passive scroll listener on #live-stream
+  stream.addEventListener = (ev, fn, opts) => streamListeners.push({ ev, fn, opts });
+  ui.bindEvents();
+  const scrollReg = streamListeners.find((x) => x.ev === 'scroll');
+  assert.ok(scrollReg, 'bindEvents must register scroll listener on #live-stream');
+  assert.equal(scrollReg.opts?.passive, true);
+});
+

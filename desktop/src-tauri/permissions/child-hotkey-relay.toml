@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-child-hotkey-event"
+description = "Allows child WebViews to relay global keyboard shortcuts to Rust."
+commands.allow = ["child_hotkey_event"]

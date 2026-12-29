@@ -2185,7 +2185,13 @@ test('12. Pareto 5-model frontier mapping, fallbackClassifyCycle, CLI --no-anali
     assert.ok(guide.analise_policy, 'orchestrator_guide must expose analise_policy');
     assert.match(guide.analise_policy, /Model="inherit"/);
     assert.ok(guide.autonomous_loop_policy, 'orchestrator_guide must expose autonomous_loop_policy');
-    assert.match(guide.autonomous_loop_policy, /start_cycle -> poll_cycle -> Verify -> submit_review/);
+    assert.match(guide.autonomous_loop_policy, /plan_queue/i);
+    assert.match(guide.autonomous_loop_policy, /wait_mode="detached"/i);
+    assert.ok(guide.detached_execution_policy, 'orchestrator_guide must expose detached_execution_policy');
+    assert.match(guide.detached_execution_policy, /Fire-and-Yield/i);
+    assert.match(guide.detached_execution_policy, /maxWallTimeoutSec=0/i);
+    assert.equal(guide.default_wait_mode, 'detached');
+    assert.ok(guide.workflow.some((step) => /DETACHED FIRE-AND-YIELD/i.test(step)));
     assert.ok(guide.workflow.some((step) => /AUTONOMOUS FULL-PLAN LOOP/i.test(step)));
     assert.ok(guide.user_response_style_policy, 'orchestrator_guide must expose user_response_style_policy');
     assert.match(guide.user_response_style_policy, /Two-layer communication contract/i);
@@ -2201,7 +2207,8 @@ test('12. Pareto 5-model frontier mapping, fallbackClassifyCycle, CLI --no-anali
       { id: 'c_app', title: 'Done', repoName: 'repo', status: 'approved', iteration: 1, maxIterations: 3, executorModel: 'gemini-helium-high', conversationId: 'conv_1', rounds: [] },
       false,
     );
-    assert.match(approvedPoll.next_action, /continue the Plan -> start_cycle -> poll_cycle -> submit_review loop/i);
+    assert.match(approvedPoll.next_action, /start_cycle\(wait_mode="detached"\)/i);
+    assert.match(approvedPoll.next_action, /plan_queue\(action="enqueue"/i);
     assert.match(approvedPoll.next_action, /user_response_style_policy/i);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
@@ -2886,6 +2893,7 @@ test('15. parent conversation waits for active child subagents before settledIdl
       autoCleanCompleted: true,
       autoCleanPolicy: 'immediate',
       deleteCompletedConversations: true,
+      defaultWaitMode: 'detached',
     });
 
     // _runPostSessionAnalise reads live config.json when cycle.autoAnalise is undefined
@@ -3464,7 +3472,11 @@ test('17. SSE keepalive on POST /mcp poll_cycle, 25s JSON vs 45s SSE clamping, a
     });
     clearTimeout(disconnectTimer);
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(executor.listenerCount('round_finished'), 0, 'Expected zero leaked round_finished listeners after client disconnect');
+    assert.equal(
+      executor.listenerCount('round_finished'),
+      beforeListeners,
+      'Expected zero leaked round_finished listeners after client disconnect',
+    );
     executor.activeRuns.delete(cycle.id);
   } finally {
     executor.activeRuns.clear();
@@ -5021,7 +5033,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conve
       summary: 'Fallback translation + /analise ok',
     });
     assert.equal(revOk.structuredContent.status, 'approved');
-    assert.match(revOk.structuredContent.next_action, /continue the Plan -> start_cycle -> poll_cycle -> submit_review loop/i);
+    assert.match(revOk.structuredContent.next_action, /start_cycle\(wait_mode="detached"\)/i);
     assert.match(revOk.structuredContent.next_action, /user_response_style_policy/i);
     assert.match(revOk.structuredContent.next_action, /what was done.*what was fixed.*what was not done\/fixed/i);
 

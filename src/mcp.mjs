@@ -3,7 +3,9 @@ import {
   PARETO_EXECUTOR_ALIASES,
   TRANSLATION_EXECUTOR_ALIASES,
   VALID_VERIFICATION_PROFILES,
+  VALID_WAIT_MODES,
   classifyCycleWithModelRouter,
+  normalizeWaitMode,
   resolveCycleExecutorModel,
   resolveLiveAllowedRepos,
   resolveLiveCycleDefaults,
@@ -13,6 +15,7 @@ import {
 import { isBuildQueueBlockedByOtherRepo, readBuildQueueSnapshot } from './executor.mjs';
 import { createDriveService } from './gdrive.mjs';
 import { createNb3QueueService } from './nb3_queue.mjs';
+import { createPlanQueueService } from './plan_queue.mjs';
 import { TERMINAL_STATUSES } from './store.mjs';
 import {
   addRepoBrainNote,
@@ -208,6 +211,12 @@ export const TOOLS = [
           type: 'string',
           description: 'Optional branch name for the isolated git worktree.',
         },
+        wait_mode: {
+          type: 'string',
+          enum: [...VALID_WAIT_MODES],
+          description:
+            'Execution wait mode: "detached" (default — Fire-and-Yield, returns immediately so Carbon ends the turn without poll_cycle loops and wakes via AGY Desktop / Bridge when awaiting_review) or "blocking" (classic poll_cycle guidance).',
+        },
       },
       required: ['title', 'repo', 'plan'],
     },
@@ -222,6 +231,12 @@ export const TOOLS = [
         repo: { type: 'string', description: 'Target repo name or full path from list_repos.' },
         worktree_group: { type: 'string', description: 'Optional batch group identifier (auto-generated if omitted).' },
         auto_start: { type: 'boolean', description: 'Start execution immediately for all batch cycles (default true).' },
+        wait_mode: {
+          type: 'string',
+          enum: [...VALID_WAIT_MODES],
+          description:
+            'Execution wait mode: "detached" (default — Fire-and-Yield, include all cycle_ids and end turn immediately without polling) or "blocking".',
+        },
         tasks: {
           type: 'array',
           description: 'Array of 1..8 independent task specs to execute concurrently in isolated git worktrees.',
@@ -287,8 +302,72 @@ export const TOOLS = [
           type: 'boolean',
           description: 'Automatically trigger Neon/Helium fix round when changes_requested (default true).',
         },
+        wait_mode: {
+          type: 'string',
+          enum: [...VALID_WAIT_MODES],
+          description:
+            'Wait mode for follow-up fix/phase launches: "detached" (default — Fire-and-Yield without poll_cycle loops) or "blocking".',
+        },
       },
       required: ['cycle_id', 'verdict'],
+    },
+  },
+  {
+    name: 'plan_queue',
+    description:
+      'Manages the autonomous local multi-phase Plan Queue on :4877. Enqueues 1..12 sequential phases in Turn 1 (pre-allocating all cycle_ids upfront, executing Phase 1 immediately with Phases 2..N queued), auto-approving intermediate green phases (Evidence Gate + /analise passed) locally without waking Gemini, and pausing/waking Carbon only on final phase, stop_for_review, failure, or gate gap.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['enqueue', 'status', 'list', 'pause', 'resume', 'cancel'],
+          description: 'Action to perform on the local Plan Queue.',
+        },
+        queue_id: { type: 'string', description: 'Plan Queue ID (pq_...) for status, pause, resume, or cancel.' },
+        repo: { type: 'string', description: 'Target repository name or path (required for enqueue; optional filter for list).' },
+        title: { type: 'string', description: 'Optional overall title for the multi-phase plan queue.' },
+        auto_advance: {
+          type: 'boolean',
+          description: 'Automatically approve green intermediate phases and launch the next phase locally (default true).',
+        },
+        use_worktree: {
+          type: 'boolean',
+          description: 'Execute all sequential phases incrementally on a single shared managed git worktree.',
+        },
+        worktree_group: { type: 'string', description: 'Optional worktree group name (implicitly enables use_worktree).' },
+        worktree_branch: { type: 'string', description: 'Optional branch name for the shared managed worktree.' },
+        limit: { type: 'integer', description: 'Maximum queues to return for action="list" (default 25).' },
+        phases: {
+          type: 'array',
+          description: 'Sequential phases (1..12) to execute in order for action="enqueue".',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              plan: { type: 'string' },
+              acceptance_criteria: { type: 'array', items: { type: 'string' } },
+              executor: { type: 'string' },
+              effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh'] },
+              model_reason: { type: 'string' },
+              max_iterations: { type: 'integer' },
+              carbon_notes: { type: 'string' },
+              run_analise: { type: 'boolean' },
+              verification_profile: { type: 'string', enum: [...VALID_VERIFICATION_PROFILES] },
+              visual_targets: { type: 'array', items: { type: 'string' } },
+              immutable_files: { type: 'array', items: { type: 'string' } },
+              context_files: { type: 'array', items: { type: 'string' } },
+              enforce_evidence_gate: { type: 'boolean' },
+              stop_for_review: {
+                type: 'boolean',
+                description: 'Pause the queue after this phase completes so Carbon can review before advancing.',
+              },
+            },
+            required: ['title', 'plan'],
+          },
+        },
+      },
+      required: ['action'],
     },
   },
   {
@@ -554,7 +633,7 @@ export function defaultReviewSummary(verdict) {
 }
 
 const APPROVED_CYCLE_NEXT_ACTION =
-  'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, immediately continue the Plan -> start_cycle -> poll_cycle -> submit_review loop in this turn without asking permission; yield only once the entire plan is finished, and ensure your final user-facing reply follows user_response_style_policy (humanized, natural, well-detailed, low-jargon in the user\'s language, explicitly covering what was done, what was fixed, what was not done/fixed and why, what needs another session to inspect, and all modified/created files; dense technical report only on explicit demand).';
+  'Cycle approved and complete. If the user plan or roadmap has remaining tasks/phases, dispatch the next phase via start_cycle(wait_mode="detached") (or enqueue remaining sequential phases via plan_queue(action="enqueue", ...)) and yield immediately without polling so AGY Desktop / AGY Carbon Bridge wakes you when ready; yield your final summary once the entire plan is finished, and ensure your final user-facing reply follows user_response_style_policy (humanized, natural, well-detailed, low-jargon in the user\'s language, explicitly covering what was done, what was fixed, what was not done/fixed and why, what needs another session to inspect, and all modified/created files; dense technical report only on explicit demand).';
 
 export function summarizeCycleForPoll(
   cycle,
@@ -610,6 +689,13 @@ export function summarizeCycleForPoll(
           ...(worktreeStatus || latest?.worktreeStatus
             ? { worktree_status: worktreeStatus || latest?.worktreeStatus }
             : {}),
+        }
+      : {}),
+    ...(cycle.planQueueId
+      ? {
+          plan_queue_id: cycle.planQueueId,
+          plan_queue_index: cycle.planQueueIndex ?? null,
+          plan_queue_total: cycle.planQueueTotal ?? null,
         }
       : {}),
     status: cycle.status,
@@ -672,10 +758,12 @@ export function createMcpDispatcher({
   allowDrive = false,
   driveService = null,
   nb3Service = null,
+  planQueueService = null,
 }) {
   const blockedPollStreaks = new Map(); // cycleId -> consecutive poll count
   let ownedDriveService = null;
   let ownedNb3Service = null;
+  let ownedPlanQueueService = null;
   const getDriveService = () => {
     if (driveService) return driveService;
     if (!ownedDriveService) {
@@ -696,6 +784,21 @@ export function createMcpDispatcher({
       });
     }
     return ownedNb3Service;
+  };
+  const getPlanQueueService = () => {
+    if (planQueueService) return planQueueService;
+    if (!ownedPlanQueueService) {
+      ownedPlanQueueService = createPlanQueueService({
+        dataDir: store?.dataDir,
+        config,
+        store,
+        executor,
+      });
+      if (!readOnly) {
+        ownedPlanQueueService.start();
+      }
+    }
+    return ownedPlanQueueService;
   };
 
   const updateBlockedStreak = (cycle, running, buildQueue) => {
@@ -726,17 +829,29 @@ export function createMcpDispatcher({
             status: c.status,
             iteration: `${c.iteration}/${c.maxIterations}`,
           }));
+          const recentQueues = getPlanQueueService()
+            .listQueues({ limit: 5 })
+            .map((q) => ({
+              queue_id: q.id,
+              title: q.title,
+              repo: q.repoName,
+              status: q.status,
+              progress: `${q.completedPhases}/${q.totalPhases}`,
+              active_cycle_id: q.activeCycleId,
+            }));
           return okJson({
             workflow: [
               '1. Inspect the codebase using repo_brain (cached stack/entrypoints/build-test commands/learned pitfalls), list_files, read_file, search_code, and git_diff.',
               '2. Leave executor="auto" (recommended — delegates directly to agy-toolkit model-router) or pick from the 5 engineering Pareto tiers: helium-medium (Helium Mid + agy-vision QA), hydrogen-high (Hydrogen High main coding workhorse), helium-xhigh (Helium XHigh architecture/inserir-iso/watcher), neon-high (Neon High /desempenho/MVCC-WAL/root-cause/1st retry), or neon-xhigh (Neon XHigh surgical ceiling + 2nd retry). Literary translation / gametrans cycles use helium-high (~88% general scenes), neon-high (key scenes/poetry/puns/Step 4), carbon-high (Bible/Glossary), or explicit Claude opt-in opus-high / sonnet-high.',
-              '3. Formulate a crisp implementation plan and call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason).',
-              '4. Call poll_cycle(cycle_id, wait_seconds=20) repeatedly until running=false and status="awaiting_review" (when auto_analise is enabled, the single worker session runs a clean-context /analise subagent via Model="inherit" — protected against Carbon inheritance by model-router — and fixes findings in-session without spawning extra sessions).',
-              '5. Review the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
-              '6. If verdict="changes_requested", auto_fix dispatches the next round; keep polling with poll_cycle until approved or max_iterations reached.',
-              '7. AUTONOMOUS FULL-PLAN LOOP: Execute the user’s entire multi-task plan or roadmap end-to-end in a continuous Plan -> start_cycle -> poll_cycle -> Verify -> submit_review loop without stopping between tasks to ask permission to continue. Yield to the user ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
+              '3. Formulate a crisp implementation plan: for multi-phase plans/roadmaps (2..12 sequential phases), prefer plan_queue(action="enqueue", repo, title, phases=[...]) in Turn 1 so the local :4877 daemon executes and gates all phases autonomously; for single tasks, call start_cycle(title, repo, plan, acceptance_criteria, executor, model_reason, wait_mode="detached").',
+              '4. DETACHED FIRE-AND-YIELD: After start_cycle, start_cycles_batch, or plan_queue(action="enqueue"), do NOT loop on poll_cycle in the same turn. Include all returned cycle_ids in your reply and end your turn immediately — Antigravity executes asynchronously with no wall-clock limit and AGY Desktop / AGY Carbon Bridge wakes you in a fresh turn once status reaches "awaiting_review" (or call poll_cycle with wait_seconds=0 only for an instant non-blocking snapshot).',
+              '5. When woken for review, inspect the executor summary, latest_round.analise report, and git diff carefully, then call submit_review(cycle_id, verdict="approved"|"changes_requested", summary, feedback).',
+              '6. If verdict="changes_requested", auto_fix dispatches the fix round in detached mode; include cycle_id and end your turn immediately so Bridge/Desktop wakes you when the fix completes.',
+              '7. AUTONOMOUS FULL-PLAN LOOP (DETACHED & LOCAL QUEUE): Prefer plan_queue(action="enqueue", ...) so intermediate green phases (Evidence Gate + /analise passed) auto-approve and advance locally on :4877 with zero Gemini turn overhead, waking Carbon only on final review, stop_for_review, failure, or gate gap. When advancing manually after approval, dispatch the next phase via start_cycle(wait_mode="detached") and yield immediately without polling.',
               '8. HUMANIZED FINAL USER REPORT: When reporting back to the user (in the user\'s language), write in a humanized, accessible, well-detailed tone without heavy technical jargon, explicitly covering: what was done, what was fixed, what was not done/fixed, what needs another session to inspect, and all modified/created files (provide a dense technical report only if requested on demand).',
             ],
+            detached_execution_policy:
+              'Decoupled Fire-and-Yield Planning & Unbounded Antigravity Execution: Carbon stays strictly in Planning & Final Audit mode with zero poll_cycle busy-wait loops inside Gemini turns. Default wait_mode is "detached" (override with wait_mode="blocking" only when explicitly required). Antigravity sessions run with no wall-clock limit (maxWallTimeoutSec=0) and no inactivity kill while RUN_STATE_RUNNING (idleTimeoutSec=0), guarded by multi-signal liveness (transcript.jsonl + transcript_full.jsonl + child subagents + fila-build + Colab watch + NB3 queue) and non-destructive stall notices (stallWarnSec=900s). For multi-phase roadmaps (2..12 sequential phases), enqueue all phases upfront via plan_queue(action="enqueue", ...) so the local :4877 daemon auto-advances green phases without burning Gemini turns and wakes Carbon only on final review or blockers.',
             analise_policy:
               'Single worker session policy: when auto_analise is enabled (default true), the worker session invokes ONE clean-context research subagent via invoke_subagent(TypeName="research", Model="inherit", Role="Clean Code Reviewer") — while agy-toolkit model-router automatically routes any Carbon/Orchestrator parent /analise to Helium XHigh / Neon High / Neon XHigh so Carbon quota is never burned reading diffs, and fallback ANALISE_MODEL uses Neon High (gemini-4-neon-high) — enforcing the Craft, SOTA & Optimization Bar ("Would the user have to ask to redo this?", rejecting low-craft shortcut:/ponytail: excuses without proven limits), fixing all confirmed findings inside that same session (single anti-loop pass), and re-running tests synchronously (1 CreateConversation per round).',
             outbound_prompt_language_policy:
@@ -752,7 +867,7 @@ export function createMcpDispatcher({
             repo_brain_policy:
               'Incremental Repo Brain (repo_brain tool): caches per-repo stack, toolchain, modules/crates, entrypoints, canonical build/test commands, and learned quality_bar/pitfalls/invariants (quality_bar shares priority rank 2 with invariant and is automatically harvested from anti-shortcut/quality lessons in changes_requested reviews and /analise fixes), injected at Turn 0 into start_cycle prompts.',
             autonomous_loop_policy:
-              'Continuous Plan -> Execute -> Verify loop: Carbon must execute the user’s entire multi-task plan or roadmap end-to-end in the same turn (start_cycle -> poll_cycle -> Verify -> submit_review -> next task) without stopping after each approved task to ask permission to continue. Yield ONLY when 100% of the plan is complete, when blocked by another repo on the build queue (queue_blocked_consecutive_polls >= 3), or on a genuine external decision blocker.',
+              'Decoupled Fire-and-Yield & Local Plan Queue autonomous execution: for multi-phase roadmaps (2..12 sequential phases), enqueue all phases upfront in Turn 1 via plan_queue(action="enqueue", ...) so the local :4877 daemon executes, verifies, auto-approves green intermediate phases, and advances sequentially without burning Gemini turns, waking Carbon only on final review, stop_for_review, failure, or gate gap. For single tasks or manual next-phase dispatch after submit_review(verdict="approved"), call start_cycle(wait_mode="detached"), include cycle_id in your reply, and end the turn immediately without polling.',
             model_selection_policy: {
               auto:
                 'Model Router (default) — automatically classifies the cycle title + plan using agy-toolkit/model-router empirical rules (AGY-EVAL-2026 + CJK-BENCH-12).',
@@ -794,8 +909,10 @@ export function createMcpDispatcher({
             gold_quality_mode_default: liveDefaults.goldQualityMode,
             auto_clean_policy_default: liveDefaults.autoCleanPolicy,
             max_iterations_default: liveDefaults.maxIterations,
+            default_wait_mode: liveDefaults.defaultWaitMode,
             allowed_repos: repos,
             recent_cycles: recent,
+            recent_plan_queues: recentQueues,
           });
         }
 
@@ -941,6 +1058,13 @@ export function createMcpDispatcher({
             launch = executor.startImplementation(cycle.id);
           }
 
+          const waitMode = normalizeWaitMode(args.wait_mode || liveDefaults.defaultWaitMode, 'detached');
+          const startNextAction = !launch.started
+            ? 'Cycle saved as planned.'
+            : waitMode === 'detached'
+              ? `DETACHED FIRE-AND-YIELD MODE: Antigravity is executing cycle ${cycle.id} asynchronously with no wall-clock limit. Do NOT loop on poll_cycle in this turn — include cycle_id ${cycle.id} in your reply to the user and end your turn immediately; AGY Desktop / AGY Carbon Bridge will wake you in a fresh turn once status reaches "awaiting_review" (or call poll_cycle with wait_seconds=0 only for an instant non-blocking snapshot).`
+              : 'Call poll_cycle(cycle_id, wait_seconds=90) to track Neon/Helium execution.';
+
           return okJson({
             cycle_id: cycle.id,
             status: store.getCycle(cycle.id).status,
@@ -950,6 +1074,7 @@ export function createMcpDispatcher({
             enforce_evidence_gate: enforceEvidenceGate,
             auto_analise: autoAnalise,
             max_iterations: maxIterations,
+            wait_mode: waitMode,
             ...(wtInfo
               ? {
                   worktree_path: wtInfo.worktreePath,
@@ -958,9 +1083,7 @@ export function createMcpDispatcher({
                 }
               : {}),
             started: launch.started,
-            next_action: launch.started
-              ? 'Call poll_cycle(cycle_id, wait_seconds=90) to track Neon/Helium execution.'
-              : 'Cycle saved as planned.',
+            next_action: startNextAction,
           });
         }
 
@@ -1117,15 +1240,23 @@ export function createMcpDispatcher({
             };
           });
 
+          const waitMode = normalizeWaitMode(args.wait_mode || liveDefaults.defaultWaitMode, 'detached');
+          const batchCycleIds = results.map((r) => r.cycle_id);
+          const batchNextAction = !autoStart
+            ? 'All worktree cycles created as planned.'
+            : waitMode === 'detached'
+              ? `DETACHED FIRE-AND-YIELD MODE: All ${results.length} worktree cycles (${batchCycleIds.join(', ')}) are executing asynchronously with no wall-clock limit. Do NOT loop on poll_cycle in this turn — include all launched cycle_ids in your reply to the user and end your turn immediately; AGY Desktop / AGY Carbon Bridge will wake you in a fresh turn as cycles reach "awaiting_review" (or call poll_cycle with wait_seconds=0 only for an instant non-blocking snapshot).`
+              : 'All worktree cycles launched in parallel. Call poll_cycle(cycle_id, wait_seconds=90) to monitor completion and inspect worktree_status before merging.';
+
           return okJson({
             ok: true,
             worktree_group: results[0]?.worktree_group || groupId,
             repo: path.basename(baseRepo),
             count: results.length,
+            wait_mode: waitMode,
+            cycle_ids: batchCycleIds,
             cycles: results,
-            next_action: autoStart
-              ? 'All worktree cycles launched in parallel. Call poll_cycle(cycle_id, wait_seconds=90) to monitor completion and inspect worktree_status before merging.'
-              : 'All worktree cycles created as planned.',
+            next_action: batchNextAction,
           });
         }
 
@@ -1243,6 +1374,12 @@ export function createMcpDispatcher({
             fixLaunch = executor.startFix(cycleId, latest.review);
           }
 
+          const liveDefaults = resolveLiveCycleDefaults(config);
+          const waitMode = normalizeWaitMode(args.wait_mode || liveDefaults.defaultWaitMode, 'detached');
+          const queueResult = getPlanQueueService().onCycleReviewed(cycleId, normVerdict, {
+            fixStarted: Boolean(fixLaunch?.started),
+          });
+
           const finalCycle = { ...store.getCycle(cycleId) };
           if (finalCycle.status === 'approved') {
             try {
@@ -1251,20 +1388,104 @@ export function createMcpDispatcher({
               // best-effort auto-clean
             }
           }
+
+          let reviewNextAction;
+          if (fixLaunch?.started) {
+            reviewNextAction =
+              waitMode === 'detached'
+                ? `DETACHED FIRE-AND-YIELD MODE: Fix round dispatched for cycle ${cycleId}. Do NOT loop on poll_cycle in this turn — include cycle_id ${cycleId} in your reply to the user and end your turn immediately; AGY Desktop / AGY Carbon Bridge will wake you in a fresh turn once the fix round reaches "awaiting_review".`
+                : 'Fix round dispatched to Neon/Helium. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.';
+          } else if (queueResult?.advanced && queueResult?.nextCycleId) {
+            reviewNextAction =
+              waitMode === 'detached'
+                ? `DETACHED FIRE-AND-YIELD MODE: Plan Queue ${queueResult.queueId} advanced to Phase ${queueResult.nextPhaseIndex + 1}/${queueResult.totalPhases} (cycle_id ${queueResult.nextCycleId}). Do NOT loop on poll_cycle in this turn — include cycle_id ${queueResult.nextCycleId} in your reply to the user and end your turn immediately; AGY Desktop / AGY Carbon Bridge will wake you once the queue completes or needs review.`
+                : `Plan Queue ${queueResult.queueId} advanced to Phase ${queueResult.nextPhaseIndex + 1}/${queueResult.totalPhases} (${queueResult.nextCycleId}). Call poll_cycle(cycle_id="${queueResult.nextCycleId}", wait_seconds=90) to monitor it.`;
+          } else if (queueResult?.error) {
+            reviewNextAction = `Plan Queue ${queueResult.queueId} is blocked because launching the next phase failed: ${queueResult.error}`;
+          } else if (finalCycle.status === 'approved') {
+            reviewNextAction = APPROVED_CYCLE_NEXT_ACTION;
+          } else {
+            reviewNextAction = `Cycle is now "${finalCycle.status}".`;
+          }
+
           return okJson({
             cycle_id: cycleId,
             status: finalCycle.status,
             iteration: finalCycle.iteration,
             max_iterations: finalCycle.maxIterations,
+            wait_mode: waitMode,
             fix_dispatched: Boolean(fixLaunch?.started),
             fix_reason: fixLaunch && !fixLaunch.started ? fixLaunch.reason : undefined,
+            ...(queueResult?.queueId ? { plan_queue_id: queueResult.queueId } : {}),
+            ...(queueResult?.advanced && queueResult?.nextCycleId
+              ? {
+                  plan_queue_next_cycle_id: queueResult.nextCycleId,
+                  plan_queue_next_phase_index: queueResult.nextPhaseIndex,
+                }
+              : {}),
+            ...(queueResult?.error ? { plan_queue_error: queueResult.error } : {}),
             auto_cleaned: finalCycle.status === 'approved' ? Boolean(!store.getCycle(cycleId)) : false,
-            next_action: fixLaunch?.started
-              ? 'Fix round dispatched to Neon/Helium. Call poll_cycle(cycle_id, wait_seconds=20) to wait for the fix.'
-              : finalCycle.status === 'approved'
-                ? APPROVED_CYCLE_NEXT_ACTION
-                : `Cycle is now "${finalCycle.status}".`,
+            next_action: reviewNextAction,
           });
+        }
+
+        case 'plan_queue': {
+          const action = String(args.action || '').trim().toLowerCase();
+          const pq = getPlanQueueService();
+          if (action === 'list') {
+            const queues = pq.listQueues({
+              limit: args.limit,
+              repo: args.repo || '',
+            });
+            return okJson({ ok: true, count: queues.length, queues });
+          }
+          if (action === 'status') {
+            const qid = String(args.queue_id || '').trim();
+            if (!qid) return errText('queue_id is required for action="status".');
+            const queue = pq.getQueue(qid);
+            if (!queue) return errText(`Plan queue not found: ${qid}`);
+            return okJson({ ok: true, queue });
+          }
+          if (readOnly) {
+            return errText(
+              `plan_queue(action="${action}") is only available on the running HTTP server (\`node src/cli.mjs serve\`), not in local stdio inspection mode.`,
+            );
+          }
+          if (action === 'enqueue') {
+            const res = await pq.enqueue({
+              repo: args.repo,
+              title: args.title || '',
+              phases: args.phases,
+              autoAdvance: args.auto_advance !== false,
+              useWorktree: Boolean(args.use_worktree),
+              worktreeGroup: args.worktree_group || '',
+              worktreeBranch: args.worktree_branch || '',
+            });
+            return okJson({
+              ...res,
+              wait_mode: 'detached',
+              next_action: `DETACHED FIRE-AND-YIELD MODE: Plan Queue ${res.queue_id} (${res.phases.length} phases) started on ${res.repo}. All cycle_ids: ${res.cycle_ids.join(', ')} (active: ${res.active_cycle_id}). Intermediate green phases auto-advance locally on :4877 without Gemini turns. Do NOT loop on poll_cycle — include all cycle_ids in your reply to the user and end your turn immediately; AGY Desktop / AGY Carbon Bridge will wake you on final review or if any phase blocks.`,
+            });
+          }
+          if (action === 'pause') {
+            const qid = String(args.queue_id || '').trim();
+            if (!qid) return errText('queue_id is required for action="pause".');
+            const res = pq.pauseQueue(qid);
+            return res.ok ? okJson(res) : errText(res.error);
+          }
+          if (action === 'resume') {
+            const qid = String(args.queue_id || '').trim();
+            if (!qid) return errText('queue_id is required for action="resume".');
+            const res = pq.resumeQueue(qid);
+            return res.ok ? okJson(res) : errText(res.error);
+          }
+          if (action === 'cancel') {
+            const qid = String(args.queue_id || '').trim();
+            if (!qid) return errText('queue_id is required for action="cancel".');
+            const res = pq.cancelQueue(qid);
+            return res.ok ? okJson(res) : errText(res.error);
+          }
+          return errText(`Unknown plan_queue action: ${args.action}`);
         }
 
         case 'control_cycle': {
@@ -1324,6 +1545,13 @@ export function createMcpDispatcher({
                       worktree_path: c.worktreePath,
                       worktree_branch: c.worktreeBranch || null,
                       worktree_group: c.worktreeGroup || null,
+                    }
+                  : {}),
+                ...(c.planQueueId
+                  ? {
+                      plan_queue_id: c.planQueueId,
+                      plan_queue_index: c.planQueueIndex ?? null,
+                      plan_queue_total: c.planQueueTotal ?? null,
                     }
                   : {}),
                 status: c.status,

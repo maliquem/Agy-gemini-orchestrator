@@ -1,4 +1,23 @@
 (function (root) {
+  const isSubframe = (function () {
+    try {
+      return Boolean(root.top && root.self && root.self !== root.top);
+    } catch (_e) {
+      return true;
+    }
+  })();
+  let currentPathname = String(root.location?.pathname || '');
+  if (!currentPathname && root.location?.href) {
+    try {
+      currentPathname = new URL(String(root.location.href)).pathname || '';
+    } catch (_e) {
+      currentPathname = '';
+    }
+  }
+  if (isSubframe || currentPathname.startsWith('/_/')) {
+    return;
+  }
+
   if (typeof root.__AGY_COLAB_BRIDGE__?.teardown === 'function') {
     try {
       root.__AGY_COLAB_BRIDGE__.teardown();
@@ -130,6 +149,23 @@
 
   function isElementVisible(el, doc) {
     if (!el) return false;
+    const viewportWidth = Number(root.innerWidth ?? doc?.documentElement?.clientWidth ?? 1);
+    const viewportHeight = Number(root.innerHeight ?? doc?.documentElement?.clientHeight ?? 1);
+    const hasPositiveViewport = viewportWidth > 0 && viewportHeight > 0;
+    if (!doc?.hidden && hasPositiveViewport && typeof el.checkVisibility === 'function') {
+      if (el.hidden === true || el.getAttribute?.('aria-hidden') === 'true') return false;
+      try {
+        if (!el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false;
+        if (typeof el.closest === 'function' && el.closest('[aria-hidden="true"]')) return false;
+        if (typeof el.getBoundingClientRect === 'function') {
+          const rect = el.getBoundingClientRect();
+          if (rect && rect.width <= 0 && rect.height <= 0) return false;
+        }
+        return true;
+      } catch {
+        // fall through to legacy visibility walk
+      }
+    }
     for (let cur = el; cur; cur = cur.parentElement) {
       if (cur.hidden === true || cur.getAttribute?.('aria-hidden') === 'true') return false;
       if (typeof root.getComputedStyle === 'function') {
@@ -141,7 +177,7 @@
         }
       }
     }
-    if (!doc?.hidden && typeof el.getBoundingClientRect === 'function') {
+    if (!doc?.hidden && hasPositiveViewport && typeof el.getBoundingClientRect === 'function') {
       try {
         const rect = el.getBoundingClientRect();
         if (rect && rect.width <= 0 && rect.height <= 0) return false;
@@ -153,33 +189,145 @@
   }
 
   const MAX_SHADOW_DEPTH = 6;
+  const SHADOW_ROOT_CACHE_TTL_MS = 10000;
+  let shadowRootCache = { doc: null, ts: 0, roots: [] };
 
-  function collectSearchRoots(doc) {
-    if (!doc) return [];
-    const roots = [doc];
-    const seen = new Set([doc]);
-    const queue = [{ node: doc, depth: 0 }];
-    while (queue.length > 0 && roots.length < 128) {
-      const { node, depth } = queue.shift();
-      if (depth >= MAX_SHADOW_DEPTH) continue;
-      let all = [];
-      try {
-        if (typeof node.querySelectorAll === 'function') {
-          all = Array.from(node.querySelectorAll('*'));
-        }
-      } catch {
-        all = [];
-      }
-      for (let i = 0; i < all.length && roots.length < 128; i++) {
-        const el = all[i];
-        const sr = el && el.shadowRoot;
-        if (sr && !seen.has(sr)) {
-          seen.add(sr);
-          roots.push(sr);
-          queue.push({ node: sr, depth: depth + 1 });
+  function invalidateShadowRootCache() {
+    shadowRootCache = { doc: null, ts: 0, roots: [] };
+  }
+
+  function nodeMayAffectShadowRoots(node, budget = 32) {
+    if (!node || node.nodeType !== 1) return false;
+    const stack = [node];
+    let visited = 0;
+    while (stack.length > 0 && visited < budget) {
+      const cur = stack.pop();
+      visited += 1;
+      if (!cur || cur.nodeType !== 1) continue;
+      if (cur.shadowRoot || String(cur.tagName || '').includes('-')) return true;
+      const ch = cur.children;
+      if (ch && ch.length) {
+        for (let i = 0; i < ch.length; i++) {
+          stack.push(ch[i]);
         }
       }
     }
+    return stack.length > 0;
+  }
+
+  function mutationRecordsAffectShadowRoots(records) {
+    if (!Array.isArray(records) || records.length === 0) return true;
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (!rec || rec.type !== 'childList') continue;
+      const added = rec.addedNodes;
+      if (added && added.length) {
+        for (let j = 0; j < added.length; j++) {
+          if (nodeMayAffectShadowRoots(added[j])) return true;
+        }
+      }
+      const removed = rec.removedNodes;
+      if (removed && removed.length) {
+        for (let j = 0; j < removed.length; j++) {
+          if (nodeMayAffectShadowRoots(removed[j])) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function collectSearchRoots(doc) {
+    if (!doc) return [];
+    const now = Date.now();
+    if (
+      shadowRootCache.doc === doc &&
+      now - shadowRootCache.ts < SHADOW_ROOT_CACHE_TTL_MS &&
+      shadowRootCache.roots.length > 0
+    ) {
+      return shadowRootCache.roots;
+    }
+
+    const roots = [doc];
+    const seen = new Set([doc]);
+    const queue = [{ node: doc, depth: 0 }];
+    const showElement = root.NodeFilter?.SHOW_ELEMENT ?? 1;
+
+    while (queue.length > 0 && roots.length < 128) {
+      const { node, depth } = queue.shift();
+      if (depth >= MAX_SHADOW_DEPTH) continue;
+
+      let usedWalker = false;
+      if (typeof doc.createTreeWalker === 'function') {
+        const walkStart = node === doc ? doc.body || doc.documentElement || doc : node;
+        if (walkStart) {
+          try {
+            const walker = doc.createTreeWalker(walkStart, showElement);
+            usedWalker = true;
+            if (walkStart.shadowRoot && !seen.has(walkStart.shadowRoot)) {
+              seen.add(walkStart.shadowRoot);
+              roots.push(walkStart.shadowRoot);
+              queue.push({ node: walkStart.shadowRoot, depth: depth + 1 });
+            }
+            let cur = walker.nextNode();
+            while (cur && roots.length < 128) {
+              const sr = cur.shadowRoot;
+              if (sr && !seen.has(sr)) {
+                seen.add(sr);
+                roots.push(sr);
+                queue.push({ node: sr, depth: depth + 1 });
+              }
+              cur = walker.nextNode();
+            }
+          } catch {
+            usedWalker = false;
+          }
+        }
+      }
+
+      if (!usedWalker) {
+        const stack = [];
+        if (Array.isArray(node.children) || node.children?.length) {
+          stack.push(...Array.from(node.children));
+        } else if (node.documentElement?.children?.length) {
+          stack.push(...Array.from(node.documentElement.children));
+        } else if (node.documentElement && node.documentElement.shadowRoot) {
+          stack.push(node.documentElement);
+        }
+        if (stack.length > 0) {
+          while (stack.length > 0 && roots.length < 128) {
+            const el = stack.shift();
+            if (!el) continue;
+            const sr = el.shadowRoot;
+            if (sr && !seen.has(sr)) {
+              seen.add(sr);
+              roots.push(sr);
+              queue.push({ node: sr, depth: depth + 1 });
+            }
+            if (el.children?.length) {
+              stack.push(...Array.from(el.children));
+            }
+          }
+        } else if (typeof node.querySelectorAll === 'function') {
+          let all = [];
+          try {
+            all = Array.from(node.querySelectorAll('*'));
+          } catch {
+            all = [];
+          }
+          for (let i = 0; i < all.length && roots.length < 128; i++) {
+            const el = all[i];
+            const sr = el && el.shadowRoot;
+            if (sr && !seen.has(sr)) {
+              seen.add(sr);
+              roots.push(sr);
+              queue.push({ node: sr, depth: depth + 1 });
+            }
+          }
+        }
+      }
+    }
+
+    shadowRootCache = { doc, ts: now, roots };
     return roots;
   }
 
@@ -502,7 +650,10 @@
     }
 
     if (typeof root.MutationObserver === 'function' && doc.documentElement) {
-      state.observer = new root.MutationObserver(() => {
+      state.observer = new root.MutationObserver((records) => {
+        if (mutationRecordsAffectShadowRoots(records)) {
+          invalidateShadowRootCache();
+        }
         scheduleMutationCheck();
       });
       try {
@@ -548,6 +699,7 @@
       }
       state.observer = null;
     }
+    invalidateShadowRootCache();
   }
 
   root.__AGY_COLAB_BRIDGE__ = {

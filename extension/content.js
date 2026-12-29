@@ -162,12 +162,16 @@
 
   function isElementEffectivelyVisible(el) {
     if (!el) return false;
+    const doc = typeof document !== 'undefined' ? document : null;
     for (let cur = el; cur; cur = cur.parentElement) {
       if (cur.hidden === true || cur.getAttribute?.('aria-hidden') === 'true') return false;
       const style = typeof globalThis.getComputedStyle === 'function' ? globalThis.getComputedStyle(cur) : null;
       if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
     }
-    if (!document.hidden && typeof el.getBoundingClientRect === 'function') {
+    const viewportWidth = Number(globalThis.innerWidth ?? doc?.documentElement?.clientWidth ?? 1);
+    const viewportHeight = Number(globalThis.innerHeight ?? doc?.documentElement?.clientHeight ?? 1);
+    const hasPositiveViewport = viewportWidth > 0 && viewportHeight > 0;
+    if (!doc?.hidden && hasPositiveViewport && typeof el.getBoundingClientRect === 'function') {
       const rect = el.getBoundingClientRect();
       if (rect && rect.width <= 0 && rect.height <= 0) return false;
     }
@@ -1133,6 +1137,10 @@
         turnHash,
         forceRecheck: Boolean(effectiveForceRecheck),
         selectorAudit: audit,
+        latestTurnRole: domMeta.latestTurnRole,
+        mentionedCycleIds: domMeta.mentionedCycleIds,
+        mentionedConversationIds: domMeta.mentionedConversationIds,
+        continueChipLabel: domMeta.continueChipLabel,
         awaitingUserDecisionCard: domMeta.awaitingUserDecisionCard,
         decisionCardReason: domMeta.decisionCardReason,
         decisionCard: domMeta.decisionCard,
@@ -1529,8 +1537,8 @@
     });
   }
 
-  function stepResolveMention() {
-    const matchedOption = findMatchedMentionOption();
+  async function stepResolveMention({ mentionWaitMs = 900 } = {}) {
+    const matchedOption = await waitForMentionOption(mentionWaitMs);
     let resolvedChip = false;
     if (matchedOption) {
       matchedOption.click?.();
@@ -1599,19 +1607,17 @@
     return true;
   }
 
-  function stepSubmitPrompt({ preferEnter = false } = {}) {
+  async function stepSubmitPrompt({ preferEnter = false, sendButtonWaitMs = 400 } = {}) {
     if (state.pendingMentionBody) {
-      stepResolveMention();
+      await stepResolveMention({ mentionWaitMs: 0 });
     }
     state.pendingMentionBody = '';
     const compMatch = queryFirstMatching(state.customSelectors.composer);
     const composer = compMatch.el;
-    const sendMatch = preferEnter
-      ? { el: null }
-      : queryFirstMatching(state.customSelectors.sendButton, { enabledOnly: true });
+    const sendBtn = preferEnter ? null : await waitForEnabledSendButton(sendButtonWaitMs);
     let clickedButton = false;
-    if (sendMatch.el) {
-      sendMatch.el.click?.();
+    if (sendBtn) {
+      sendBtn.click?.();
       clickedButton = true;
     } else {
       dispatchEnterToComposer(composer);
@@ -1668,7 +1674,7 @@
       latestTurnRole = tag === 'user-query' || roleAttr === 'user' ? 'user' : 'assistant';
     }
 
-    const scanTargets = turns.slice(-6);
+    const scanTargets = turns.slice(-12);
     if (
       assistantMatch.el &&
       !turns.includes(assistantMatch.el) &&
@@ -1720,7 +1726,7 @@
 
     return {
       latestTurnRole,
-      mentionedCycleIds: [...cycleSet].slice(-6),
+      mentionedCycleIds: [...cycleSet].slice(-16),
       mentionedConversationIds: [...convSet].slice(-6),
       continueChipLabel,
       awaitingUserDecisionCard: Boolean(decision.active),
@@ -1787,16 +1793,13 @@
     }
     let resolvedChip = false;
     if (ensureMention !== false) {
-      if (ins.twoPhaseMention) {
-        await waitForMentionOption(mentionWaitMs);
-      } else {
+      if (!ins.twoPhaseMention) {
         await new Promise((r) => setTimeout(r, 80));
       }
-      const resMention = stepResolveMention();
+      const resMention = await stepResolveMention({ mentionWaitMs: ins.twoPhaseMention ? mentionWaitMs : 0 });
       resolvedChip = Boolean(resMention.resolvedChip);
     }
-    await waitForEnabledSendButton(sendButtonWaitMs);
-    const submitRes = stepSubmitPrompt();
+    const submitRes = await stepSubmitPrompt({ sendButtonWaitMs });
     if (submitRes.immediateVerified) {
       const fastCheck = verifyPromptSubmission({ preUserTurnCount });
       if (fastCheck.verified) {
@@ -1807,7 +1810,7 @@
     let verifiedRes = verifyPromptSubmission({ preUserTurnCount });
     if (!verifiedRes.verified) {
       // Alternate submit retry (Enter if button was clicked, or button click if Enter was attempted)
-      stepSubmitPrompt({ preferEnter: Boolean(submitRes.clickedButton) });
+      await stepSubmitPrompt({ preferEnter: Boolean(submitRes.clickedButton), sendButtonWaitMs: 0 });
       await new Promise((r) => setTimeout(r, Math.min(verifyWaitMs, 600)));
       verifiedRes = verifyPromptSubmission({ preUserTurnCount });
     }
@@ -2124,6 +2127,7 @@
             coordination: state.bridgeSummary?.coordination || null,
             chatId: state.chatId,
             boundRepo: state.chatConfig?.boundRepo || '',
+            mentionedCycleIds: state.tabRuntime?.mentionedCycleIds || [],
           })
         : { mirror: false, reason: null };
     const isMirrorMode = Boolean(mirrorInfo.mirror);
@@ -2431,6 +2435,10 @@
 
   messageHandler = (msg, _sender, sendResponse) => {
     if (isTornDown) return false;
+    if (msg?.type === 'PING') {
+      sendResponse({ ok: true, pong: true });
+      return false;
+    }
     if (msg?.type === 'PULL_TAB_SNAPSHOT') {
       sendResponse(pullTabSnapshot());
       return false;
@@ -2445,12 +2453,19 @@
       return false;
     }
     if (msg?.type === 'STEP_RESOLVE_MENTION') {
-      sendResponse(stepResolveMention());
-      return false;
+      stepResolveMention({ mentionWaitMs: msg.mentionWaitMs ?? 900 })
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, resolvedChip: false, reason: err?.message || String(err) }));
+      return true;
     }
     if (msg?.type === 'STEP_SUBMIT_PROMPT') {
-      sendResponse(stepSubmitPrompt());
-      return false;
+      stepSubmitPrompt({
+        preferEnter: Boolean(msg.preferEnter),
+        sendButtonWaitMs: msg.sendButtonWaitMs ?? 400,
+      })
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, clickedButton: false, immediateVerified: false, reason: err?.message || String(err) }));
+      return true;
     }
     if (msg?.type === 'STEP_VERIFY_PROMPT') {
       sendResponse(stepVerifyPrompt());

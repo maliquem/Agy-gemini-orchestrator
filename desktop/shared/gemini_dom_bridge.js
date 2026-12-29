@@ -1,4 +1,23 @@
 (function (root) {
+  const isSubframe = (function () {
+    try {
+      return Boolean(root.top && root.self && root.self !== root.top);
+    } catch (_e) {
+      return true;
+    }
+  })();
+  let currentPathname = String(root.location?.pathname || '');
+  if (!currentPathname && root.location?.href) {
+    try {
+      currentPathname = new URL(String(root.location.href)).pathname || '';
+    } catch (_e) {
+      currentPathname = '';
+    }
+  }
+  if (isSubframe || currentPathname.startsWith('/_/')) {
+    return;
+  }
+
   if (typeof root.__AGY_GEMINI_BRIDGE__?.teardown === 'function') {
     try {
       root.__AGY_GEMINI_BRIDGE__.teardown();
@@ -46,12 +65,9 @@
       'button[aria-label*="Interromper" i]',
       'button[aria-label*="Parar" i]',
       'button[aria-label*="Stop" i]',
-      'button[aria-label*="Cancel" i]',
-      'button[aria-label*="Cancelar" i]',
       'button.stop-button',
       '[data-test-id="stop-button"]',
       'button[data-test-id*="stop" i]',
-      '.stop-icon',
     ],
     assistantMessage: [
       'model-response message-content',
@@ -79,12 +95,12 @@
     ],
     toolSpinner: [
       'extension-response-loading',
-      'tool-call-indicator',
       '[data-test-id*="tool-loading" i]',
       '[data-test-id*="extension-loading" i]',
-      'model-response mat-progress-bar',
-      'model-response mat-spinner',
-      'model-response [aria-busy="true"]',
+      'tool-call-indicator [aria-busy="true"]',
+      'tool-call-indicator mat-progress-bar',
+      'tool-call-indicator mat-spinner',
+      'tool-call-indicator .loading-content-spinner',
       'bard-avatar.thinking',
       '.loading-content-spinner',
     ],
@@ -1335,6 +1351,11 @@
     '.cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, [role="listbox"] mat-option, [role="listbox"] [role="option"], extension-mention-menu button';
   const MENTION_OPTION_TEXT_RE = /^@?agy gemini orchestrator(?:\b|$)/;
   const INLINE_MENTION_NODE_SELECTOR = '[data-mention], .mention, mat-chip, [contenteditable="false"], extension-chip';
+  const TOOL_ACTIVITY_HOLD_MS = 1800;
+  const TOOL_CONTAINER_SELECTOR =
+    'tool-call-indicator, extension-response-loading, [data-test-id*="tool" i], [data-test-id*="extension" i]';
+  const GENERIC_TOOL_LABEL_RE =
+    /^(?:progress\s*bar|(?:loading|carregando)(?:\s+(?:content|response|tool|extension|results?|data|conte[uú]do|resposta|ferramenta|extens[aã]o|dados))?(?:\.{3}|…)?|tool|ferramenta|mcp|spinner|running|executando|in\s+progress|em\s+andamento|busy|ocupado|thinking(?:\.{3}|…)?|pensando(?:\.{3}|…)?)$/i;
 
   function getDoc() {
     return root.document || null;
@@ -1350,6 +1371,12 @@
     customSelectors: DEFAULT_SELECTORS,
     quiescenceMs: 2500,
     heartbeatMs: 5000,
+    heartbeatMsExplicit: false,
+    activeHeartbeatIntervalMs: 5000,
+    consecutiveIdleHeartbeats: 0,
+    lastIdleHeartbeatSig: '',
+    lastHeartbeatEmittedAt: 0,
+    domMutatedSinceLastSettled: true,
     userTypingActive: false,
     lastTypingAt: 0,
     typingTimer: null,
@@ -1375,6 +1402,8 @@
     lastStreamGrowthAt: 0,
     lastStreamResponseChars: 0,
     streamHungEmitted: false,
+    lastToolActiveAt: 0,
+    lastActiveToolLabel: null,
     telemetryTickTimer: null,
     shadowRootCache: { root: null, ts: 0, roots: [] },
     knownRepoNames: [],
@@ -1386,33 +1415,53 @@
   let decisionInteractionHandler = null;
   let permissionClickHandler = null;
   let visibilityChangeHandler = null;
+  let focusHandler = null;
   let isTornDown = false;
+  const SHADOW_ROOT_CACHE_TTL_MS = 10000;
+  const IDLE_HEARTBEAT_MS = 20000;
+  const HEARTBEAT_KEEPALIVE_MS = 60000;
+
+  function clearToolActivityHold() {
+    state.lastToolActiveAt = 0;
+    state.lastActiveToolLabel = null;
+  }
+
+  function resetChatScopedState({ clearSettledHistory = false } = {}) {
+    if (clearSettledHistory) {
+      state.lastSettledHash = '';
+      state.lastObservedText = '';
+      state.lastObservedChangedAt = 0;
+      state.lastDisconnectSignature = '';
+      state.lastDecisionCardSignature = '';
+      state.lastConversationTitle = '';
+    }
+    state.pendingForceRecheck = false;
+    state.pendingMentionBody = '';
+    state.lastObservedBaseText = '';
+    state.lastObservedRawTextContent = '';
+    state.lastPendingQuestion = null;
+    state.lastPendingQuestionSignature = '';
+    state.lastPendingPermission = null;
+    state.lastPendingPermissionSignature = '';
+    state.wasStreaming = false;
+    state.streamStartedAt = 0;
+    state.lastStreamGrowthAt = 0;
+    state.lastStreamResponseChars = 0;
+    state.streamHungEmitted = false;
+    state.lastToolActiveAt = 0;
+    state.lastActiveToolLabel = null;
+    state.shadowRootCache = { root: null, ts: 0, roots: [] };
+    state.domMutatedSinceLastSettled = true;
+    state.consecutiveIdleHeartbeats = 0;
+    state.lastIdleHeartbeatSig = '';
+  }
 
   function syncChatUrl() {
     const href = getLocationHref();
     if (href === state.lastUrl) return false;
     state.lastUrl = href;
     state.chatId = extractGeminiChatId(href);
-    state.lastSettledHash = '';
-    state.pendingForceRecheck = false;
-    state.pendingMentionBody = '';
-    state.lastObservedText = '';
-    state.lastObservedBaseText = '';
-    state.lastObservedRawTextContent = '';
-    state.lastObservedChangedAt = 0;
-    state.lastDisconnectSignature = '';
-    state.lastDecisionCardSignature = '';
-    state.lastPendingQuestion = null;
-    state.lastPendingQuestionSignature = '';
-    state.lastPendingPermission = null;
-    state.lastPendingPermissionSignature = '';
-    state.wasStreaming = false;
-    state.lastConversationTitle = '';
-    state.streamStartedAt = 0;
-    state.lastStreamGrowthAt = 0;
-    state.lastStreamResponseChars = 0;
-    state.streamHungEmitted = false;
-    state.shadowRootCache = { root: null, ts: 0, roots: [] };
+    resetChatScopedState({ clearSettledHistory: true });
     stopTelemetryTicker();
     return true;
   }
@@ -1474,12 +1523,29 @@
   function isElementEffectivelyVisible(el) {
     if (!el) return false;
     const doc = getDoc();
+    const viewportWidth = Number(root.innerWidth ?? doc?.documentElement?.clientWidth ?? 1);
+    const viewportHeight = Number(root.innerHeight ?? doc?.documentElement?.clientHeight ?? 1);
+    const hasPositiveViewport = viewportWidth > 0 && viewportHeight > 0;
+    if (!doc?.hidden && hasPositiveViewport && typeof el.checkVisibility === 'function') {
+      if (el.hidden === true || el.getAttribute?.('aria-hidden') === 'true') return false;
+      try {
+        if (!el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false;
+        if (typeof el.closest === 'function' && el.closest('[aria-hidden="true"]')) return false;
+        if (typeof el.getBoundingClientRect === 'function') {
+          const rect = el.getBoundingClientRect();
+          if (rect && rect.width <= 0 && rect.height <= 0) return false;
+        }
+        return true;
+      } catch {
+        // fall through to legacy ancestor walk
+      }
+    }
     for (let cur = el; cur; cur = cur.parentElement) {
       if (cur.hidden === true || cur.getAttribute?.('aria-hidden') === 'true') return false;
       const style = typeof root.getComputedStyle === 'function' ? root.getComputedStyle(cur) : null;
       if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
     }
-    if (!doc?.hidden && typeof el.getBoundingClientRect === 'function') {
+    if (!doc?.hidden && hasPositiveViewport && typeof el.getBoundingClientRect === 'function') {
       const rect = el.getBoundingClientRect();
       if (rect && rect.width <= 0 && rect.height <= 0) return false;
     }
@@ -1530,6 +1596,46 @@
       .trim();
   }
 
+  function nodeMayAffectShadowRoots(node, budget = 32) {
+    if (!node || node.nodeType !== 1) return false;
+    const stack = [node];
+    let visited = 0;
+    while (stack.length > 0 && visited < budget) {
+      const cur = stack.pop();
+      visited += 1;
+      if (!cur || cur.nodeType !== 1) continue;
+      if (cur.shadowRoot || String(cur.tagName || '').includes('-')) return true;
+      const ch = cur.children;
+      if (ch && ch.length) {
+        for (let i = 0; i < ch.length; i++) {
+          stack.push(ch[i]);
+        }
+      }
+    }
+    return stack.length > 0;
+  }
+
+  function mutationRecordsAffectShadowRoots(records) {
+    if (!Array.isArray(records) || records.length === 0) return true;
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (!rec || rec.type !== 'childList') continue;
+      const added = rec.addedNodes;
+      if (added && added.length) {
+        for (let j = 0; j < added.length; j++) {
+          if (nodeMayAffectShadowRoots(added[j])) return true;
+        }
+      }
+      const removed = rec.removedNodes;
+      if (removed && removed.length) {
+        for (let j = 0; j < removed.length; j++) {
+          if (nodeMayAffectShadowRoots(removed[j])) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function collectOpenShadowRoots(rootNode, maxDepth = 4, skipHost = true) {
     if (!rootNode || maxDepth <= 0) return [];
     const doc = getDoc();
@@ -1537,49 +1643,77 @@
     if (
       rootNode === doc &&
       state.shadowRootCache.root === doc &&
-      now - state.shadowRootCache.ts < 250
+      now - state.shadowRootCache.ts < SHADOW_ROOT_CACHE_TTL_MS
     ) {
       return state.shadowRootCache.roots;
     }
 
     const roots = [];
     const seen = new Set();
-    const walkContainer = (container, depth) => {
-      if (!container || depth > maxDepth) return;
-      let candidates = [];
-      if (typeof container.querySelectorAll === 'function') {
-        try {
-          candidates = Array.from(container.querySelectorAll('*'));
-        } catch {
-          candidates = [];
+    const showElement = root.NodeFilter?.SHOW_ELEMENT ?? 1;
+    const inspectElement = (el, depth) => {
+      if (!el) return;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (SKIP_DOM_TAGS.has(tag)) return;
+      if (skipHost && (el.id === HOST_ID || el.closest?.(`#${HOST_ID}`))) return;
+      if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+        seen.add(el.shadowRoot);
+        roots.push(el.shadowRoot);
+        if (depth < maxDepth) {
+          walkContainer(el.shadowRoot, depth + 1);
         }
       }
-      if (candidates.length === 0) {
-        const stack = [];
-        if (Array.isArray(container.children) || container.children?.length) {
-          stack.push(...Array.from(container.children));
-        } else if (container.documentElement) {
-          stack.push(container.documentElement);
-        }
-        while (stack.length > 0) {
-          const cur = stack.shift();
-          if (!cur) continue;
-          candidates.push(cur);
-          if (cur.children?.length) {
-            stack.push(...Array.from(cur.children));
+    };
+
+    const walkContainer = (container, depth) => {
+      if (!container || depth > maxDepth) return;
+      let usedWalker = false;
+      if (doc && typeof doc.createTreeWalker === 'function') {
+        const walkStart = container === doc ? doc.body || doc.documentElement || doc : container;
+        if (walkStart) {
+          try {
+            const walker = doc.createTreeWalker(walkStart, showElement);
+            usedWalker = true;
+            if (walkStart.nodeType === 1) {
+              inspectElement(walkStart, depth);
+            }
+            let cur = walker.nextNode();
+            while (cur) {
+              inspectElement(cur, depth);
+              cur = walker.nextNode();
+            }
+          } catch {
+            usedWalker = false;
           }
         }
       }
-      for (const el of candidates) {
-        if (!el) continue;
-        const tag = String(el.tagName || '').toUpperCase();
-        if (SKIP_DOM_TAGS.has(tag)) continue;
-        if (skipHost && (el.id === HOST_ID || el.closest?.(`#${HOST_ID}`))) continue;
-        if (el.shadowRoot && !seen.has(el.shadowRoot)) {
-          seen.add(el.shadowRoot);
-          roots.push(el.shadowRoot);
-          if (depth < maxDepth) {
-            walkContainer(el.shadowRoot, depth + 1);
+      if (!usedWalker) {
+        const stack = [];
+        if (Array.isArray(container.children) || container.children?.length) {
+          stack.push(...Array.from(container.children));
+        } else if (container.documentElement?.children?.length) {
+          stack.push(...Array.from(container.documentElement.children));
+        } else if (container.documentElement?.shadowRoot) {
+          stack.push(container.documentElement);
+        }
+        if (stack.length > 0) {
+          while (stack.length > 0) {
+            const cur = stack.shift();
+            if (!cur) continue;
+            inspectElement(cur, depth);
+            if (cur.children?.length) {
+              stack.push(...Array.from(cur.children));
+            }
+          }
+        } else if (typeof container.querySelectorAll === 'function') {
+          let candidates = [];
+          try {
+            candidates = Array.from(container.querySelectorAll('*'));
+          } catch {
+            candidates = [];
+          }
+          for (const el of candidates) {
+            inspectElement(el, depth);
           }
         }
       }
@@ -1627,7 +1761,111 @@
   const HEURISTIC_EXCLUDE_BTN_RE =
     /\b(?:mic|microfone|microphone|voice|voz|upload|anexar|attach|add|adicionar|stop|parar|cancel|close|fechar|menu|settings|config)\b/i;
   const SEND_LABEL_RE = /\b(?:send|enviar|submit)\b/i;
-  const STOP_LABEL_RE = /\b(?:stop|parar|interromper|cancelar|cancel)\b/i;
+  const STOP_LABEL_RE = /\b(?:stop|parar|interromper)\b/i;
+  const ACTIVE_SPINNER_CHILD_SELECTOR =
+    '[aria-busy="true"], [role="progressbar"], mat-progress-bar, mat-spinner, .loading-content-spinner, extension-response-loading, [data-test-id*="tool-loading" i], [data-test-id*="extension-loading" i]';
+
+  function getLatestConversationTurn(doc) {
+    if (!doc) return null;
+    const allTurns = deepQuerySelectorAll(
+      doc,
+      'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+      { maxDepth: 4, skipHost: true, allMatches: true },
+    );
+    return allTurns.length > 0 ? allTurns[allTurns.length - 1] : null;
+  }
+
+  function isModelTurnElement(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    const role = String(el.getAttribute?.('data-message-author-role') || '').toLowerCase();
+    return tag === 'model-response' || role === 'model';
+  }
+
+  function isSameTurnContainer(a, b) {
+    if (!a || !b) return false;
+    return a === b || Boolean(a.contains?.(b)) || Boolean(b.contains?.(a));
+  }
+
+  function isInsideHistoricalTurn(el, lastTurn) {
+    if (!el || !lastTurn) return false;
+    const elTurn = el.closest?.(
+      'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+    );
+    return Boolean(elTurn && !isSameTurnContainer(elTurn, lastTurn));
+  }
+
+  function isValidStopButtonElement(btn, lastTurn) {
+    if (!btn) return false;
+    if (
+      btn.closest?.(
+        `#${HOST_ID}, nav, aside, mat-sidenav, header, [role="dialog"], [role="alertdialog"], mat-dialog-container`,
+      )
+    ) {
+      return false;
+    }
+    if (isInsideHistoricalTurn(btn, lastTurn)) return false;
+    return true;
+  }
+
+  function isDeterminateProgressElement(el) {
+    if (!el) return false;
+    const modeAttr = String(el.getAttribute?.('mode') || '').trim().toLowerCase();
+    if (modeAttr === 'determinate') return true;
+    const ariaValNow = el.getAttribute?.('aria-valuenow');
+    const hasFiniteValNow =
+      ariaValNow !== null &&
+      ariaValNow !== undefined &&
+      String(ariaValNow).trim() !== '' &&
+      Number.isFinite(Number(ariaValNow));
+    return hasFiniteValNow && String(el.getAttribute?.('aria-busy') || '').toLowerCase() !== 'true';
+  }
+
+  function isValidActiveToolSpinnerElement(el, lastTurn) {
+    if (!el) return false;
+    if (
+      el.closest?.(
+        `#${HOST_ID}, nav, aside, mat-sidenav, header, footer, [role="dialog"], [role="alertdialog"], mat-dialog-container, user-query, [data-message-author-role="user"]`,
+      )
+    ) {
+      return false;
+    }
+    if (isInsideHistoricalTurn(el, lastTurn)) return false;
+    if (isDeterminateProgressElement(el)) return false;
+    if (isModelTurnElement(lastTurn)) {
+      const elTurn = el.closest?.(
+        'user-query, model-response, [data-message-author-role="user"], [data-message-author-role="model"]',
+      );
+      const insideLatest = Boolean(
+        lastTurn === el ||
+        lastTurn.contains?.(el) ||
+        (elTurn && isSameTurnContainer(elTurn, lastTurn)),
+      );
+      if (!insideLatest) {
+        return false;
+      }
+    } else if (
+      el.closest?.('[data-test-id*="quota" i], [data-test-id*="storage" i], [class*="quota" i]')
+    ) {
+      return false;
+    }
+    const tag = String(el.tagName || '').toLowerCase();
+    if (tag === 'tool-call-indicator') {
+      if (el.getAttribute?.('aria-busy') === 'true') return true;
+      const activeDesc = deepQuerySelectorAll(el, ACTIVE_SPINNER_CHILD_SELECTOR, {
+        maxDepth: 3,
+        skipHost: true,
+        allMatches: true,
+      }).filter(
+        (child) =>
+          child !== el &&
+          !isDeterminateProgressElement(child) &&
+          isElementEffectivelyVisible(child),
+      );
+      return activeDesc.length > 0;
+    }
+    return true;
+  }
   const CONTINUE_BTN_TEXT_RE = /^(?:continue generating|continuar gerando|continue response|continuar resposta)$/i;
   const MODEL_BADGE_TEXT_RE = /(?:2\.[05]|3\.0|pro|flash|thinking|ultra|carbon|gem)/i;
   const RETRY_BTN_TEXT_RE = /^(?:try again|tentar novamente|regenerate|gerar novamente|refazer|retry)$/i;
@@ -1720,12 +1958,16 @@
     }
 
     if (group === 'stopButton') {
+      const lastTurn = getLatestConversationTurn(doc);
       const buttons = deepQuerySelectorAll(doc, 'button, [role="button"]', { allMatches: true }).filter((btn) => {
-        if (btn.closest?.(`#${HOST_ID}, nav, aside, header`)) return false;
+        if (!isValidStopButtonElement(btn, lastTurn)) return false;
         if (!isElementEffectivelyVisible(btn)) return false;
         const iconTxt = normalizeTextForMatch(btn.querySelector?.('mat-icon')?.textContent || '');
         const aria = String(btn.getAttribute?.('aria-label') || '');
-        const hasRectStopSvg = Boolean(btn.querySelector?.('svg rect')) && !SEND_LABEL_RE.test(aria);
+        const nearComposer = Boolean(
+          btn.closest?.('form, input-area-v2, .input-area-container, [class*="input-area"], rich-textarea'),
+        );
+        const hasRectStopSvg = nearComposer && Boolean(btn.querySelector?.('svg rect')) && !SEND_LABEL_RE.test(aria);
         return (
           iconTxt === 'stop' ||
           iconTxt === 'stop_circle' ||
@@ -1737,18 +1979,36 @@
     }
 
     if (group === 'toolSpinner') {
-      const latestResp = queryLastMatching(state.customSelectors.assistantMessage).el;
-      const scope = latestResp?.closest?.('model-response, [data-message-author-role="model"]') || latestResp || doc;
+      const lastTurn = getLatestConversationTurn(doc);
+      const isLastTurnModel = isModelTurnElement(lastTurn);
+      const scope = isLastTurnModel ? lastTurn : doc;
       const spinners = deepQuerySelectorAll(
         scope,
-        '[role="progressbar"], mat-progress-bar, mat-spinner, [aria-busy="true"], [class*="spinner" i], [class*="loading" i]',
+        '[role="progressbar"], mat-progress-bar, mat-spinner, [aria-busy="true"]',
         { allMatches: true },
-      ).filter((el) => !el.closest?.(`#${HOST_ID}, nav, aside, header`) && isElementEffectivelyVisible(el));
+      ).filter((el) => isValidActiveToolSpinnerElement(el, lastTurn) && isElementEffectivelyVisible(el));
       if (spinners.length > 0) return spinners[0];
+      if (!isLastTurnModel) return null;
       const chips = deepQuerySelectorAll(scope, 'span, div, button', { allMatches: true }).filter((el) => {
-        if (!isElementEffectivelyVisible(el)) return false;
+        if (!isValidActiveToolSpinnerElement(el, lastTurn) || !isElementEffectivelyVisible(el)) return false;
         const txt = String(el.textContent || '').trim();
-        return txt.length > 0 && txt.length <= 120 && TOOL_STATUS_CHIP_RE.test(normalizeTextForMatch(txt));
+        if (txt.length === 0 || txt.length > 120 || !TOOL_STATUS_CHIP_RE.test(normalizeTextForMatch(txt))) {
+          return false;
+        }
+        if (String(el.getAttribute?.('aria-busy') || '').toLowerCase() === 'true') return true;
+        const toolContainer = el.closest?.(TOOL_CONTAINER_SELECTOR) || el;
+        if (String(toolContainer.getAttribute?.('aria-busy') || '').toLowerCase() === 'true') return true;
+        const activeDesc = deepQuerySelectorAll(toolContainer, ACTIVE_SPINNER_CHILD_SELECTOR, {
+          maxDepth: 3,
+          skipHost: true,
+          allMatches: true,
+        }).filter(
+          (child) =>
+            child !== el &&
+            !isDeterminateProgressElement(child) &&
+            isElementEffectivelyVisible(child),
+        );
+        return activeDesc.length > 0;
       });
       return chips[0] || null;
     }
@@ -1804,23 +2064,34 @@
     return null;
   }
 
-  function queryFirstMatching(selectors, { enabledOnly = false, visibleOnly = false, fallbackGroup = null } = {}) {
+  function queryFirstMatching(
+    selectors,
+    { enabledOnly = false, visibleOnly = false, fallbackGroup = null, skipHeuristic = false } = {},
+  ) {
     const doc = getDoc();
     if (!doc || typeof doc.querySelectorAll !== 'function') {
       return { el: null, selector: null, mode: 'missing' };
     }
+    const group = fallbackGroup || resolveSelectorGroup(selectors);
+    const needsTurnScope = group === 'stopButton' || group === 'toolSpinner';
+    const lastTurn = needsTurnScope ? getLatestConversationTurn(doc) : null;
     for (const sel of selectors || []) {
       if (!sel) continue;
-      const list = deepQuerySelectorAll(doc, sel, { maxDepth: 4, skipHost: true, allMatches: false });
+      const list = deepQuerySelectorAll(doc, sel, {
+        maxDepth: 4,
+        skipHost: true,
+        allMatches: needsTurnScope,
+      });
       for (const el of list) {
         if (!el || el.closest?.(`#${HOST_ID}`)) continue;
         if (visibleOnly && !isElementEffectivelyVisible(el)) continue;
         if (enabledOnly && isControlDisabled(el)) continue;
+        if (group === 'stopButton' && !isValidStopButtonElement(el, lastTurn)) continue;
+        if (group === 'toolSpinner' && !isValidActiveToolSpinnerElement(el, lastTurn)) continue;
         return { el, selector: sel, mode: 'primary' };
       }
     }
-    const group = fallbackGroup || resolveSelectorGroup(selectors);
-    if (group) {
+    if (group && !skipHeuristic) {
       const heuristicEl = findHeuristicElement(group, { enabledOnly, visibleOnly });
       if (heuristicEl && heuristicEl !== doc) {
         return { el: heuristicEl, selector: `heuristic:${group}`, mode: 'heuristic' };
@@ -1857,23 +2128,33 @@
     return String(raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim() === '';
   }
 
-  function auditSelectors(customSelectors = state.customSelectors) {
+  function auditSelectors(customSelectors = state.customSelectors, { skipIdleHeuristics = false } = {}) {
     const sel = customSelectors || DEFAULT_SELECTORS;
     const composer = queryFirstMatching(sel.composer, { visibleOnly: false, fallbackGroup: 'composer' });
     const composerEmpty = isComposerEmpty(composer.el);
     const sendButton = queryFirstMatching(sel.sendButton, { fallbackGroup: 'sendButton' });
-    const stopButton = queryFirstMatching(sel.stopButton, { visibleOnly: true, fallbackGroup: 'stopButton' });
+    const stopButton = queryFirstMatching(sel.stopButton, {
+      visibleOnly: true,
+      fallbackGroup: 'stopButton',
+      skipHeuristic: skipIdleHeuristics,
+    });
     const assistantMessage = queryLastMatching(sel.assistantMessage, { fallbackGroup: 'assistantMessage' });
     const errorBanner = queryFirstMatching(sel.errorBanner, { visibleOnly: true });
-    const retryButton = queryFirstMatching(sel.retryButton, { visibleOnly: true, fallbackGroup: 'retryButton' });
+    const retryButton = queryFirstMatching(sel.retryButton, {
+      visibleOnly: true,
+      fallbackGroup: 'retryButton',
+      skipHeuristic: skipIdleHeuristics,
+    });
     const toolSpinner = queryFirstMatching(sel.toolSpinner || DEFAULT_SELECTORS.toolSpinner, {
       visibleOnly: true,
       fallbackGroup: 'toolSpinner',
+      skipHeuristic: skipIdleHeuristics,
     });
     const thoughtBlock = queryLastMatching(sel.thoughtBlock || DEFAULT_SELECTORS.thoughtBlock);
     const continueButton = queryFirstMatching(sel.continueButton || DEFAULT_SELECTORS.continueButton, {
       visibleOnly: true,
       fallbackGroup: 'continueButton',
+      skipHeuristic: skipIdleHeuristics,
     });
     const modelBadge = queryFirstMatching(sel.modelBadge || DEFAULT_SELECTORS.modelBadge, {
       visibleOnly: true,
@@ -1929,7 +2210,7 @@
   }
 
   function isToolSpinnerActive(audit) {
-    if (audit?.toolSpinner?.found) return true;
+    if (typeof audit?.toolSpinner?.found === 'boolean') return audit.toolSpinner.found;
     const match = queryFirstMatching(state.customSelectors.toolSpinner || DEFAULT_SELECTORS.toolSpinner, {
       visibleOnly: true,
       fallbackGroup: 'toolSpinner',
@@ -1938,21 +2219,28 @@
   }
 
   function isStreamingNow(audit) {
+    if (typeof audit?.stopButton?.found === 'boolean' && typeof audit?.toolSpinner?.found === 'boolean') {
+      return Boolean(audit.stopButton.found || audit.toolSpinner.found);
+    }
     if (audit?.stopButton?.found) return true;
     if (audit?.toolSpinner?.found) return true;
-    const stopMatch = queryFirstMatching(state.customSelectors.stopButton, {
-      visibleOnly: true,
-      fallbackGroup: 'stopButton',
-    });
+    const stopMatch =
+      typeof audit?.stopButton?.found === 'boolean'
+        ? { el: audit.stopButton.found ? true : null }
+        : queryFirstMatching(state.customSelectors.stopButton, {
+            visibleOnly: true,
+            fallbackGroup: 'stopButton',
+          });
     if (stopMatch.el) return true;
     return isToolSpinnerActive(audit);
   }
 
-  function collectErrorBanner({ lastTurnText = '' } = {}) {
+  function collectErrorBanner({ lastTurnText = '', skipIdleHeuristics = false } = {}) {
     const errMatch = queryFirstMatching(state.customSelectors.errorBanner, { visibleOnly: true });
     const retryMatch = queryFirstMatching(state.customSelectors.retryButton, {
       visibleOnly: true,
       fallbackGroup: 'retryButton',
+      skipHeuristic: skipIdleHeuristics,
     });
     const retryButtonLabel = retryMatch.el
       ? retryMatch.el.getAttribute?.('aria-label') || retryMatch.el.textContent?.trim() || ''
@@ -1979,8 +2267,8 @@
     });
   }
 
-  function collectDisconnectSignal() {
-    const banner = collectErrorBanner();
+  function collectDisconnectSignal({ skipIdleHeuristics = false } = {}) {
+    const banner = collectErrorBanner({ skipIdleHeuristics });
     if (!banner.detected) {
       return { detected: false, reason: null, matchedPhrase: null, source: null };
     }
@@ -2570,7 +2858,7 @@
       latestTurnRole = tag === 'user-query' || roleAttr === 'user' ? 'user' : 'assistant';
     }
 
-    const scanTargets = allTurns.slice(-6);
+    const scanTargets = allTurns.slice(-12);
     if (
       assistantMatch.el &&
       !allTurns.includes(assistantMatch.el) &&
@@ -2649,7 +2937,7 @@
 
     return {
       latestTurnRole,
-      mentionedCycleIds: [...cycleSet].slice(-6),
+      mentionedCycleIds: [...cycleSet].slice(-16),
       mentionedConversationIds: [...convSet].slice(-6),
       mentionedRepoHints: [...repoHintSet].slice(-6),
       turnCount: allTurns.length,
@@ -2662,11 +2950,11 @@
     };
   }
 
-  function detectResponseTruncation(baseText = '', doc = getDoc()) {
+  function detectResponseTruncation(baseText = '', doc = getDoc(), { skipIdleHeuristics = false } = {}) {
     const raw = String(baseText || '').trim();
     const contMatch = queryFirstMatching(
       state.customSelectors.continueButton || DEFAULT_SELECTORS.continueButton,
-      { visibleOnly: true, enabledOnly: true, fallbackGroup: 'continueButton' },
+      { visibleOnly: true, enabledOnly: true, fallbackGroup: 'continueButton', skipHeuristic: skipIdleHeuristics },
     );
     const continueButtonFound = Boolean(contMatch.el);
     if (continueButtonFound) {
@@ -2720,12 +3008,13 @@
     mcpToolFailure = null,
     truncationSignal = null,
     pendingQuestion = null,
+    skipIdleHeuristics = false,
   } = {}) {
-    const effectiveAudit = audit || auditSelectors();
+    const effectiveAudit = audit || auditSelectors(state.customSelectors, { skipIdleHeuristics });
     const effectiveDomMeta = domMeta || inspectConversationDomMeta();
     const streaming = isStreamingNow(effectiveAudit);
     const toolActive = Boolean(effectiveAudit?.toolSpinner?.found);
-    const banner = errorBanner || collectErrorBanner({ lastTurnText: baseText });
+    const banner = errorBanner || collectErrorBanner({ lastTurnText: baseText, skipIdleHeuristics });
     const mcpFail = mcpToolFailure || detectMcpToolFailure(baseText, banner);
 
     const latestMsgEl = queryLastMatching(state.customSelectors.assistantMessage, {
@@ -2735,6 +3024,30 @@
 
     const now = Date.now();
     if (streaming || toolActive) {
+      state.lastObservedChangedAt = now;
+    }
+    if (
+      effectiveDomMeta.latestTurnRole === 'user' ||
+      banner.detected ||
+      effectiveDomMeta.awaitingUserDecisionCard ||
+      pendingQuestion
+    ) {
+      clearToolActivityHold();
+    }
+
+    const toolActivityHeld = Boolean(
+      !toolActive &&
+        !streaming &&
+        !banner.detected &&
+        !effectiveDomMeta.awaitingUserDecisionCard &&
+        !pendingQuestion &&
+        effectiveDomMeta.latestTurnRole === 'assistant' &&
+        state.lastToolActiveAt > 0 &&
+        now - state.lastToolActiveAt < TOOL_ACTIVITY_HOLD_MS &&
+        state.quiescenceTimer != null,
+    );
+
+    if (streaming || toolActive || toolActivityHeld) {
       if (!state.streamStartedAt) {
         state.streamStartedAt = now;
         state.lastStreamGrowthAt = now;
@@ -2754,19 +3067,36 @@
 
     const streamingElapsedMs = state.streamStartedAt ? Math.max(0, now - state.streamStartedAt) : 0;
     const silentStreamMs =
-      (streaming || toolActive) && state.lastStreamGrowthAt
+      (streaming || toolActive || toolActivityHeld) && state.lastStreamGrowthAt
         ? Math.max(0, now - state.lastStreamGrowthAt)
         : 0;
     const streamHung = Boolean(streaming && !toolActive && silentStreamMs >= 45000);
 
     let activeToolLabel = null;
     if (toolActive) {
-      const spinnerTxt = String(effectiveAudit?.toolSpinner?.el?.textContent || '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      activeToolLabel = /agy|orchestrator/i.test(spinnerTxt)
-        ? 'Agy Gemini Orchestrator'
-        : spinnerTxt.slice(0, 64) || 'Tool';
+      const toolEl = effectiveAudit?.toolSpinner?.el || null;
+      const toolContainer = toolEl?.closest?.(TOOL_CONTAINER_SELECTOR);
+      const candidates = [
+        toolEl?.textContent,
+        toolEl?.getAttribute?.('aria-label'),
+        toolContainer?.getAttribute?.('aria-label'),
+        toolContainer?.textContent,
+      ]
+        .map((v) => String(v || '').replace(/\s+/g, ' ').trim())
+        .filter((v) => v.length > 0 && !GENERIC_TOOL_LABEL_RE.test(v));
+      const agyMatch = candidates.find((v) => /agy|orchestrator/i.test(v));
+      const shortMatch = candidates.find((v) => v.length >= 1 && v.length <= 48);
+      if (agyMatch) {
+        activeToolLabel = 'Agy Orchestrator';
+      } else if (shortMatch) {
+        activeToolLabel = shortMatch;
+      } else {
+        activeToolLabel = null;
+      }
+      state.lastToolActiveAt = now;
+      state.lastActiveToolLabel = activeToolLabel;
+    } else if (toolActivityHeld) {
+      activeToolLabel = state.lastActiveToolLabel || null;
     }
 
     const thoughtEl = effectiveAudit?.thoughtBlock?.el || null;
@@ -2792,7 +3122,7 @@
     let activity = 'idle';
     if (banner.detected) {
       activity = 'error';
-    } else if (toolActive) {
+    } else if (toolActive || toolActivityHeld) {
       activity = 'calling_tool';
     } else if (streaming) {
       activity = thoughtEl && rawRespLen === 0 ? 'thinking' : 'generating';
@@ -2810,7 +3140,7 @@
       truncationSignal ||
       (streaming
         ? { truncated: false, reason: null, continueButtonFound: false }
-        : detectResponseTruncation(baseText));
+        : detectResponseTruncation(baseText, getDoc(), { skipIdleHeuristics }));
 
     const telemetry = {
       activity,
@@ -2845,7 +3175,7 @@
       });
     }
 
-    if (streaming || toolActive) {
+    if (streaming || toolActive || toolActivityHeld) {
       startTelemetryTicker();
     } else {
       stopTelemetryTicker();
@@ -2865,17 +3195,56 @@
       const audit = auditSelectors();
       const streaming = isStreamingNow(audit);
       const toolActive = Boolean(audit?.toolSpinner?.found);
-      if (!streaming && !toolActive) {
+      const domMeta = inspectConversationDomMeta();
+      let tickPendingQuestion = streaming || toolActive ? null : state.lastPendingQuestion || null;
+      let tickBaseText = '';
+      if (!streaming && !toolActive && domMeta.latestTurnRole === 'assistant' && !domMeta.awaitingUserDecisionCard) {
+        const extractedTick = extractLatestAssistantText({
+          skipIfIdleUnchanged: true,
+          cachedChips: domMeta.chips,
+        });
+        tickBaseText = extractedTick.baseText || '';
+        if (!tickPendingQuestion && tickBaseText) {
+          const tickHash = fnv1aHash(`${state.chatId || ''}:${extractedTick.text}`);
+          const tickCls = classifyAssistantTurn(extractedTick.text, {
+            hasDecisionCard: domMeta.awaitingUserDecisionCard,
+            decisionCardReason: domMeta.decisionCardReason,
+          });
+          const detectedTickQ = computePendingQuestion({
+            streaming: false,
+            domMeta,
+            baseText: tickBaseText,
+            turnHash: tickHash,
+            classification: tickCls,
+          });
+          if (detectedTickQ) {
+            emitQuestionStateIfChanged(detectedTickQ, domMeta);
+            tickPendingQuestion = detectedTickQ;
+          }
+        }
+      }
+      const liveTelemetry = collectLiveTelemetry({
+        audit,
+        domMeta,
+        baseText: tickBaseText,
+        pendingQuestion: tickPendingQuestion,
+      });
+      if (!streaming && !toolActive && liveTelemetry.activity !== 'calling_tool') {
+        emitToDesktop('telemetry_tick', {
+          chatId: state.chatId,
+          url: getLocationHref(),
+          conversationTitle: extractConversationTitle(),
+          isStreaming: false,
+          liveTelemetry,
+        });
         stopTelemetryTicker();
         return;
       }
-      const domMeta = inspectConversationDomMeta();
-      const liveTelemetry = collectLiveTelemetry({ audit, domMeta });
       emitToDesktop('telemetry_tick', {
         chatId: state.chatId,
         url: getLocationHref(),
         conversationTitle: extractConversationTitle(),
-        isStreaming: streaming,
+        isStreaming: streaming || liveTelemetry.activity === 'calling_tool',
         liveTelemetry,
       });
     }, tickMs);
@@ -4596,6 +4965,9 @@
   }
 
   function emitDecisionCardIfChanged(domMeta) {
+    if (domMeta.awaitingUserDecisionCard) {
+      clearToolActivityHold();
+    }
     const sig = domMeta.awaitingUserDecisionCard
       ? JSON.stringify({ reason: domMeta.decisionCardReason, card: domMeta.decisionCard })
       : '';
@@ -4613,6 +4985,9 @@
 
   function emitQuestionStateIfChanged(pendingQuestion, domMeta = null) {
     const normalized = pendingQuestion || null;
+    if (normalized) {
+      clearToolActivityHold();
+    }
     const sig = buildPendingQuestionSignature(normalized);
     if (sig === state.lastPendingQuestionSignature) return;
     state.lastPendingQuestionSignature = sig;
@@ -4630,6 +5005,9 @@
 
   function emitPermissionStateIfChanged(pendingPermission, domMeta = null) {
     const normalized = pendingPermission || null;
+    if (normalized) {
+      clearToolActivityHold();
+    }
     const sig = buildPendingPermissionSignature(normalized);
     if (sig === state.lastPendingPermissionSignature) return;
     state.lastPendingPermissionSignature = sig;
@@ -4644,7 +5022,12 @@
     });
   }
 
-  function checkTurnQuiescence({ forceRecheck = false, audit: providedAudit = null, fromHeartbeat = false } = {}) {
+  function checkTurnQuiescence({
+    forceRecheck = false,
+    audit: providedAudit = null,
+    fromHeartbeat = false,
+    justFinishedStreaming = false,
+  } = {}) {
     if (isTornDown) return;
     if (forceRecheck) {
       state.pendingForceRecheck = true;
@@ -4661,11 +5044,12 @@
     const audit = providedAudit || auditSelectors();
     emitSelectorHealthIfChanged(audit.selectorHealth);
     const streamingNow = isStreamingNow(audit);
-    const wasStreaming = state.wasStreaming;
+    const wasStreaming = state.wasStreaming || justFinishedStreaming;
     state.wasStreaming = streamingNow;
     const livePerm = detectPendingPermission();
     emitPermissionStateIfChanged(livePerm);
     if (streamingNow) {
+      state.lastObservedChangedAt = Date.now();
       emitQuestionStateIfChanged(null, inspectConversationDomMeta());
       collectLiveTelemetry({ audit });
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), 1000);
@@ -4680,15 +5064,51 @@
     if (!text) {
       state.pendingForceRecheck = false;
       const domMeta = inspectConversationDomMeta();
-      const fallbackQuestion = computePendingQuestion({
-        streaming: false,
+      const holdToolGap =
+        domMeta.latestTurnRole === 'assistant' &&
+        !domMeta.awaitingUserDecisionCard &&
+        state.lastToolActiveAt > 0 &&
+        Date.now() - state.lastToolActiveAt < TOOL_ACTIVITY_HOLD_MS;
+      if (holdToolGap) {
+        const waitMs = Math.max(200, TOOL_ACTIVITY_HOLD_MS - (Date.now() - state.lastToolActiveAt));
+        state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), waitMs);
+        state.quiescenceTimer?.unref?.();
+      } else {
+        clearToolActivityHold();
+      }
+      const preserveStateQuestion = Boolean(
+        domMeta.latestTurnRole === 'assistant' &&
+          !domMeta.awaitingUserDecisionCard &&
+          (state.lastPendingQuestion || (domMeta.turnCount > 0 && state.lastObservedBaseText)),
+      );
+      const pendingQuestionForTelemetry = preserveStateQuestion
+        ? state.lastPendingQuestion || null
+        : computePendingQuestion({
+            streaming: false,
+            domMeta,
+            baseText: '',
+            turnHash: '',
+            classification: null,
+          });
+      if (!preserveStateQuestion) {
+        emitQuestionStateIfChanged(pendingQuestionForTelemetry, domMeta);
+      }
+      const hadActiveTicker = Boolean(state.telemetryTickTimer);
+      const liveTelemetry = collectLiveTelemetry({
+        audit,
         domMeta,
-        baseText: '',
-        turnHash: '',
-        classification: null,
+        baseText: preserveStateQuestion ? state.lastObservedBaseText || '' : '',
+        pendingQuestion: pendingQuestionForTelemetry,
       });
-      emitQuestionStateIfChanged(fallbackQuestion, domMeta);
-      collectLiveTelemetry({ audit, domMeta, baseText: '', pendingQuestion: fallbackQuestion });
+      if (hadActiveTicker && liveTelemetry.activity !== 'calling_tool' && !state.telemetryTickTimer) {
+        emitToDesktop('telemetry_tick', {
+          chatId: state.chatId,
+          url: getLocationHref(),
+          conversationTitle: extractConversationTitle(),
+          isStreaming: false,
+          liveTelemetry,
+        });
+      }
       return;
     }
     if (extracted.skipped) return;
@@ -4702,6 +5122,9 @@
       state.quiescenceTimer = setTimeout(() => checkTurnQuiescence(), state.quiescenceMs);
       state.quiescenceTimer?.unref?.();
       return;
+    }
+    if (wasStreaming) {
+      state.lastObservedChangedAt = now;
     }
     state.lastObservedBaseText = baseText;
     state.lastObservedRawTextContent = extracted.rawTextContent;
@@ -4735,6 +5158,7 @@
     const errorBanner = collectErrorBanner({ lastTurnText: baseText });
     const mcpToolFailure = detectMcpToolFailure(baseText, errorBanner);
     const truncationSignal = detectResponseTruncation(baseText);
+    clearToolActivityHold();
     const liveTelemetry = collectLiveTelemetry({
       audit,
       domMeta,
@@ -4776,7 +5200,6 @@
     state.mutationTimer = setTimeout(() => {
       if (isTornDown) return;
       syncChatUrl();
-      state.shadowRootCache = { root: null, ts: 0, roots: [] };
       const conversationTitle = emitConversationTitleIfChanged();
       const domMeta = inspectConversationDomMeta();
       emitDecisionCardIfChanged(domMeta);
@@ -4853,23 +5276,73 @@
       } else {
         state.lastDisconnectSignature = '';
       }
-      checkTurnQuiescence();
+      checkTurnQuiescence({ justFinishedStreaming });
+      if (!streaming && !state.quiescenceTimer) {
+        state.domMutatedSinceLastSettled = false;
+      }
     }, MUTATION_DEBOUNCE_MS);
     state.mutationTimer?.unref?.();
   }
 
-  function sendHeartbeat() {
+  function buildIdleHeartbeatSignature(payload) {
+    return JSON.stringify([
+      payload.chatId || '',
+      payload.url || '',
+      payload.conversationTitle || '',
+      Boolean(payload.hidden),
+      Boolean(payload.isStreaming),
+      Boolean(payload.userTypingActive),
+      Boolean(payload.quiescencePending),
+      payload.selectorHealth?.overall || '',
+      payload.disconnectSignal?.detected ? `${payload.disconnectSignal.reason || ''}:${payload.disconnectSignal.matchedPhrase || ''}` : '',
+      payload.latestTurnRole || '',
+      payload.mentionedCycleIds || [],
+      payload.mentionedConversationIds || [],
+      payload.continueChipLabel || '',
+      Boolean(payload.awaitingUserDecisionCard),
+      payload.decisionCardReason || '',
+      payload.pendingQuestion?.turnHash || '',
+      payload.pendingQuestion?.questionText || '',
+      payload.pendingPermission?.permissionHash || '',
+      payload.liveTelemetry?.activity || '',
+      payload.liveTelemetry?.turnCount || 0,
+      Boolean(payload.liveTelemetry?.contextHeavy),
+      Boolean(payload.liveTelemetry?.truncationSignal?.truncated),
+    ]);
+  }
+
+  function setActiveHeartbeatInterval(intervalMs) {
+    if (isTornDown || state.activeHeartbeatIntervalMs === intervalMs) return;
+    state.activeHeartbeatIntervalMs = intervalMs;
+    startHeartbeatTimer(intervalMs);
+  }
+
+  function snapHeartbeatToActive() {
+    state.consecutiveIdleHeartbeats = 0;
+    state.domMutatedSinceLastSettled = true;
+    if (!state.heartbeatMsExplicit && state.activeHeartbeatIntervalMs !== state.heartbeatMs) {
+      setActiveHeartbeatInterval(state.heartbeatMs);
+    }
+  }
+
+  function sendHeartbeat(options = {}) {
     if (isTornDown) return;
+    const forceEmit = Boolean(options && options.forceEmit);
     syncChatUrl();
-    state.shadowRootCache = { root: null, ts: 0, roots: [] };
     const doc = getDoc();
-    const audit = auditSelectors();
+    const isSettledIdle =
+      !state.wasStreaming &&
+      !state.quiescenceTimer &&
+      !state.domMutatedSinceLastSettled;
+    const audit = auditSelectors(state.customSelectors, { skipIdleHeuristics: isSettledIdle });
     emitSelectorHealthIfChanged(audit.selectorHealth);
     const streaming = isStreamingNow(audit);
     if (!streaming) {
       checkTurnQuiescence({ audit, fromHeartbeat: true });
+    } else {
+      state.domMutatedSinceLastSettled = true;
     }
-    const disconnectSignal = collectDisconnectSignal();
+    const disconnectSignal = collectDisconnectSignal({ skipIdleHeuristics: isSettledIdle && !streaming });
     const domMeta = inspectConversationDomMeta();
     const conversationTitle = emitConversationTitleIfChanged();
     emitDecisionCardIfChanged(domMeta);
@@ -4894,18 +5367,27 @@
         });
         const assistantText = extracted.text || '';
         baseText = extracted.baseText || '';
-        const turnHash = assistantText ? fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '';
-        const classification = classifyAssistantTurn(assistantText, {
-          hasDecisionCard: domMeta.awaitingUserDecisionCard,
-          decisionCardReason: domMeta.decisionCardReason,
-        });
-        pendingQuestion = computePendingQuestion({
-          streaming: false,
-          domMeta,
-          baseText,
-          turnHash,
-          classification,
-        });
+        if (
+          !assistantText &&
+          !baseText &&
+          (state.lastPendingQuestion || (domMeta.turnCount > 0 && state.lastObservedBaseText))
+        ) {
+          pendingQuestion = state.lastPendingQuestion || null;
+          baseText = state.lastObservedBaseText || '';
+        } else {
+          const turnHash = assistantText ? fnv1aHash(`${state.chatId || ''}:${assistantText}`) : '';
+          const classification = classifyAssistantTurn(assistantText, {
+            hasDecisionCard: domMeta.awaitingUserDecisionCard,
+            decisionCardReason: domMeta.decisionCardReason,
+          });
+          pendingQuestion = computePendingQuestion({
+            streaming: false,
+            domMeta,
+            baseText,
+            turnHash,
+            classification,
+          });
+        }
       }
     }
     emitQuestionStateIfChanged(pendingQuestion, domMeta);
@@ -4916,15 +5398,32 @@
       domMeta,
       baseText,
       pendingQuestion,
+      skipIdleHeuristics: isSettledIdle && !streaming,
     });
-    emitToDesktop('heartbeat', {
+    const userTypingActive = isUserTypingActive();
+    const quiescencePending = Boolean(state.quiescenceTimer);
+    const isIdleTurn = !streaming && !quiescencePending && !userTypingActive;
+    if (isIdleTurn) {
+      state.domMutatedSinceLastSettled = false;
+      state.consecutiveIdleHeartbeats += 1;
+      if (!state.heartbeatMsExplicit && state.consecutiveIdleHeartbeats >= 2) {
+        setActiveHeartbeatInterval(IDLE_HEARTBEAT_MS);
+      }
+    } else {
+      state.consecutiveIdleHeartbeats = 0;
+      if (!state.heartbeatMsExplicit && state.activeHeartbeatIntervalMs !== state.heartbeatMs) {
+        setActiveHeartbeatInterval(state.heartbeatMs);
+      }
+    }
+
+    const payload = {
       chatId: state.chatId,
       url: getLocationHref(),
       conversationTitle,
       hidden: Boolean(doc?.hidden),
       isStreaming: streaming,
-      userTypingActive: isUserTypingActive(),
-      quiescencePending: Boolean(state.quiescenceTimer),
+      userTypingActive,
+      quiescencePending,
       selectorAudit: audit,
       selectorHealth: audit.selectorHealth,
       disconnectSignal,
@@ -4940,7 +5439,25 @@
       pendingQuestion,
       pendingPermission,
       liveTelemetry,
-    });
+    };
+
+    const now = Date.now();
+    if (isIdleTurn && !forceEmit) {
+      const sig = buildIdleHeartbeatSignature(payload);
+      if (
+        sig === state.lastIdleHeartbeatSig &&
+        state.lastHeartbeatEmittedAt > 0 &&
+        now - state.lastHeartbeatEmittedAt < HEARTBEAT_KEEPALIVE_MS
+      ) {
+        return;
+      }
+      state.lastIdleHeartbeatSig = sig;
+      state.lastHeartbeatEmittedAt = now;
+    } else {
+      state.lastIdleHeartbeatSig = '';
+      state.lastHeartbeatEmittedAt = now;
+    }
+    emitToDesktop('heartbeat', payload);
   }
 
   function markUserTypingActivity() {
@@ -5069,17 +5586,30 @@
       }
     };
     const onVisibilityChange = () => {
-      if (!isTornDown) sendHeartbeat();
+      if (!isTornDown) {
+        snapHeartbeatToActive();
+        sendHeartbeat({ forceEmit: true });
+      }
+    };
+    const onWindowFocus = () => {
+      if (!isTornDown) {
+        snapHeartbeatToActive();
+      }
     };
     permissionClickHandler = onPermissionClick;
     visibilityChangeHandler = onVisibilityChange;
+    focusHandler = onWindowFocus;
     doc.addEventListener('click', onPermissionClick, true);
     doc.addEventListener('visibilitychange', onVisibilityChange, false);
+    if (typeof root.addEventListener === 'function') {
+      root.addEventListener('focus', onWindowFocus, false);
+    }
   }
 
-  function startHeartbeatTimer() {
+  function startHeartbeatTimer(intervalMs = state.activeHeartbeatIntervalMs || state.heartbeatMs) {
     clearInterval(heartbeatTimer);
-    heartbeatTimer = setInterval(sendHeartbeat, state.heartbeatMs);
+    state.activeHeartbeatIntervalMs = intervalMs;
+    heartbeatTimer = setInterval(sendHeartbeat, intervalMs);
     heartbeatTimer?.unref?.();
   }
 
@@ -5087,15 +5617,19 @@
     if (nextConfig && typeof nextConfig === 'object') {
       if (nextConfig.customSelectors && typeof nextConfig.customSelectors === 'object') {
         state.customSelectors = { ...DEFAULT_SELECTORS, ...nextConfig.customSelectors };
+        state.domMutatedSinceLastSettled = true;
       }
       const nextQuiescence = Number(nextConfig.quiescenceMs);
       if (Number.isFinite(nextQuiescence) && nextQuiescence >= 200) {
         state.quiescenceMs = nextQuiescence;
       }
       const nextHeartbeat = Number(nextConfig.heartbeatMs);
-      if (Number.isFinite(nextHeartbeat) && nextHeartbeat >= 500 && nextHeartbeat !== state.heartbeatMs) {
+      if (Number.isFinite(nextHeartbeat) && nextHeartbeat >= 500) {
+        state.heartbeatMsExplicit = true;
+        const changed = nextHeartbeat !== state.heartbeatMs || state.activeHeartbeatIntervalMs !== nextHeartbeat;
         state.heartbeatMs = nextHeartbeat;
-        if (!isTornDown) startHeartbeatTimer();
+        state.activeHeartbeatIntervalMs = nextHeartbeat;
+        if (changed && !isTornDown) startHeartbeatTimer(nextHeartbeat);
       }
       const nextTickMs = Number(nextConfig.telemetryTickMs);
       if (Number.isFinite(nextTickMs) && nextTickMs >= 100) {
@@ -5156,26 +5690,17 @@
         doc.removeEventListener('visibilitychange', visibilityChangeHandler, false);
       }
     }
+    if (focusHandler && typeof root.removeEventListener === 'function') {
+      root.removeEventListener('focus', focusHandler, false);
+    }
     domReadyHandler = null;
     typingHandler = null;
     decisionInteractionHandler = null;
     localLinkClickHandler = null;
     permissionClickHandler = null;
     visibilityChangeHandler = null;
-    state.pendingForceRecheck = false;
-    state.pendingMentionBody = '';
-    state.lastObservedBaseText = '';
-    state.lastObservedRawTextContent = '';
-    state.lastPendingQuestion = null;
-    state.lastPendingQuestionSignature = '';
-    state.lastPendingPermission = null;
-    state.lastPendingPermissionSignature = '';
-    state.wasStreaming = false;
-    state.streamStartedAt = 0;
-    state.lastStreamGrowthAt = 0;
-    state.lastStreamResponseChars = 0;
-    state.streamHungEmitted = false;
-    state.shadowRootCache = { root: null, ts: 0, roots: [] };
+    focusHandler = null;
+    resetChatScopedState({ clearSettledHistory: false });
     if (root.__AGY_GEMINI_BRIDGE__ === bridgeApi) {
       delete root.__AGY_GEMINI_BRIDGE__;
     }
@@ -5191,7 +5716,11 @@
     const target = d?.documentElement || d;
     if (!target) return;
     observer?.disconnect?.();
-    observer = new root.MutationObserver(() => {
+    observer = new root.MutationObserver((records) => {
+      if (mutationRecordsAffectShadowRoots(records)) {
+        state.shadowRootCache = { root: null, ts: 0, roots: [] };
+      }
+      snapHeartbeatToActive();
       scheduleDomInspection();
     });
     try {

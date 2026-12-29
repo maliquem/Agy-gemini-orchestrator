@@ -378,6 +378,7 @@ function renderSnapshot() {
           coordination: snap.bridgeStatus?.coordination || null,
           chatId,
           boundRepo: cfg.boundRepo || '',
+          mentionedCycleIds: snap.activeTabRuntime?.mentionedCycleIds || [],
         })
       : { mirror: false, reason: null };
   let mirrorBadge = $('desktop-mirror-badge');

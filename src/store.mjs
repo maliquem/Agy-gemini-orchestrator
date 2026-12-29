@@ -198,6 +198,9 @@ export class OrchestratorStore {
       ...(cycle.worktreePath ? { worktreePath: cycle.worktreePath } : {}),
       ...(cycle.worktreeBranch ? { worktreeBranch: cycle.worktreeBranch } : {}),
       ...(cycle.worktreeGroup ? { worktreeGroup: cycle.worktreeGroup } : {}),
+      ...(cycle.planQueueId ? { planQueueId: cycle.planQueueId } : {}),
+      ...(Number.isInteger(cycle.planQueueIndex) ? { planQueueIndex: cycle.planQueueIndex } : {}),
+      ...(Number.isInteger(cycle.planQueueTotal) ? { planQueueTotal: cycle.planQueueTotal } : {}),
       status: cycle.status,
       iteration: cycle.iteration,
       maxIterations: cycle.maxIterations,
@@ -682,6 +685,12 @@ export class OrchestratorStore {
     this.reloadIfChanged();
 
     const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
+    const activePlanQueueIds = new Set();
+    for (const c of this.state.cycles) {
+      if (c && c.planQueueId && !TERMINAL_STATUSES.has(c.status)) {
+        activePlanQueueIds.add(c.planQueueId);
+      }
+    }
     let keepSet = null;
     if (normPolicy === 'keep3') {
       const terminals = [];
@@ -735,6 +744,10 @@ export class OrchestratorStore {
 
     for (const c of this.state.cycles) {
       if (!TERMINAL_STATUSES.has(c.status) || (excluded && excluded.has(c.id))) {
+        kept.push(c);
+        continue;
+      }
+      if (c.planQueueId && activePlanQueueIds.has(c.planQueueId)) {
         kept.push(c);
         continue;
       }
@@ -835,11 +848,23 @@ export class OrchestratorStore {
     immutableFiles = [],
     contextFiles = [],
     enforceEvidenceGate,
+    initialStatus = 'planned',
+    planQueueId = '',
+    planQueueIndex = null,
+    planQueueTotal = null,
   }) {
     const now = new Date().toISOString();
     const resolvedWorktree = worktreePath ? path.resolve(worktreePath) : '';
     const resolvedBaseRepo = baseRepo ? path.resolve(baseRepo) : path.resolve(repo);
     const effectiveRepo = resolvedWorktree || resolvedBaseRepo;
+    const normalizedInitialStatus = initialStatus === 'queued' ? 'queued' : 'planned';
+    const cleanPlanQueueId = String(planQueueId || '').trim();
+    const parsedQueueIndex =
+      planQueueIndex !== null && planQueueIndex !== undefined && planQueueIndex !== '' ? Number(planQueueIndex) : NaN;
+    const parsedQueueTotal =
+      planQueueTotal !== null && planQueueTotal !== undefined && planQueueTotal !== '' ? Number(planQueueTotal) : NaN;
+    const cleanPlanQueueIndex = Number.isInteger(parsedQueueIndex) && parsedQueueIndex >= 0 ? parsedQueueIndex : null;
+    const cleanPlanQueueTotal = Number.isInteger(parsedQueueTotal) && parsedQueueTotal >= 1 ? parsedQueueTotal : null;
     const cycle = {
       id: `cyc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
       title: String(title || 'Carbon Task').trim().slice(0, 140),
@@ -848,6 +873,9 @@ export class OrchestratorStore {
       ...(resolvedWorktree ? { baseRepo: resolvedBaseRepo, worktreePath: resolvedWorktree } : {}),
       ...(worktreeBranch ? { worktreeBranch: String(worktreeBranch).trim() } : {}),
       ...(worktreeGroup ? { worktreeGroup: String(worktreeGroup).trim() } : {}),
+      ...(cleanPlanQueueId ? { planQueueId: cleanPlanQueueId } : {}),
+      ...(cleanPlanQueueIndex !== null ? { planQueueIndex: cleanPlanQueueIndex } : {}),
+      ...(cleanPlanQueueTotal !== null ? { planQueueTotal: cleanPlanQueueTotal } : {}),
       executorModel,
       ...(autoAnalise !== undefined ? { autoAnalise: Boolean(autoAnalise) } : {}),
       ...(goldQualityMode !== undefined ? { goldQualityMode: String(goldQualityMode) } : {}),
@@ -859,7 +887,7 @@ export class OrchestratorStore {
       contextFiles: sanitizeStringList(contextFiles, 20, 300),
       ...(enforceEvidenceGate !== undefined ? { enforceEvidenceGate: Boolean(enforceEvidenceGate) } : {}),
       autoEvidenceRetries: 0,
-      status: 'planned',
+      status: normalizedInitialStatus,
       iteration: 0,
       maxIterations: Math.max(1, Math.min(5, Number(maxIterations) || 3)),
       conversationId: null,
@@ -995,16 +1023,50 @@ export class OrchestratorStore {
     this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'conversation_bound'));
   }
 
+  setQueuedCycleReady(cycleId) {
+    const cycle = this.getCycle(cycleId);
+    if (!cycle) return null;
+    if (cycle.status !== 'queued') return cycle;
+    cycle.status = 'planned';
+    cycle.updatedAt = new Date().toISOString();
+    this._persist();
+    this._emitEvent('cycle_updated', this._buildCycleEventPayload(cycle, 'ready'));
+    return cycle;
+  }
+
+  emitCycleStallWarning(cycleId, payload = {}) {
+    const id = String(cycleId || payload?.cycleId || '').trim();
+    if (!id) return;
+    this._emitEvent('cycle_stall_warning', {
+      cycleId: id,
+      ...payload,
+    });
+  }
+
   supersedeIdleRepoCycles(targetCycle, { excludeCycleIds = null, nowIso = new Date().toISOString(), persist = true } = {}) {
     const repoKey = normalizeRepoKey(targetCycle?.repo);
     if (!repoKey || !Array.isArray(this.state?.cycles)) return [];
     const excluded = excludeCycleIds instanceof Map || excludeCycleIds instanceof Set ? excludeCycleIds : null;
+    const targetQueueId = String(targetCycle?.planQueueId || '').trim();
+    const activePlanQueueIds = new Set();
+    for (const c of this.state.cycles) {
+      if (!c || !c.planQueueId) continue;
+      if (c.status === 'executing' || (excluded && excluded.has(c.id))) {
+        activePlanQueueIds.add(c.planQueueId);
+      }
+    }
     const superseded = [];
     for (const c of this.state.cycles) {
       if (!c || c.id === targetCycle.id) continue;
       if (normalizeRepoKey(c.repo) !== repoKey) continue;
-      if (!IDLE_SUPERSEDABLE_STATUSES.has(c.status)) continue;
       if (excluded && excluded.has(c.id)) continue;
+      const cQueueId = String(c.planQueueId || '').trim();
+      if (targetQueueId && cQueueId === targetQueueId) continue;
+      if (c.status === 'queued') {
+        if (cQueueId && activePlanQueueIds.has(cQueueId)) continue;
+      } else if (!IDLE_SUPERSEDABLE_STATUSES.has(c.status)) {
+        continue;
+      }
       c.status = 'superseded';
       c.supersededBy = targetCycle.id;
       c.supersededAt = nowIso;
@@ -1056,10 +1118,12 @@ export class OrchestratorStore {
         return a.idx - b.idx;
       });
       const newest = entries[0].cycle;
+      const newestQueueId = String(newest?.planQueueId || '').trim();
       for (let i = 1; i < entries.length; i++) {
         const older = entries[i].cycle;
         if (!IDLE_SUPERSEDABLE_STATUSES.has(older.status)) continue;
         if (excluded && excluded.has(older.id)) continue;
+        if (newestQueueId && String(older.planQueueId || '').trim() === newestQueueId) continue;
         older.status = 'superseded';
         older.supersededBy = newest.id;
         older.supersededAt = nowIso;

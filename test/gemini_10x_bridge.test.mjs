@@ -45,9 +45,21 @@ function matchesSingleSelector(el, part) {
   if (part === '[data-message-author-role="model"]' && el.getAttribute('data-message-author-role') === 'model') return true;
   if (part === '[role="button"]' && el.getAttribute('role') === 'button') return true;
   if (part === '[role="option"]' && el.getAttribute('role') === 'option') return true;
+  if (part === '[role="radio"]' && el.getAttribute('role') === 'radio') return true;
   if (part === '[role="menuitem"]' && el.getAttribute('role') === 'menuitem') return true;
   if (part === '[role="progressbar"]' && el.getAttribute('role') === 'progressbar') return true;
+  if (part === '[role="alert"]' && el.getAttribute('role') === 'alert') return true;
+  if (part === '[role="dialog"]' && el.getAttribute('role') === 'dialog') return true;
+  if (part === '[role="alertdialog"]' && el.getAttribute('role') === 'alertdialog') return true;
+  if (part === 'tool-call-indicator mat-progress-bar' && tag === 'mat-progress-bar' && el._ancestors?.some((a) => a.tagName === 'TOOL-CALL-INDICATOR')) return true;
+  if (part === 'tool-call-indicator mat-spinner' && tag === 'mat-spinner' && el._ancestors?.some((a) => a.tagName === 'TOOL-CALL-INDICATOR')) return true;
+  if (part === 'tool-call-indicator [aria-busy="true"]' && el.getAttribute('aria-busy') === 'true' && el._ancestors?.some((a) => a.tagName === 'TOOL-CALL-INDICATOR')) return true;
   if (part === '[aria-busy="true"]' && el.getAttribute('aria-busy') === 'true') return true;
+  if (part === '[data-test-id*="tool" i]' && /tool/i.test(el.getAttribute('data-test-id') || '')) return true;
+  if (part === '[data-test-id*="extension" i]' && /extension/i.test(el.getAttribute('data-test-id') || '')) return true;
+  if (part === '[data-test-id*="quota" i]' && /quota/i.test(el.getAttribute('data-test-id') || '')) return true;
+  if (part === '[data-test-id*="storage" i]' && /storage/i.test(el.getAttribute('data-test-id') || '')) return true;
+  if (part === '[class*="quota" i]' && /quota/i.test(el.getAttribute('class') || '')) return true;
   if (part === '[data-test-id="bard-mode-menu-button"]' && el.getAttribute('data-test-id') === 'bard-mode-menu-button') return true;
   if (part === '[data-test-id="gem-title"]' && el.getAttribute('data-test-id') === 'gem-title') return true;
   if (part === '.cdk-overlay-container [role="option"]' && el.getAttribute('role') === 'option') return true;
@@ -269,6 +281,7 @@ function createBridge10xHarness({
   const emittedEvents = [];
   const intervals = [];
   const timeouts = [];
+  const observerCallbacks = [];
 
   const DateProxy = nowFn
     ? class extends Date {
@@ -309,7 +322,12 @@ function createBridge10xHarness({
     location: { href: initialUrl },
     __AGY_DESKTOP_EMIT__: (ev, payload) => emittedEvents.push({ ev, payload }),
     MutationObserver: class {
-      observe() {}
+      constructor(cb) {
+        this._cb = cb;
+      }
+      observe() {
+        observerCallbacks.push(this._cb);
+      }
       disconnect() {}
     },
     document: {
@@ -341,6 +359,9 @@ function createBridge10xHarness({
     },
     setUrl(url) {
       sandbox.location.href = url;
+    },
+    triggerMutation() {
+      for (const cb of observerCallbacks) cb([]);
     },
     cleanup() {
       bridge?.teardown?.();
@@ -876,7 +897,7 @@ test('6. liveTelemetry, streaming-only telemetry_tick, stream_hung_detected (45s
 
     const snapTool = harness.bridge.pullSnapshot();
     assert.equal(snapTool.liveTelemetry.activity, 'calling_tool');
-    assert.equal(snapTool.liveTelemetry.activeToolLabel, 'Agy Gemini Orchestrator');
+    assert.equal(snapTool.liveTelemetry.activeToolLabel, 'Agy Orchestrator');
     assert.equal(snapTool.liveTelemetry.detectedModel, '2.5 Pro');
     assert.equal(snapTool.liveTelemetry.isGem, true);
     assert.equal(snapTool.liveTelemetry.gemId, 'my_custom_gem_99');
@@ -1061,3 +1082,1009 @@ test('8. Trusted-Types static check on upgraded gemini_dom_bridge.js', () => {
   assert.equal(/\bdocument\.write\b/i.test(src), false);
   assert.equal(/\bchrome\.runtime\b/i.test(src), false);
 });
+
+test('9. Completed tool-call-indicator, unrelated Cancelar button, and historical spinner do NOT keep isStreamingNow stuck', () => {
+  const comp = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 500 });
+  const cancelBtn = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Cancelar' },
+    text: 'Cancelar',
+    order: 501,
+  });
+  const dialog = makeDomEl({ tagName: 'DIV', attrs: { role: 'dialog' }, order: 502 });
+  const dialogStopBtn = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Stop recording' },
+    text: 'Stop',
+    order: 503,
+    ancestors: [dialog],
+  });
+  dialog.children.push(dialogStopBtn);
+
+  // Earlier turn (historical) still contains an old spinner
+  const oldResp = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 10 });
+  const oldSpinner = makeDomEl({
+    tagName: 'MAT-PROGRESS-BAR',
+    attrs: { role: 'progressbar' },
+    order: 11,
+    ancestors: [oldResp],
+  });
+  const oldMsg = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'Earlier turn text',
+    order: 12,
+    ancestors: [oldResp],
+  });
+  oldResp.children.push(oldSpinner, oldMsg);
+
+  // Latest turn has a COMPLETED bare <tool-call-indicator> ("Agy Gemini Orchestrator") with no active spinner
+  const latestResp = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 100 });
+  const completedToolCard = makeDomEl({
+    tagName: 'TOOL-CALL-INDICATOR',
+    text: 'Agy Gemini Orchestrator',
+    order: 101,
+    ancestors: [latestResp],
+  });
+  const latestMsg = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'Dispatched cyc_my5w1tfy_022f83 and waiting for Antigravity.',
+    order: 102,
+    ancestors: [latestResp],
+  });
+  latestResp.appendChild(completedToolCard);
+  latestResp.appendChild(latestMsg);
+
+  const harness = createBridge10xHarness({
+    initialNodes: [oldResp, oldSpinner, oldMsg, latestResp, completedToolCard, latestMsg, comp, cancelBtn, dialog, dialogStopBtn],
+    initialUrl: 'https://gemini.google.com/app/chat_stuck_check',
+  });
+
+  try {
+    const idleSnap = harness.bridge.pullSnapshot();
+    assert.equal(idleSnap.isStreaming, false, 'Completed tool-call-indicator + Cancelar + dialog stop + historical spinner must NOT keep isStreaming true');
+    assert.equal(idleSnap.liveTelemetry.activity, 'idle');
+    assert.equal(idleSnap.selectorAudit.stopButton.found, false);
+    assert.equal(idleSnap.selectorAudit.toolSpinner.found, false);
+    assert.deepEqual(Array.from(idleSnap.mentionedCycleIds), ['cyc_my5w1tfy_022f83']);
+
+    // Now add an active mat-progress-bar inside the latest turn's tool-call-indicator -> MUST detect active streaming
+    const activeBar = makeDomEl({
+      tagName: 'MAT-PROGRESS-BAR',
+      attrs: { role: 'progressbar' },
+      order: 103,
+      ancestors: [completedToolCard, latestResp],
+    });
+    completedToolCard.children.push(activeBar);
+    harness.setNodes([
+      oldResp,
+      oldSpinner,
+      oldMsg,
+      latestResp,
+      completedToolCard,
+      activeBar,
+      latestMsg,
+      comp,
+      cancelBtn,
+      dialog,
+      dialogStopBtn,
+    ]);
+
+    const activeSnap = harness.bridge.pullSnapshot();
+    assert.equal(activeSnap.isStreaming, true, 'Active spinner inside latest turn tool-call-indicator must report isStreaming === true');
+    assert.equal(activeSnap.liveTelemetry.activity, 'calling_tool');
+    assert.equal(activeSnap.selectorAudit.toolSpinner.found, true);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('10. gemini_dom_bridge.js short-circuits cleanly in subframes and /_/ utility paths while running in top-level frames', () => {
+  const bridgeSrc = fs.readFileSync(BRIDGE_PATH, 'utf8');
+
+  function runWithFrameSetup(setupFn) {
+    const emitted = [];
+    let intervalCount = 0;
+    let observerCount = 0;
+    let listenerCount = 0;
+    const doc = {
+      readyState: 'complete',
+      documentElement: { nodeType: 1 },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {
+        listenerCount += 1;
+      },
+      removeEventListener: () => {},
+    };
+    const sandbox = {
+      URL,
+      JSON,
+      String,
+      Number,
+      Boolean,
+      Array,
+      Object,
+      Map,
+      Set,
+      RegExp,
+      Promise,
+      Error,
+      Date,
+      Math,
+      Node: NodeConst,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => {
+        intervalCount += 1;
+        return intervalCount;
+      },
+      clearInterval: () => {},
+      MutationObserver: class {
+        constructor() {
+          observerCount += 1;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      document: doc,
+      location: {
+        href: 'https://gemini.google.com/app/chat_top_1',
+        pathname: '/app/chat_top_1',
+        hostname: 'gemini.google.com',
+      },
+      __AGY_WEBVIEW_LABEL__: 'gemini-1',
+      __AGY_DESKTOP_EMIT__: (event, payload) => emitted.push({ event, payload }),
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    setupFn(sandbox, ctx);
+    vm.runInContext(bridgeSrc, ctx);
+    return { sandbox, emitted, intervalCount, observerCount, listenerCount };
+  }
+
+  // 1. Subframe (self !== top)
+  const sub = runWithFrameSetup((s) => {
+    s.top = { name: 'top' };
+    s.self = s;
+  });
+  assert.equal(sub.sandbox.__AGY_GEMINI_BRIDGE__, undefined);
+  assert.equal(sub.intervalCount, 0);
+  assert.equal(sub.observerCount, 0);
+  assert.equal(sub.listenerCount, 0);
+  assert.equal(sub.emitted.length, 0);
+
+  // 2. Cross-origin top getter throwing
+  const cross = runWithFrameSetup((s, ctx) => {
+    s.self = s;
+    vm.runInContext(
+      "Object.defineProperty(globalThis, 'top', { get() { throw new Error('Blocked cross-origin frame access'); } });",
+      ctx,
+    );
+  });
+  assert.equal(cross.sandbox.__AGY_GEMINI_BRIDGE__, undefined);
+  assert.equal(cross.intervalCount, 0);
+  assert.equal(cross.observerCount, 0);
+  assert.equal(cross.listenerCount, 0);
+  assert.equal(cross.emitted.length, 0);
+
+  // 3. Utility path (/_/bscframe) with explicit pathname even when self === top
+  const bscPath = runWithFrameSetup((s) => {
+    s.top = s;
+    s.self = s;
+    s.location = {
+      href: 'https://gemini.google.com/_/bscframe',
+      pathname: '/_/bscframe',
+      hostname: 'gemini.google.com',
+    };
+  });
+  assert.equal(bscPath.sandbox.__AGY_GEMINI_BRIDGE__, undefined);
+  assert.equal(bscPath.intervalCount, 0);
+  assert.equal(bscPath.observerCount, 0);
+  assert.equal(bscPath.listenerCount, 0);
+  assert.equal(bscPath.emitted.length, 0);
+
+  // 4. Utility path (/_/bscframe) when only location.href is provided
+  const bscHrefOnly = runWithFrameSetup((s) => {
+    s.location = {
+      href: 'https://gemini.google.com/_/bscframe?origin=https%3A%2F%2Fgemini.google.com',
+    };
+  });
+  assert.equal(bscHrefOnly.sandbox.__AGY_GEMINI_BRIDGE__, undefined);
+  assert.equal(bscHrefOnly.intervalCount, 0);
+  assert.equal(bscHrefOnly.emitted.length, 0);
+
+  // 5. Top-level frame (self === top) on normal /app/<chatId> runs normally
+  const topFrame = runWithFrameSetup((s) => {
+    s.top = s;
+    s.self = s;
+  });
+  assert.ok(topFrame.sandbox.__AGY_GEMINI_BRIDGE__);
+  assert.ok(topFrame.intervalCount >= 1);
+  assert.ok(topFrame.observerCount >= 1);
+  assert.ok(topFrame.emitted.some((e) => e.event === 'bridge_ready'));
+  topFrame.sandbox.__AGY_GEMINI_BRIDGE__.teardown();
+});
+
+test('14. sendHeartbeat preserves pendingQuestion across transient empty assistant DOM extract', () => {
+  const bridgeSrc = fs.readFileSync(BRIDGE_PATH, 'utf8');
+  const emitted = [];
+  let heartbeatFn = null;
+
+  const userTurn = makeDomEl({
+    tagName: 'USER-QUERY',
+    attrs: { 'data-message-author-role': 'user' },
+    text: 'Execute the plan',
+    order: 1,
+  });
+  const modelWrap = makeDomEl({
+    tagName: 'MODEL-RESPONSE',
+    attrs: { 'data-message-author-role': 'model' },
+    order: 2,
+  });
+  const modelMsg = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'Você quer que eu aplique essa migração agora?',
+    order: 3,
+    ancestors: [modelWrap],
+  });
+  modelWrap.appendChild(modelMsg);
+
+  let activeNodes = [userTurn, modelWrap, modelMsg];
+  const doc = {
+    hidden: false,
+    title: 'Gemini',
+    hasFocus: () => false,
+    documentElement: { clientWidth: 1280, clientHeight: 800 },
+    body: makeDomEl({ tagName: 'BODY' }),
+    querySelectorAll(sel) {
+      return activeNodes.filter((n) => matchesSel(n, sel));
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    console,
+    Date,
+    URL,
+    Node: NodeConst,
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: (fn, ms) => {
+      if (ms >= 3000) heartbeatFn = fn;
+      return 1;
+    },
+    clearInterval: () => {},
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    document: doc,
+    location: {
+      href: 'https://gemini.google.com/app/chat_hb_flap',
+      pathname: '/app/chat_hb_flap',
+      hostname: 'gemini.google.com',
+    },
+    __AGY_WEBVIEW_LABEL__: 'gemini-hb',
+    __AGY_DESKTOP_EMIT__: (event, payload) => emitted.push({ event, payload }),
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(bridgeSrc, ctx);
+  assert.equal(typeof heartbeatFn, 'function');
+
+  // 1. Initial heartbeat detects the assistant question
+  heartbeatFn();
+  const hb1 = [...emitted].reverse().find((e) => e.event === 'heartbeat');
+  assert.ok(hb1?.payload?.pendingQuestion, 'Initial heartbeat should detect pendingQuestion');
+  const qEventsBefore = emitted.filter((e) => e.event === 'question_state_changed').length;
+
+  // 2. Simulate transient empty text during minimized DOM re-layout/virtualization
+  modelMsg.textContent = '';
+  heartbeatFn();
+  const hb2 = [...emitted].reverse().find((e) => e.event === 'heartbeat');
+  assert.ok(
+    hb2?.payload?.pendingQuestion,
+    'Heartbeat with transient empty assistant extract must preserve state.lastPendingQuestion',
+  );
+  assert.equal(
+    hb2.payload.pendingQuestion.questionText,
+    hb1.payload.pendingQuestion.questionText,
+  );
+  const qEventsAfter = emitted.filter((e) => e.event === 'question_state_changed').length;
+  assert.equal(
+    qEventsAfter,
+    qEventsBefore,
+    'Transient empty assistant extract must not emit question_state_changed(null)',
+  );
+
+  sandbox.__AGY_GEMINI_BRIDGE__.teardown();
+});
+
+test('15. isElementEffectivelyVisible allows 0x0 rects only when minimized/0x0 viewport and still enforces CSS hiding', () => {
+  const stopBtn = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Stop response' },
+    rect: { width: 0, height: 0, bottom: 0 },
+    order: 1,
+  });
+  const hiddenStopBtn = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Stop response', 'aria-hidden': 'true' },
+    rect: { width: 0, height: 0, bottom: 0 },
+    order: 2,
+  });
+
+  const h = createBridge10xHarness({ initialNodes: [stopBtn, hiddenStopBtn] });
+  try {
+    // 1. Visible desktop viewport (doc.hidden=false, 1280x800): 0x0 rect MUST be rejected
+    h.sandbox.document.hidden = false;
+    h.sandbox.innerWidth = 1280;
+    h.sandbox.innerHeight = 800;
+    h.sandbox.document.documentElement = { clientWidth: 1280, clientHeight: 800 };
+    assert.equal(h.bridge.logic.auditSelectors().stopButton.found, false);
+
+    // 2. Minimized host with CalculateNativeWinOcclusion disabled (doc.hidden=false, viewport 0x0):
+    // non-CSS-hidden control MUST be treated as visible so actuation succeeds
+    h.sandbox.innerWidth = 0;
+    h.sandbox.innerHeight = 0;
+    h.sandbox.document.documentElement = { clientWidth: 0, clientHeight: 0 };
+    assert.equal(h.bridge.logic.auditSelectors().stopButton.found, true);
+
+    // 3. Even with 0x0 viewport, explicit aria-hidden/hidden/display:none is still rejected
+    h.setNodes([hiddenStopBtn]);
+    assert.equal(h.bridge.logic.auditSelectors().stopButton.found, false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('16. toolSpinner rejects determinate/quota progress bars & static post-turn chips, resolves ancestor label, and holds inter-tool gaps without delaying turn_settled', async () => {
+  let fakeNow = 10_000;
+  const userQ = makeDomEl({ tagName: 'USER-QUERY', text: 'Run Agy check', order: 10 });
+  const latestResp = makeDomEl({ tagName: 'MODEL-RESPONSE', order: 20 });
+  const completedCard = makeDomEl({
+    tagName: 'TOOL-CALL-INDICATOR',
+    order: 21,
+    ancestors: [latestResp],
+  });
+  const staticChip = makeDomEl({
+    tagName: 'SPAN',
+    text: 'Usando Agy Gemini Orchestrator',
+    order: 22,
+    ancestors: [completedCard, latestResp],
+  });
+  completedCard.children.push(staticChip);
+
+  const detMatBar = makeDomEl({
+    tagName: 'MAT-PROGRESS-BAR',
+    attrs: { mode: 'determinate', role: 'progressbar' },
+    order: 23,
+    ancestors: [completedCard, latestResp],
+  });
+  const detAriaBar = makeDomEl({
+    tagName: 'DIV',
+    attrs: { role: 'progressbar', 'aria-valuenow': '80' },
+    order: 24,
+    ancestors: [latestResp],
+  });
+  const footerEl = makeDomEl({ tagName: 'FOOTER', order: 50 });
+  const quotaProgress = makeDomEl({
+    tagName: 'DIV',
+    attrs: { role: 'progressbar' },
+    order: 51,
+    ancestors: [footerEl],
+  });
+  footerEl.children.push(quotaProgress);
+
+  const latestMsg = makeDomEl({
+    tagName: 'MESSAGE-CONTENT',
+    text: 'All checks passed.',
+    order: 30,
+    ancestors: [latestResp],
+  });
+  latestResp.children.push(completedCard, detMatBar, detAriaBar, latestMsg);
+  const comp = makeDomEl({ tagName: 'DIV', attrs: { contenteditable: 'true', role: 'textbox' }, order: 500 });
+
+  const h = createBridge10xHarness({
+    initialNodes: [
+      userQ,
+      latestResp,
+      completedCard,
+      staticChip,
+      detMatBar,
+      detAriaBar,
+      latestMsg,
+      footerEl,
+      quotaProgress,
+      comp,
+    ],
+    nowFn: () => fakeNow,
+  });
+
+  try {
+    // 1. Determinate progress bars, footer quota bar, and static "Usando Agy..." chip must NOT trigger calling_tool
+    const idleSnap = h.bridge.pullSnapshot();
+    assert.equal(idleSnap.selectorAudit.toolSpinner.found, false);
+    assert.equal(idleSnap.isStreaming, false);
+    assert.equal(idleSnap.liveTelemetry.activity, 'idle');
+
+    // 2. When latest turn is user-query, footer/user-query progress bars must NOT trigger calling_tool
+    const newUserQ = makeDomEl({ tagName: 'USER-QUERY', text: 'Next request', order: 40 });
+    const userScopedSpinner = makeDomEl({
+      tagName: 'MAT-PROGRESS-BAR',
+      attrs: { role: 'progressbar' },
+      order: 41,
+      ancestors: [newUserQ],
+    });
+    newUserQ.children.push(userScopedSpinner);
+    h.setNodes([newUserQ, userScopedSpinner, footerEl, quotaProgress, comp]);
+    const userTurnSnap = h.bridge.pullSnapshot();
+    assert.equal(userTurnSnap.selectorAudit.toolSpinner.found, false);
+    assert.equal(userTurnSnap.liveTelemetry.activity, 'idle');
+
+    // 3. Active <tool-call-indicator> with inner empty <mat-spinner aria-label="Loading response"> resolves label from ancestor indicator
+    const activeCard = makeDomEl({
+      tagName: 'TOOL-CALL-INDICATOR',
+      text: 'Using Agy Gemini Orchestrator',
+      order: 61,
+      ancestors: [latestResp],
+    });
+    const innerSpinner = makeDomEl({
+      tagName: 'MAT-SPINNER',
+      attrs: { role: 'progressbar', 'aria-label': 'Loading response' },
+      text: '',
+      order: 62,
+      ancestors: [activeCard, latestResp],
+    });
+    activeCard.children.push(innerSpinner);
+    latestResp.children = [activeCard, latestMsg];
+    h.setNodes([userQ, latestResp, activeCard, innerSpinner, latestMsg, comp]);
+
+    const activeSnap = h.bridge.pullSnapshot();
+    assert.equal(activeSnap.selectorAudit.toolSpinner.found, true);
+    assert.equal(activeSnap.liveTelemetry.activity, 'calling_tool');
+    assert.equal(activeSnap.liveTelemetry.activeToolLabel, 'Agy Orchestrator');
+
+    // 3b. aria-valuenow with aria-busy="true" and non-numeric aria-valuenow="indeterminate" stay active, and icon-only container aria-label resolves
+    const busyBar = makeDomEl({
+      tagName: 'MAT-PROGRESS-BAR',
+      attrs: { role: 'progressbar', 'aria-valuenow': '80', 'aria-busy': 'true' },
+      order: 62,
+      ancestors: [latestResp],
+    });
+    const iconOnlyCard = makeDomEl({
+      tagName: 'TOOL-CALL-INDICATOR',
+      attrs: { 'aria-label': 'Drive Search' },
+      text: '',
+      order: 61,
+      ancestors: [latestResp],
+    });
+    const indetSpinner = makeDomEl({
+      tagName: 'MAT-SPINNER',
+      attrs: { role: 'progressbar', 'aria-valuenow': 'indeterminate' },
+      text: '',
+      order: 62,
+      ancestors: [iconOnlyCard, latestResp],
+    });
+    iconOnlyCard.children.push(indetSpinner);
+    latestResp.children = [busyBar];
+    h.setNodes([userQ, latestResp, busyBar, latestMsg, comp]);
+    assert.equal(h.bridge.logic.auditSelectors().toolSpinner.found, true);
+
+    latestResp.children = [iconOnlyCard];
+    h.setNodes([userQ, latestResp, iconOnlyCard, indetSpinner, latestMsg, comp]);
+    const iconSnap = h.bridge.pullSnapshot();
+    assert.equal(iconSnap.selectorAudit.toolSpinner.found, true);
+    assert.equal(iconSnap.liveTelemetry.activeToolLabel, 'Drive Search');
+
+    // 4. Generic spinner without named container resolves activeToolLabel = null (so UI renders "MCP · Ns")
+    const genericSpinner = makeDomEl({
+      tagName: 'MAT-SPINNER',
+      attrs: { role: 'progressbar', 'aria-label': 'Progress bar' },
+      text: '',
+      order: 63,
+      ancestors: [latestResp],
+    });
+    latestResp.children = [genericSpinner, latestMsg];
+    h.setNodes([userQ, latestResp, genericSpinner, latestMsg, comp]);
+    const genericSnap = h.bridge.pullSnapshot();
+    assert.equal(genericSnap.liveTelemetry.activity, 'calling_tool');
+    assert.equal(genericSnap.liveTelemetry.activeToolLabel, null);
+
+    // 5a. Back-to-back tool gap with UNCHANGED prose (> quiescenceMs old) must still hold calling_tool via refreshed lastObservedChangedAt
+    // First establish lastObservedText = 'Checking workspace...' before tool starts
+    latestResp.children = [latestMsg];
+    latestMsg.textContent = 'Checking workspace...';
+    h.setNodes([userQ, latestResp, latestMsg, comp]);
+    h.bridge.setConfig({ quiescenceMs: 500, heartbeatMs: 500, telemetryTickMs: 120 });
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+
+    // Now start active tool while prose stays unchanged, and advance fakeNow > quiescenceMs (2000ms)
+    latestResp.children = [activeCard, latestMsg];
+    h.setNodes([userQ, latestResp, activeCard, innerSpinner, latestMsg, comp]);
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+    fakeNow += 2000;
+    h.bridge.pullSnapshot();
+
+    // Drop spinner while prose stays unchanged -> streaming->idle transition refreshes lastObservedChangedAt and holds calling_tool
+    latestResp.children = [latestMsg];
+    h.setNodes([userQ, latestResp, latestMsg, comp]);
+    fakeNow += 300;
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+    const unchangedProseGap = h.bridge.pullSnapshot();
+    assert.equal(unchangedProseGap.liveTelemetry.activity, 'calling_tool');
+    assert.equal(unchangedProseGap.liveTelemetry.activeToolLabel, 'Agy Orchestrator');
+
+    // Let turn settle -> must emit turn_settled with activity === 'idle'
+    const beforeSettledCount = h.emittedEvents.length;
+    fakeNow += 700;
+    await new Promise((r) => setTimeout(r, 650));
+    const settledEv = h.emittedEvents.slice(beforeSettledCount).find((e) => e.ev === 'turn_settled');
+    assert.ok(settledEv, 'turn_settled must fire after quiescence');
+    assert.equal(settledEv.payload.liveTelemetry.activity, 'idle');
+    assert.equal(h.bridge.pullSnapshot().liveTelemetry.activity, 'idle');
+
+    // 5b. Question arriving immediately clears tool hold (including telemetry_tick)
+    latestResp.children = [activeCard, latestMsg];
+    latestMsg.textContent = 'Running next check';
+    h.setNodes([userQ, latestResp, activeCard, innerSpinner, latestMsg, comp]);
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+    const tickStart = h.emittedEvents.length;
+    latestResp.children = [latestMsg];
+    latestMsg.textContent = 'Qual porta devo usar para iniciar o servidor?';
+    h.setNodes([userQ, latestResp, latestMsg, comp]);
+    fakeNow += 200;
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+    const qTicks = h.emittedEvents.slice(tickStart).filter((e) => e.ev === 'telemetry_tick');
+    assert.ok(
+      qTicks.every((e) => e.payload.liveTelemetry.activity !== 'calling_tool'),
+      'telemetry_tick must not report calling_tool once pendingQuestion is detected',
+    );
+    assert.equal(h.bridge.pullSnapshot().liveTelemetry.activity, 'awaiting_question');
+
+    // 5c. Error banner and decision card immediately clear hold; empty-text hold expiry emits terminal idle telemetry_tick
+    latestResp.children = [activeCard];
+    latestMsg.textContent = '';
+    h.setNodes([userQ, latestResp, activeCard, innerSpinner, comp]);
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+    const emptyGapStart = h.emittedEvents.length;
+    latestResp.children = [];
+    h.setNodes([userQ, latestResp, comp]);
+    fakeNow += 2200;
+    h.triggerMutation();
+    await new Promise((r) => setTimeout(r, 650));
+    const terminalTick = h.emittedEvents
+      .slice(emptyGapStart)
+      .reverse()
+      .find((e) => e.ev === 'telemetry_tick' && e.payload.isStreaming === false);
+    assert.ok(terminalTick, 'Empty-text hold expiry must emit terminal idle telemetry_tick');
+    assert.equal(terminalTick.payload.liveTelemetry.activity, 'idle');
+
+    // Error banner and decision card clear hold immediately
+    latestResp.children = [activeCard];
+    h.setNodes([userQ, latestResp, activeCard, innerSpinner, comp]);
+    h.bridge.pullSnapshot();
+    const decisionCardEl = makeDomEl({
+      tagName: 'CONFIRMATION-CARD',
+      text: 'Choose an option',
+      order: 200,
+      ancestors: [latestResp],
+    });
+    const decisionOpt1 = makeDomEl({
+      tagName: 'BUTTON',
+      attrs: { role: 'radio' },
+      text: 'Option A',
+      order: 201,
+      ancestors: [decisionCardEl, latestResp],
+    });
+    const decisionOpt2 = makeDomEl({
+      tagName: 'BUTTON',
+      attrs: { role: 'radio' },
+      text: 'Option B',
+      order: 202,
+      ancestors: [decisionCardEl, latestResp],
+    });
+    decisionCardEl.children.push(decisionOpt1, decisionOpt2);
+    latestResp.children = [decisionCardEl];
+    h.setNodes([userQ, latestResp, decisionCardEl, decisionOpt1, decisionOpt2, comp]);
+    assert.equal(h.bridge.pullSnapshot().liveTelemetry.activity, 'awaiting_decision');
+
+    latestResp.children = [activeCard];
+    h.setNodes([userQ, latestResp, activeCard, innerSpinner, comp]);
+    h.bridge.pullSnapshot();
+    const errBanner = makeDomEl({
+      tagName: 'DIV',
+      attrs: { role: 'alert' },
+      text: 'Something went wrong. Rate limit exceeded.',
+      order: 400,
+    });
+    latestResp.children = [];
+    h.setNodes([userQ, latestResp, errBanner, comp]);
+    assert.equal(h.bridge.pullSnapshot().liveTelemetry.activity, 'error');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('17. Phase 1 CPU diet: shadowRootCache 10s TTL + TreeWalker + smart MutationObserver invalidation + adaptive idle heartbeat + checkVisibility fast-path', () => {
+  const bridgeSrc = fs.readFileSync(BRIDGE_PATH, 'utf8');
+  let fakeNow = 100_000;
+  const DateProxy = class extends Date {
+    static now() {
+      return fakeNow;
+    }
+  };
+
+  let walkerCalls = 0;
+  let wildcardQueries = 0;
+  let computedStyleCalls = 0;
+  let checkVisibilityCalls = 0;
+  const intervalCalls = [];
+  let currentHeartbeatFn = null;
+  const observerCbs = [];
+  const emitted = [];
+
+  const comp = makeDomEl({
+    tagName: 'DIV',
+    attrs: { contenteditable: 'true', role: 'textbox', class: 'ql-editor' },
+    order: 10,
+  });
+  comp.checkVisibility = () => {
+    checkVisibilityCalls += 1;
+    return true;
+  };
+  const sendBtn = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Send message' },
+    order: 11,
+  });
+  sendBtn.checkVisibility = () => {
+    checkVisibilityCalls += 1;
+    return true;
+  };
+  const customHost = makeDomEl({ tagName: 'CUSTOM-PANEL', order: 20 });
+  makeShadowRoot(customHost, []);
+
+  const bodyEl = makeDomEl({ tagName: 'BODY', children: [comp, sendBtn, customHost], order: 1 });
+  const docEl = makeDomEl({ tagName: 'HTML', children: [bodyEl], order: 0 });
+  docEl.clientWidth = 1280;
+  docEl.clientHeight = 800;
+
+  const allDomNodes = [comp, sendBtn, customHost];
+  const doc = {
+    hidden: false,
+    title: 'Gemini',
+    hasFocus: () => true,
+    documentElement: docEl,
+    body: bodyEl,
+    createTreeWalker(rootNode) {
+      walkerCalls += 1;
+      const list = rootNode === bodyEl ? [comp, sendBtn, customHost] : [];
+      let idx = 0;
+      return {
+        nextNode() {
+          return idx < list.length ? list[idx++] : null;
+        },
+      };
+    },
+    querySelectorAll(sel) {
+      if (sel === '*') wildcardQueries += 1;
+      return allDomNodes.filter((n) => matchesSel(n, sel));
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    console,
+    Date: DateProxy,
+    URL,
+    Node: NodeConst,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: () => {
+      computedStyleCalls += 1;
+      return { display: 'block', visibility: 'visible' };
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: (fn, ms) => {
+      intervalCalls.push(ms);
+      currentHeartbeatFn = fn;
+      return intervalCalls.length;
+    },
+    clearInterval: () => {},
+    addEventListener() {},
+    removeEventListener() {},
+    MutationObserver: class {
+      constructor(cb) {
+        this._cb = cb;
+      }
+      observe() {
+        observerCbs.push(this._cb);
+      }
+      disconnect() {}
+    },
+    document: doc,
+    location: {
+      href: 'https://gemini.google.com/app/chat_cpu_diet',
+      pathname: '/app/chat_cpu_diet',
+      hostname: 'gemini.google.com',
+    },
+    __AGY_WEBVIEW_LABEL__: 'gemini-cpu',
+    __AGY_DESKTOP_EMIT__: (event, payload) => emitted.push({ event, payload }),
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+
+  vm.runInContext(bridgeSrc, vm.createContext(sandbox));
+  const bridge = sandbox.__AGY_GEMINI_BRIDGE__;
+
+  // 1. TreeWalker used (never querySelectorAll('*')) and checkVisibility fast-path avoided getComputedStyle
+  assert.equal(wildcardQueries, 0, 'collectOpenShadowRoots must use TreeWalker, never querySelectorAll("*")');
+  assert.ok(walkerCalls >= 1, 'TreeWalker should run on initial snapshot');
+  assert.ok(checkVisibilityCalls > 0, 'el.checkVisibility fast-path should be exercised');
+  assert.equal(computedStyleCalls, 0, 'getComputedStyle must not be called when checkVisibility is available');
+  assert.equal(intervalCalls[0], 5000, 'initial heartbeat interval must be 5000ms');
+
+  // 2. Idle heartbeats preserve shadowRootCache within 10s TTL (no extra TreeWalker scans!)
+  const walkersAfterBoot = walkerCalls;
+  fakeNow += 5000;
+  currentHeartbeatFn();
+  assert.equal(walkerCalls, walkersAfterBoot, 'idle heartbeat within 10s must reuse shadowRootCache');
+  const hbCount1 = emitted.filter((e) => e.event === 'heartbeat').length;
+  assert.equal(hbCount1, 1, 'first idle heartbeat emits once');
+
+  // Second consecutive identical idle heartbeat adapts interval to 20000ms and suppresses duplicate IPC
+  fakeNow += 4000;
+  currentHeartbeatFn();
+  assert.equal(walkerCalls, walkersAfterBoot, 'second idle heartbeat within 10s must still reuse shadowRootCache');
+  assert.equal(intervalCalls[intervalCalls.length - 1], 20000, 'adaptive heartbeat must slow to 20000ms after 2 idle ticks');
+  assert.equal(
+    emitted.filter((e) => e.event === 'heartbeat').length,
+    1,
+    'identical consecutive idle heartbeat within 60s must be suppressed',
+  );
+
+  // 3. Keepalive emits again after 60s even if unchanged
+  fakeNow += 61000;
+  currentHeartbeatFn();
+  assert.equal(
+    emitted.filter((e) => e.event === 'heartbeat').length,
+    2,
+    'keepalive heartbeat must emit after 60s',
+  );
+
+  // 4. Plain non-custom-element MutationRecord snaps heartbeat back to 5000ms WITHOUT invalidating shadowRootCache
+  const walkersBeforePlainMut = walkerCalls;
+  const plainSpan = makeDomEl({ tagName: 'SPAN', text: 'hi' });
+  for (const cb of observerCbs) {
+    cb([{ type: 'childList', addedNodes: [plainSpan], removedNodes: [] }]);
+  }
+  assert.equal(intervalCalls[intervalCalls.length - 1], 5000, 'DOM mutation must snap heartbeat back to 5000ms');
+  fakeNow += 1000;
+  currentHeartbeatFn();
+  assert.equal(walkerCalls, walkersBeforePlainMut, 'plain <span> mutation must NOT invalidate shadowRootCache');
+
+  // 5. Custom element mutation invalidates shadowRootCache immediately
+  const customAdded = makeDomEl({ tagName: 'X-NEW-WIDGET' });
+  for (const cb of observerCbs) {
+    cb([{ type: 'childList', addedNodes: [customAdded], removedNodes: [] }]);
+  }
+  fakeNow += 1000;
+  currentHeartbeatFn();
+  assert.ok(walkerCalls > walkersBeforePlainMut, 'custom-element mutation must invalidate shadowRootCache');
+
+  // 6. Explicit setConfig({ heartbeatMs }) override is honored and never overridden by adaptive slowdown
+  bridge.setConfig({ heartbeatMs: 1200 });
+  assert.equal(intervalCalls[intervalCalls.length - 1], 1200);
+  fakeNow += 1200;
+  currentHeartbeatFn();
+  fakeNow += 1200;
+  currentHeartbeatFn();
+  assert.equal(
+    intervalCalls[intervalCalls.length - 1],
+    1200,
+    'explicit setConfig({ heartbeatMs }) must never be overridden by adaptive 20000ms',
+  );
+
+  // 7. Budget overflow (>32 plain children wrapping a deep custom element) fails safe and invalidates shadowRootCache
+  const walkersBeforeDeep = walkerCalls;
+  const bigContainer = makeDomEl({ tagName: 'DIV' });
+  for (let i = 0; i < 40; i++) {
+    bigContainer.children.push(makeDomEl({ tagName: 'SPAN', text: `n${i}` }));
+  }
+  for (const cb of observerCbs) {
+    cb([{ type: 'childList', addedNodes: [bigContainer], removedNodes: [] }]);
+  }
+  fakeNow += 500;
+  currentHeartbeatFn();
+  assert.ok(
+    walkerCalls > walkersBeforeDeep,
+    'subtree exceeding 32-node inspection budget must fail-safe invalidate shadowRootCache',
+  );
+
+  // 8. checkVisibility fast-path still rejects 0x0 collapsed boxes in positive viewports
+  const zeroBoxStop = makeDomEl({
+    tagName: 'BUTTON',
+    attrs: { 'aria-label': 'Stop response' },
+    rect: { width: 0, height: 0, bottom: 0 },
+    order: 99,
+  });
+  zeroBoxStop.checkVisibility = () => true;
+  allDomNodes.push(zeroBoxStop);
+  assert.equal(
+    bridge.logic.auditSelectors().stopButton.found,
+    false,
+    'checkVisibility fast-path must reject 0x0 collapsed buttons in positive viewport',
+  );
+
+  bridge.teardown();
+});
+
+test('18. colab_dom_bridge.js Phase 1 CPU diet: TreeWalker + 10s shadowRootCache + checkVisibility 0x0 rejection', () => {
+  const colabPath = path.resolve(import.meta.dirname, '..', 'desktop', 'shared', 'colab_dom_bridge.js');
+  const colabSrc = fs.readFileSync(colabPath, 'utf8');
+  let fakeNow = 50_000;
+  const DateProxy = class extends Date {
+    static now() {
+      return fakeNow;
+    }
+  };
+  let walkerCalls = 0;
+  let wildcardQueries = 0;
+  let checkVisCalls = 0;
+  let computedStyleCalls = 0;
+  const obsCbs = [];
+
+  const collapsedRunBtn = makeDomEl({
+    tagName: 'COLAB-RUN-BUTTON',
+    attrs: { executing: '' },
+    rect: { width: 0, height: 0, bottom: 0 },
+  });
+  collapsedRunBtn.checkVisibility = () => {
+    checkVisCalls += 1;
+    return true;
+  };
+  const visibleRunBtn = makeDomEl({
+    tagName: 'COLAB-RUN-BUTTON',
+    attrs: { executing: '' },
+    rect: { width: 24, height: 24, bottom: 100 },
+  });
+  visibleRunBtn.checkVisibility = () => {
+    checkVisCalls += 1;
+    return true;
+  };
+  let activeShadowBtn = collapsedRunBtn;
+  const hostEl = makeDomEl({ tagName: 'COLAB-CELL' });
+  hostEl.shadowRoot = {
+    querySelectorAll(sel) {
+      if (sel === 'colab-run-button[executing]') return [activeShadowBtn];
+      return [];
+    },
+    querySelector() {
+      return null;
+    },
+  };
+  const bodyEl = makeDomEl({ tagName: 'BODY', children: [hostEl] });
+  const docEl = makeDomEl({ tagName: 'HTML', children: [bodyEl] });
+  docEl.clientWidth = 1280;
+  docEl.clientHeight = 800;
+
+  const doc = {
+    title: 'Train.ipynb - Colab',
+    readyState: 'complete',
+    hidden: false,
+    documentElement: docEl,
+    body: bodyEl,
+    createTreeWalker(rootNode) {
+      walkerCalls += 1;
+      const list = rootNode === bodyEl ? [hostEl] : [];
+      let i = 0;
+      return {
+        nextNode() {
+          return i < list.length ? list[i++] : null;
+        },
+      };
+    },
+    querySelector: () => null,
+    querySelectorAll(sel) {
+      if (sel === '*') wildcardQueries += 1;
+      return [];
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    URL,
+    JSON,
+    String,
+    Array,
+    Set,
+    RegExp,
+    Promise,
+    Date: DateProxy,
+    NodeFilter: { SHOW_ELEMENT: 1 },
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: () => {
+      computedStyleCalls += 1;
+      return { display: 'block', visibility: 'visible' };
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    MutationObserver: class {
+      constructor(cb) {
+        this._cb = cb;
+      }
+      observe() {
+        obsCbs.push(this._cb);
+      }
+      disconnect() {}
+    },
+    location: {
+      href: 'https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQr',
+      hostname: 'colab.research.google.com',
+    },
+    document: doc,
+    __AGY_WEBVIEW_LABEL__: 'colab-diet',
+    __AGY_DESKTOP_EMIT__: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInContext(colabSrc, vm.createContext(sandbox));
+  const bridge = sandbox.__AGY_COLAB_BRIDGE__;
+
+  // 1. Collapsed 0x0 button rejected even when checkVisibility returns true, without getComputedStyle or querySelectorAll('*')
+  assert.equal(wildcardQueries, 0);
+  const initialWalkers = walkerCalls;
+  assert.ok(initialWalkers >= 1, 'TreeWalker must scan document and discovered shadow roots');
+  assert.ok(checkVisCalls > 0);
+  assert.equal(computedStyleCalls, 0);
+  assert.equal(bridge.inspectColabDomState().isExecuting, false);
+
+  // 2. Second inspection within 10s TTL reuses shadowRootCache (no extra TreeWalker scan)
+  activeShadowBtn = visibleRunBtn;
+  fakeNow += 5000;
+  assert.equal(bridge.inspectColabDomState().isExecuting, true);
+  assert.equal(walkerCalls, initialWalkers, 'colab shadowRootCache must persist within 10s TTL');
+
+  // 3. Plain non-custom element mutation does not bust cache; custom element mutation does
+  for (const cb of obsCbs) {
+    cb([{ type: 'childList', addedNodes: [makeDomEl({ tagName: 'DIV' })], removedNodes: [] }]);
+  }
+  bridge.inspectColabDomState();
+  assert.equal(walkerCalls, initialWalkers);
+
+  for (const cb of obsCbs) {
+    cb([{ type: 'childList', addedNodes: [makeDomEl({ tagName: 'COLAB-NEW-CELL' })], removedNodes: [] }]);
+  }
+  bridge.inspectColabDomState();
+  assert.ok(walkerCalls > initialWalkers, 'custom-element mutation must invalidate colab shadowRootCache');
+
+  bridge.teardown();
+});
+
+
+

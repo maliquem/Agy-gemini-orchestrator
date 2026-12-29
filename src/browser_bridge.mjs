@@ -479,6 +479,7 @@ function getBridgeCoordinationSnapshot(dataDir, nowMs = Date.now()) {
   const clientMap = activeClientsByDataDir.get(dirKey);
   const connectedClients = [];
   let desktopOnline = false;
+  let extensionOnline = false;
   if (clientMap) {
     for (const [k, rec] of [...clientMap.entries()]) {
       if (!rec || nowMs - rec.lastSeenMs > CLIENT_COORDINATION_TTL_MS) {
@@ -486,6 +487,7 @@ function getBridgeCoordinationSnapshot(dataDir, nowMs = Date.now()) {
         continue;
       }
       if (rec.source === 'desktop') desktopOnline = true;
+      if (rec.source === 'extension') extensionOnline = true;
       connectedClients.push({
         source: rec.source,
         clientInstanceId: rec.clientInstanceId,
@@ -497,12 +499,15 @@ function getBridgeCoordinationSnapshot(dataDir, nowMs = Date.now()) {
 
   const desktopActiveChatIds = [];
   const desktopActiveRepos = [];
+  const desktopMentionedCycleIds = [];
+  const extensionMentionedCycleIds = [];
+  const sourceMap = tabStateByDataDir.get(dirKey);
   if (desktopOnline) {
-    const sourceMap = tabStateByDataDir.get(dirKey);
     const desktopTabs = sourceMap?.get('desktop');
     if (desktopTabs) {
       const seenChats = new Set();
       const seenRepos = new Set();
+      const seenDesktopCycles = new Set();
       for (const tab of desktopTabs.values()) {
         if (!tab || tab.hibernated) continue;
         if (tab.chatId && !seenChats.has(tab.chatId)) {
@@ -516,6 +521,33 @@ function getBridgeCoordinationSnapshot(dataDir, nowMs = Date.now()) {
             desktopActiveRepos.push(tab.boundRepo);
           }
         }
+        if (Array.isArray(tab.mentionedCycleIds)) {
+          for (const cid of tab.mentionedCycleIds) {
+            const normCid = String(cid || '').trim().toLowerCase();
+            if (normCid && !seenDesktopCycles.has(normCid)) {
+              seenDesktopCycles.add(normCid);
+              desktopMentionedCycleIds.push(normCid);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (extensionOnline) {
+    const extensionTabs = sourceMap?.get('extension');
+    if (extensionTabs) {
+      const seenExtCycles = new Set();
+      for (const tab of extensionTabs.values()) {
+        if (!tab || tab.hibernated) continue;
+        if (Array.isArray(tab.mentionedCycleIds)) {
+          for (const cid of tab.mentionedCycleIds) {
+            const normCid = String(cid || '').trim().toLowerCase();
+            if (normCid && !seenExtCycles.has(normCid)) {
+              seenExtCycles.add(normCid);
+              extensionMentionedCycleIds.push(normCid);
+            }
+          }
+        }
       }
     }
   }
@@ -524,6 +556,8 @@ function getBridgeCoordinationSnapshot(dataDir, nowMs = Date.now()) {
     desktopOnline,
     desktopActiveChatIds,
     desktopActiveRepos,
+    desktopMentionedCycleIds,
+    extensionMentionedCycleIds,
     connectedClients,
   };
 }
@@ -553,20 +587,42 @@ function recordActiveBridgeClient(dataDir, { source, clientInstanceId, tabCount,
 
 function acquireDispatchLease(
   dataDir,
-  { key, source, clientInstanceId, chatId = '', cycleId = '', reason = '', ttlSec = 45, store = null },
+  {
+    key,
+    source,
+    clientInstanceId,
+    chatId = '',
+    cycleId = '',
+    mentionedCycleIds = [],
+    reason = '',
+    ttlSec = 45,
+    store = null,
+  },
 ) {
   const nowMs = Date.now();
   const coordination = getBridgeCoordinationSnapshot(dataDir, nowMs);
   const normSource = String(source || '').trim().toLowerCase();
   const instId = String(clientInstanceId || '').trim().slice(0, 128) || `${normSource}_default`;
+  const cleanCycleId = String(cycleId || '').trim();
+  const normCycleId = cleanCycleId.toLowerCase();
 
   if (normSource === 'extension' && coordination.desktopOnline) {
     const cleanChatId = String(chatId || '').trim();
     if (cleanChatId && coordination.desktopActiveChatIds.includes(cleanChatId)) {
       return { ok: true, granted: false, reason: 'desktop_is_leader', heldBy: 'desktop' };
     }
-    const cleanCycleId = String(cycleId || '').trim();
-    if (cleanCycleId && store) {
+    if (normCycleId && coordination.desktopMentionedCycleIds.includes(normCycleId)) {
+      return { ok: true, granted: false, reason: 'desktop_is_leader', heldBy: 'desktop' };
+    }
+    const reqMentioned = Array.isArray(mentionedCycleIds)
+      ? mentionedCycleIds.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    const extensionExclusivelyOwnsCycle = Boolean(
+      normCycleId &&
+        (coordination.extensionMentionedCycleIds.includes(normCycleId) || reqMentioned.includes(normCycleId)) &&
+        !coordination.desktopMentionedCycleIds.includes(normCycleId),
+    );
+    if (cleanCycleId && store && !extensionExclusivelyOwnsCycle) {
       const cycle = store.getCycle(cleanCycleId, { fresh: false });
       const cycleRepoTok = normalizeRepoToken(cycle?.repo || cycle?.repoName || '');
       if (
@@ -606,6 +662,25 @@ function acquireDispatchLease(
       heldBySource: existing.source,
       expiresInMs: Math.max(0, existing.expiresAtMs - nowMs),
     };
+  }
+  if (normCycleId) {
+    for (const rec of leaseMap.values()) {
+      if (
+        rec &&
+        rec.expiresAtMs > nowMs &&
+        rec.clientInstanceId !== instId &&
+        String(rec.cycleId || '').trim().toLowerCase() === normCycleId
+      ) {
+        return {
+          ok: true,
+          granted: false,
+          reason: 'lease_held',
+          heldBy: rec.clientInstanceId,
+          heldBySource: rec.source,
+          expiresInMs: Math.max(0, rec.expiresAtMs - nowMs),
+        };
+      }
+    }
   }
 
   const parsedTtl = Number(ttlSec);
@@ -990,6 +1065,8 @@ export function computeCycleProgress(cycle, latestRound = null) {
   };
 
   switch (status) {
+    case 'queued':
+      return { progressPct: 5, stageLabel: 'Na fila' };
     case 'planned':
       return { progressPct: 10, stageLabel: 'Planejado' };
     case 'executing':
@@ -2574,6 +2651,7 @@ export async function handleBridgeRequest(
     executor,
     driveService = null,
     nb3Service = null,
+    planQueueService = null,
     readBody,
     sendJson,
     listReposFn,
@@ -2680,6 +2758,15 @@ export async function handleBridgeRequest(
     }
   };
 
+  const readPlanQueues = () => {
+    if (!planQueueService || typeof planQueueService.listQueues !== 'function') return [];
+    try {
+      return planQueueService.listQueues();
+    } catch {
+      return [];
+    }
+  };
+
   if (req.method === 'GET' && pathname === '/bridge/events') {
     if (server && server.listening === false) {
       return respond(
@@ -2754,6 +2841,7 @@ export async function handleBridgeRequest(
       publicTunnel: readPublicTunnelTelemetry(),
       driveStatus: driveService ? driveService.getStatusSummary() : null,
       nb3Status: readNb3Status(),
+      planQueues: readPlanQueues(),
       geminiTabs: tabSnapshot.geminiTabs,
       pendingQuestions: tabSnapshot.pendingQuestions,
       pendingPermissions: tabSnapshot.pendingPermissions,
@@ -2808,6 +2896,13 @@ export async function handleBridgeRequest(
           title: c.title,
           repoName: c.repoName,
           repoPath: c.repo,
+          ...(c.planQueueId
+            ? {
+                planQueueId: c.planQueueId,
+                planQueueIndex: c.planQueueIndex ?? null,
+                planQueueTotal: c.planQueueTotal ?? null,
+              }
+            : {}),
           status: c.status,
           iteration: c.iteration,
           maxIterations: c.maxIterations,
@@ -2842,6 +2937,13 @@ export async function handleBridgeRequest(
         title: c.title,
         repoName: c.repoName,
         repoPath: c.repo,
+        ...(c.planQueueId
+          ? {
+              planQueueId: c.planQueueId,
+              planQueueIndex: c.planQueueIndex ?? null,
+              planQueueTotal: c.planQueueTotal ?? null,
+            }
+          : {}),
         status: c.status,
         iteration: c.iteration,
         maxIterations: c.maxIterations,
@@ -2946,6 +3048,7 @@ export async function handleBridgeRequest(
       publicTunnel: readPublicTunnelTelemetry(),
       driveStatus: driveStatusSummary,
       nb3Status: readNb3Status(),
+      planQueues: readPlanQueues(),
       ...getBridgeTabSnapshot(store.dataDir),
       coordination: getBridgeCoordinationSnapshot(store.dataDir),
       latestEventSeq: bridgeEvents ? bridgeEvents.latestSeq : 0,
@@ -3116,6 +3219,28 @@ export async function handleBridgeRequest(
     } finally {
       cleanupFallbackDrive();
     }
+  }
+
+  if (req.method === 'GET' && pathname === '/bridge/plan-queues') {
+    let queryParams = searchParams;
+    if (!queryParams) {
+      const rawUrl = String(req.url || '');
+      const qIdx = rawUrl.indexOf('?');
+      queryParams = qIdx !== -1 ? new URLSearchParams(rawUrl.slice(qIdx + 1)) : new URLSearchParams();
+    }
+    const qid = String(queryParams.get('queueId') ?? queryParams.get('queue_id') ?? '').trim();
+    if (qid) {
+      const queue = planQueueService?.getQueue?.(qid) || null;
+      if (!queue) {
+        return respond(404, { ok: false, code: 'PLAN_QUEUE_NOT_FOUND', message: `Plan queue not found: ${qid}` });
+      }
+      return respond(200, { ok: true, queue });
+    }
+    const repo = String(queryParams.get('repo') ?? '').trim();
+    const status = String(queryParams.get('status') ?? '').trim();
+    const limit = queryParams.get('limit');
+    const queues = planQueueService?.listQueues ? planQueueService.listQueues({ repo, status, limit }) : [];
+    return respond(200, { ok: true, count: queues.length, queues });
   }
 
   if (req.method === 'GET' && pathname === '/bridge/mcp-health') {
@@ -3462,6 +3587,7 @@ export async function handleBridgeRequest(
       pathname === '/bridge/git-pipeline' ||
       pathname === '/bridge/drive-backup' ||
       pathname === '/bridge/cycle-control' ||
+      pathname === '/bridge/plan-queues' ||
       pathname === '/bridge/tab-state' ||
       pathname === '/bridge/dispatch-lease' ||
       pathname === '/bridge/handoff-pack')
@@ -3502,6 +3628,7 @@ export async function handleBridgeRequest(
         clientInstanceId: body.clientInstanceId ?? body.client_instance_id ?? '',
         chatId: body.chatId ?? body.chat_id ?? '',
         cycleId: body.cycleId ?? body.cycle_id ?? '',
+        mentionedCycleIds: body.mentionedCycleIds ?? body.mentioned_cycle_ids ?? [],
         reason: body.reason ?? '',
         ttlSec: body.ttlSec ?? body.ttl_sec ?? 45,
         store,
@@ -3709,6 +3836,91 @@ export async function handleBridgeRequest(
       const saved = saveBridgeConfig(store.dataDir, effectivePatch);
       return respond(200, { ok: true, config: sanitizeConfig(saved) });
     }
+    if (pathname === '/bridge/plan-queues') {
+      if (!planQueueService) {
+        return respond(503, {
+          ok: false,
+          code: 'PLAN_QUEUE_UNAVAILABLE',
+          message: 'PlanQueueService is unavailable.',
+        });
+      }
+      const action = String(body.action || (Array.isArray(body.phases) ? 'enqueue' : 'list'))
+        .trim()
+        .toLowerCase();
+      try {
+        if (action === 'list') {
+          const queues = planQueueService.listQueues({
+            repo: body.repo || '',
+            status: body.status || '',
+            limit: body.limit,
+          });
+          return respond(200, { ok: true, count: queues.length, queues });
+        }
+        if (action === 'status') {
+          const qid = String(body.queueId ?? body.queue_id ?? '').trim();
+          if (!qid) {
+            return respond(400, { ok: false, code: 'INVALID_QUEUE_ID', message: 'queueId is required.' });
+          }
+          const queue = planQueueService.getQueue(qid);
+          if (!queue) {
+            return respond(404, { ok: false, code: 'PLAN_QUEUE_NOT_FOUND', message: `Plan queue not found: ${qid}` });
+          }
+          return respond(200, { ok: true, queue });
+        }
+        if (action === 'enqueue') {
+          const res = await planQueueService.enqueue({
+            repo: body.repo,
+            title: body.title || '',
+            phases: body.phases,
+            autoAdvance: (body.autoAdvance ?? body.auto_advance) !== false,
+            useWorktree: Boolean(body.useWorktree ?? body.use_worktree),
+            worktreeGroup: body.worktreeGroup ?? body.worktree_group ?? '',
+            worktreeBranch: body.worktreeBranch ?? body.worktree_branch ?? '',
+          });
+          return respond(200, res);
+        }
+        if (action === 'pause' || action === 'resume' || action === 'cancel' || action === 'stop') {
+          const qid = String(body.queueId ?? body.queue_id ?? '').trim();
+          if (!qid) {
+            return respond(400, { ok: false, code: 'INVALID_QUEUE_ID', message: 'queueId is required.' });
+          }
+          const res =
+            action === 'pause'
+              ? planQueueService.pauseQueue(qid)
+              : action === 'resume'
+                ? planQueueService.resumeQueue(qid)
+                : planQueueService.cancelQueue(qid);
+          if (!res?.ok) {
+            const statusCode = /not found/i.test(res?.error || '') ? 404 : 409;
+            return respond(statusCode, {
+              ok: false,
+              code: 'PLAN_QUEUE_CONTROL_FAILED',
+              message: res?.error || 'Plan queue control failed.',
+              ...(res?.queue ? { queue: res.queue } : {}),
+            });
+          }
+          return respond(200, res);
+        }
+        return respond(400, {
+          ok: false,
+          code: 'INVALID_ACTION',
+          message: `Unknown plan-queues action: ${action}. Use enqueue, list, status, pause, resume, or cancel.`,
+        });
+      } catch (err) {
+        const msg = err?.message || String(err);
+        const statusCode = /not found/i.test(msg)
+          ? 404
+          : /not in allowedRepos|forbidden/i.test(msg)
+            ? 403
+            : /busy/i.test(msg)
+              ? 409
+              : /invalid|required|must be|too many/i.test(msg)
+                ? 400
+                : 500;
+        return respond(statusCode, { ok: false, code: 'PLAN_QUEUE_OPERATION_FAILED', message: msg });
+      }
+    }
+
     if (pathname === '/bridge/cycle-control') {
       const cycleId = String(body.cycleId ?? body.cycle_id ?? '').trim();
       const action = String(body.action || '').trim().toLowerCase();
@@ -3818,6 +4030,7 @@ export async function handleBridgeRequest(
       '/bridge/drive/upload',
       '/bridge/drive/download',
       '/bridge/colab/jobs',
+      '/bridge/plan-queues',
       '/bridge/nb3/status',
       '/bridge/nb3/items',
       '/bridge/nb3/enqueue',

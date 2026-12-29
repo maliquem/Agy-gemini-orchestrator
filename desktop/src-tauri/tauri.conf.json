@@ -20,7 +20,8 @@
         "decorations": false,
         "shadow": true,
         "center": true,
-        "backgroundColor": "#101319"
+        "backgroundColor": "#101319",
+        "additionalBrowserArgs": "--disable-background-timer-throttling --process-per-site --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling"
       }
     ],
     "security": {

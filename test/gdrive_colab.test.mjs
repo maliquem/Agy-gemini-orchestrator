@@ -1096,3 +1096,129 @@ test('desktop/shared/colab_dom_bridge.js is Trusted-Types-safe and classifies Co
 
   bridge.teardown();
 });
+
+test('desktop/shared/colab_dom_bridge.js short-circuits cleanly in subframes and /_/ utility paths while running in top-level frames', () => {
+  const bridgePath = path.resolve(import.meta.dirname, '..', 'desktop', 'shared', 'colab_dom_bridge.js');
+  const src = fs.readFileSync(bridgePath, 'utf8');
+
+  function runWithFrameSetup(setupFn) {
+    const emitted = [];
+    let intervalCount = 0;
+    let observerCount = 0;
+    let listenerCount = 0;
+    const doc = {
+      title: 'Test.ipynb - Colab',
+      readyState: 'complete',
+      hidden: false,
+      documentElement: {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {
+        listenerCount += 1;
+      },
+      removeEventListener: () => {},
+    };
+    const sandbox = {
+      URL,
+      JSON,
+      String,
+      Array,
+      Set,
+      RegExp,
+      Promise,
+      Error,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => {
+        intervalCount += 1;
+        return intervalCount;
+      },
+      clearInterval: () => {},
+      MutationObserver: class {
+        constructor() {
+          observerCount += 1;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      location: {
+        href: 'https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQr',
+        pathname: '/drive/1AbCdEfGhIjKlMnOpQr',
+        hostname: 'colab.research.google.com',
+      },
+      document: doc,
+      __AGY_WEBVIEW_LABEL__: 'colab-1',
+      __AGY_DESKTOP_EMIT__: (event, payload) => emitted.push({ event, payload }),
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    setupFn(sandbox, ctx);
+    vm.runInContext(src, ctx);
+    return { sandbox, emitted, intervalCount, observerCount, listenerCount };
+  }
+
+  // 1. Subframe (self !== top)
+  const sub = runWithFrameSetup((s) => {
+    s.top = { name: 'top' };
+    s.self = s;
+  });
+  assert.equal(sub.sandbox.__AGY_COLAB_BRIDGE__, undefined);
+  assert.equal(sub.intervalCount, 0);
+  assert.equal(sub.observerCount, 0);
+  assert.equal(sub.listenerCount, 0);
+  assert.equal(sub.emitted.length, 0);
+
+  // 2. Cross-origin top getter throwing
+  const cross = runWithFrameSetup((s, ctx) => {
+    s.self = s;
+    vm.runInContext(
+      "Object.defineProperty(globalThis, 'top', { get() { throw new Error('SecurityError'); } });",
+      ctx,
+    );
+  });
+  assert.equal(cross.sandbox.__AGY_COLAB_BRIDGE__, undefined);
+  assert.equal(cross.intervalCount, 0);
+  assert.equal(cross.observerCount, 0);
+  assert.equal(cross.listenerCount, 0);
+  assert.equal(cross.emitted.length, 0);
+
+  // 3. Utility path (/_/bscframe) with explicit pathname
+  const bscPath = runWithFrameSetup((s) => {
+    s.top = s;
+    s.self = s;
+    s.location = {
+      href: 'https://colab.research.google.com/_/bscframe',
+      pathname: '/_/bscframe',
+      hostname: 'colab.research.google.com',
+    };
+  });
+  assert.equal(bscPath.sandbox.__AGY_COLAB_BRIDGE__, undefined);
+  assert.equal(bscPath.intervalCount, 0);
+  assert.equal(bscPath.observerCount, 0);
+  assert.equal(bscPath.listenerCount, 0);
+  assert.equal(bscPath.emitted.length, 0);
+
+  // 4. Utility path (/_/bscframe) with href only
+  const bscHrefOnly = runWithFrameSetup((s) => {
+    s.location = {
+      href: 'https://colab.research.google.com/_/bscframe',
+      hostname: 'colab.research.google.com',
+    };
+  });
+  assert.equal(bscHrefOnly.sandbox.__AGY_COLAB_BRIDGE__, undefined);
+  assert.equal(bscHrefOnly.intervalCount, 0);
+  assert.equal(bscHrefOnly.emitted.length, 0);
+
+  // 5. Top-level frame (self === top) runs normally
+  const topFrame = runWithFrameSetup((s) => {
+    s.top = s;
+    s.self = s;
+  });
+  assert.ok(topFrame.sandbox.__AGY_COLAB_BRIDGE__);
+  assert.equal(topFrame.intervalCount, 1);
+  assert.equal(topFrame.observerCount, 1);
+  assert.equal(topFrame.listenerCount, 1);
+  assert.equal(topFrame.emitted[0].event, 'bridge_ready');
+  topFrame.sandbox.__AGY_COLAB_BRIDGE__.teardown();
+});

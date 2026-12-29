@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-gemini-dom-event"
+description = "Allows Gemini child WebViews to emit DOM bridge events to Rust."
+commands.allow = ["gemini_dom_event"]

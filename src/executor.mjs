@@ -26,7 +26,7 @@ import {
   redactSecrets,
   snapshotDirtyFingerprints,
 } from './workspace.mjs';
-import { TERMINAL_STATUSES, appendToolkitActivity, writeJsonAtomic } from './store.mjs';
+import { TERMINAL_STATUSES, appendToolkitActivity, readJsonSafe, writeJsonAtomic } from './store.mjs';
 import { buildRepoBrainPromptBlock, recordCycleLessonsInRepoBrain } from './repo_brain.mjs';
 
 export const CLAUDE_QUOTA_ERROR_RE =
@@ -1420,15 +1420,21 @@ export function buildFixPrompt(
         ? `\n\nRepo Brain Snapshot (cached architecture, build/test commands & learned pitfalls):\n${repoBrainPack}`
         : '';
       const afterBrain = Math.max(0, remaining - repoBrainBlock.length);
+      const workerSummaryRaw = String(latestRound?.response || '').trim();
+      const workerSummaryBudget = workerSummaryRaw ? Math.min(2600, Math.floor(afterBrain * 0.28)) : 0;
+      const workerSummaryBlock =
+        workerSummaryBudget > 80
+          ? `\n\nPrevious Round Worker Summary:\n${clipSection(workerSummaryRaw, workerSummaryBudget, 'worker summary truncated')}`
+          : '';
       const diffBudget = latestRound?.diffStat ? Math.min(3_000, Math.floor(afterBrain * 0.25)) : 0;
       const diffBlock =
         diffBudget > 80
           ? `\n\nPrevious Round Diff Stat:\n${clipSection(latestRound.diffStat, diffBudget, 'diffStat truncated')}`
           : '';
-      const planBudget = Math.max(0, afterBrain - diffBlock.length - 32);
+      const planBudget = Math.max(0, afterBrain - workerSummaryBlock.length - diffBlock.length - 32);
       const planBlock =
         planBudget > 80 ? `\n\nOriginal Plan:\n${clipSection(cycle.plan, planBudget, 'plan truncated')}` : '';
-      contextBlock = `${planBlock}${diffBlock}${repoBrainBlock}`;
+      contextBlock = `${planBlock}${workerSummaryBlock}${diffBlock}${repoBrainBlock}`;
     }
   }
   return clipPrompt(`${header}${reviewBlock}${contextBlock}${instructions}${tail}`);
@@ -1674,6 +1680,122 @@ export function isBuildQueueBlockedByOtherRepo(buildQueue, cycle, running = fals
   const latest = Array.isArray(cycle.rounds) ? cycle.rounds[cycle.rounds.length - 1] : null;
   const lastStep = Array.isArray(latest?.liveSteps) ? latest.liveSteps[latest.liveSteps.length - 1] || '' : '';
   return hasOwnOrUnattributedWaiting || isQueueWaitStep(lastStep);
+}
+
+function matchesCycleRepoOrName(candidatePath, candidateName, cycle) {
+  if (!cycle) return false;
+  const cycleRepos = [cycle.repo, cycle.baseRepo].map((r) => String(r || '').trim()).filter(Boolean);
+  const cycleRepoName = String(cycle.repoName || (cycleRepos[0] ? path.basename(cycleRepos[0]) : ''))
+    .trim()
+    .toLowerCase();
+  const cPath = String(candidatePath || '').trim();
+  const cName = String(candidateName || '').trim().toLowerCase();
+
+  if (cPath && path.isAbsolute(cPath) && cycleRepos.length > 0) {
+    for (const r of cycleRepos) {
+      try {
+        if (isSameOrInsidePath(cPath, r) || isSameOrInsidePath(r, cPath)) return true;
+      } catch {
+        // ignore path resolution errors
+      }
+    }
+  }
+  if (cycleRepoName) {
+    if (cName && cName === cycleRepoName) return true;
+    if (cPath) {
+      const base = path.basename(cPath).trim().toLowerCase();
+      if (base && base === cycleRepoName) return true;
+    }
+  }
+  return false;
+}
+
+const externalWorkFileCache = new Map(); // filePath -> { statKey, activeEntries }
+
+function readCachedActiveEntries(filePath, extractActiveFn) {
+  let statKey = null;
+  try {
+    const st = fs.statSync(filePath);
+    statKey = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    externalWorkFileCache.delete(filePath);
+    return [];
+  }
+  const cached = externalWorkFileCache.get(filePath);
+  if (cached && cached.statKey === statKey) {
+    return cached.activeEntries;
+  }
+  const parsed = readJsonSafe(filePath, null);
+  const activeEntries = extractActiveFn(parsed);
+  if (externalWorkFileCache.size >= 32 && !externalWorkFileCache.has(filePath)) {
+    const oldest = externalWorkFileCache.keys().next().value;
+    if (oldest !== undefined) externalWorkFileCache.delete(oldest);
+  }
+  externalWorkFileCache.set(filePath, { statKey, activeEntries });
+  return activeEntries;
+}
+
+export function hasActiveExternalWorkForCycle(cycle, convId = '', dataDir = '') {
+  if (!cycle) return false;
+
+  // 1. Active or waiting fila-build queue jobs belonging to this cycle's repo
+  try {
+    const queueSnap = readBuildQueueSnapshot();
+    if (queueSnap) {
+      const running = Array.isArray(queueSnap.running) ? queueSnap.running : [];
+      const waiting = Array.isArray(queueSnap.waiting) ? queueSnap.waiting : [];
+      for (const item of [...running, ...waiting]) {
+        if (queueItemBelongsToCycleRepo(item, cycle)) return true;
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  const resolvedDataDir = String(dataDir || '').trim();
+  if (!resolvedDataDir) return false;
+
+  // 2. Active Google Drive / Colab output watch jobs for this cycle or repo (stat-cached)
+  try {
+    const colabPath = path.join(resolvedDataDir, 'gdrive-colab-jobs.json');
+    const activeJobs = readCachedActiveEntries(colabPath, (raw) => {
+      const jobs = Array.isArray(raw?.jobs) ? raw.jobs : [];
+      return jobs.filter((job) => {
+        if (!job || typeof job !== 'object') return false;
+        const st = String(job.status || '').trim().toLowerCase();
+        return st === 'watching' || st === 'downloading';
+      });
+    });
+    for (const job of activeJobs) {
+      if (job.cycleId && cycle.id && String(job.cycleId).trim() === String(cycle.id).trim()) return true;
+      if (matchesCycleRepoOrName(job.repoPath, job.repoName, cycle)) return true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 3. Active NB3 image queue items for this repo or conversation (stat-cached)
+  try {
+    const nb3Path = path.join(resolvedDataDir, 'nb3-queue.json');
+    const activeItems = readCachedActiveEntries(nb3Path, (raw) => {
+      const items = Array.isArray(raw?.items) ? raw.items : [];
+      return items.filter((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const st = String(item.status || '').trim().toLowerCase();
+        return st === 'queued' || st === 'running' || st === 'validating';
+      });
+    });
+    const normConvId = String(convId || '').trim();
+    for (const item of activeItems) {
+      const itemConv = String(item?.sourceSession?.conversationId || '').trim();
+      if (normConvId && itemConv && itemConv === normConvId) return true;
+      if (matchesCycleRepoOrName(item.repoPath, item.repo, cycle)) return true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return false;
 }
 
 const NON_ERROR_TRANSCRIPT_TYPES = new Set(['USER_INPUT', 'SYSTEM_MESSAGE', 'GENERIC']);
@@ -2670,6 +2792,10 @@ export class LoopExecutor extends EventEmitter {
       pollStartedAtMs: 0,
       lastActivityAtMs: Date.now(),
       lastTranscriptBytes: 0,
+      lastFullTranscriptBytes: 0,
+      stallWarned: false,
+      lastExternalWorkCheckAtMs: 0,
+      lastExternalWorkResult: false,
       lastWaitingState: '',
       consecutivePollErrors: 0,
       lastStepCount: 0,
@@ -2900,6 +3026,10 @@ export class LoopExecutor extends EventEmitter {
           runState.sawCancelling = false;
           runState.mainCompleted = false;
           runState.lastTranscriptBytes = 0;
+          runState.lastFullTranscriptBytes = 0;
+          runState.stallWarned = false;
+          runState.lastExternalWorkCheckAtMs = 0;
+          runState.lastExternalWorkResult = false;
           runState.lastWaitingState = '';
           runState.consecutivePollErrors = 0;
           runState.lastStepCount = 0;
@@ -2959,10 +3089,12 @@ export class LoopExecutor extends EventEmitter {
             { forceFlush: true },
           );
 
-          const idleTimeoutSec = this.config.idleTimeoutSec || this.config.printTimeoutSec || 600;
-          const maxWallTimeoutSec = this.config.maxWallTimeoutSec || Math.max(idleTimeoutSec, 2400);
+          const idleTimeoutSec = Math.max(0, Number(this.config.idleTimeoutSec ?? 0) || 0);
+          const maxWallTimeoutSec = Math.max(0, Number(this.config.maxWallTimeoutSec ?? 0) || 0);
+          const stallWarnSec = Math.max(0, Number(this.config.stallWarnSec ?? 900) || 0);
           const idleTimeoutMs = idleTimeoutSec * 1000;
           const maxWallTimeoutMs = maxWallTimeoutSec * 1000;
+          const stallWarnMs = stallWarnSec * 1000;
 
           const attemptResult = await new Promise((resolveAttempt) => {
             let attemptSettled = false;
@@ -3092,15 +3224,33 @@ export class LoopExecutor extends EventEmitter {
 
                 const hasNewSteps = progress.steps.length > runState.lastStepCount;
                 const hasMoreBytes = progress.byteLength > runState.lastTranscriptBytes;
+                let fullTranscriptBytes = 0;
+                if (this.config.brainDir) {
+                  const fullPath = path.join(
+                    this.config.brainDir,
+                    String(convId),
+                    '.system_generated',
+                    'logs',
+                    'transcript_full.jsonl',
+                  );
+                  try {
+                    fullTranscriptBytes = fs.statSync(fullPath).size;
+                  } catch {
+                    fullTranscriptBytes = 0;
+                  }
+                }
+                const hasMoreFullBytes = fullTranscriptBytes > runState.lastFullTranscriptBytes;
                 if (hasNewSteps) {
                   for (const s of progress.steps.slice(runState.lastStepCount)) {
                     this.store.pushLiveStep(cycle.id, round.iteration, s);
                   }
                   runState.lastStepCount = progress.steps.length;
                 }
-                if (hasNewSteps || hasMoreBytes) {
+                if (hasNewSteps || hasMoreBytes || hasMoreFullBytes) {
                   runState.lastActivityAtMs = Date.now();
                   runState.lastTranscriptBytes = progress.byteLength;
+                  if (hasMoreFullBytes) runState.lastFullTranscriptBytes = fullTranscriptBytes;
+                  if (runState.stallWarned) runState.stallWarned = false;
                 }
 
                 const notFullyIdle = Boolean(st.notFullyIdle);
@@ -3112,6 +3262,7 @@ export class LoopExecutor extends EventEmitter {
                 if (attemptSettled || runState.finalizing || runState.stopped || runState.stopping) return;
                 if (notFullyIdle || hasRunningChild || childProgressed) {
                   runState.lastActivityAtMs = Date.now();
+                  if (runState.stallWarned) runState.stallWarned = false;
                 }
                 if (notFullyIdle || hasRunningChild) {
                   runState.sawRunning = true;
@@ -3126,7 +3277,7 @@ export class LoopExecutor extends EventEmitter {
 
                 const now = Date.now();
                 const elapsed = now - runState.pollStartedAtMs;
-                const minInitialIdleMs = Math.min(12_000, Math.max(6000, idleTimeoutMs / 2));
+                const minInitialIdleMs = idleTimeoutMs > 0 ? Math.min(12_000, Math.max(6000, idleTimeoutMs / 2)) : 8_000;
                 const childWakeGraceMs = progress.hasFinalPlanner
                   ? Math.min(250, Math.max(50, Number(this.config.childWakeGraceFastMs) || 200))
                   : Math.min(4000, Math.max(150, (this.config.pollIntervalMs || 2000) * 3));
@@ -3218,9 +3369,58 @@ export class LoopExecutor extends EventEmitter {
                 }
 
                 const lastStep = progress.steps[progress.steps.length - 1] || '';
-                const isWaitingOnQueueTool = rs === 'RUN_STATE_RUNNING' && isQueueWaitStep(lastStep);
-                const wallTimedOut = now - runState.pollStartedAtMs > maxWallTimeoutMs;
-                const idleTimedOut = !isWaitingOnQueueTool && now - runState.lastActivityAtMs > idleTimeoutMs;
+                let isWaitingOnExternalWork = false;
+                if (rs === 'RUN_STATE_RUNNING') {
+                  if (isQueueWaitStep(lastStep)) {
+                    isWaitingOnExternalWork = true;
+                  } else {
+                    const checkThrottleMs = idleTimeoutMs > 0 && idleTimeoutMs < 2000 ? 0 : 1500;
+                    if (checkThrottleMs === 0 || now - runState.lastExternalWorkCheckAtMs >= checkThrottleMs) {
+                      runState.lastExternalWorkCheckAtMs = now;
+                      runState.lastExternalWorkResult = hasActiveExternalWorkForCycle(
+                        cycle,
+                        convId,
+                        this.store?.dataDir || '',
+                      );
+                    }
+                    isWaitingOnExternalWork = runState.lastExternalWorkResult;
+                  }
+                } else {
+                  runState.lastExternalWorkResult = false;
+                }
+                if (isWaitingOnExternalWork) {
+                  runState.lastActivityAtMs = now;
+                  runState.stallWarned = false;
+                }
+
+                const wallTimedOut = maxWallTimeoutMs > 0 && now - runState.pollStartedAtMs > maxWallTimeoutMs;
+                const idleTimedOut =
+                  idleTimeoutMs > 0 && !isWaitingOnExternalWork && now - runState.lastActivityAtMs > idleTimeoutMs;
+
+                if (
+                  rs === 'RUN_STATE_RUNNING' &&
+                  stallWarnMs > 0 &&
+                  !isWaitingOnExternalWork &&
+                  !wallTimedOut &&
+                  !idleTimedOut &&
+                  !runState.stallWarned &&
+                  now - runState.lastActivityAtMs >= stallWarnMs
+                ) {
+                  runState.stallWarned = true;
+                  const quietMs = now - runState.lastActivityAtMs;
+                  this.store.pushLiveStep(
+                    cycle.id,
+                    round.iteration,
+                    `Stall notice: no transcript/build activity for ${Math.round(quietMs / 1000)}s (Antigravity session still RUN_STATE_RUNNING — left running without timeout)`,
+                    { forceFlush: true },
+                  );
+                  this.store.emitCycleStallWarning?.(cycle.id, {
+                    cycleId: cycle.id,
+                    iteration: round.iteration,
+                    conversationId: convId,
+                    quietMs,
+                  });
+                }
 
                 if (wallTimedOut || idleTimedOut) {
                   runState.stopping = true;
@@ -3256,8 +3456,8 @@ export class LoopExecutor extends EventEmitter {
                 const httpStatus = Number(err?.status) || 0;
                 const fatalHttp = [400, 401, 403, 404].includes(httpStatus);
                 const timedOut =
-                  Date.now() - runState.pollStartedAtMs > maxWallTimeoutMs ||
-                  Date.now() - runState.lastActivityAtMs > idleTimeoutMs;
+                  (maxWallTimeoutMs > 0 && Date.now() - runState.pollStartedAtMs > maxWallTimeoutMs) ||
+                  (idleTimeoutMs > 0 && Date.now() - runState.lastActivityAtMs > idleTimeoutMs);
                 if (fatalHttp || runState.consecutivePollErrors >= 5 || timedOut) {
                   runState.stopping = true;
                   if (runState.pollTimer) {

@@ -458,6 +458,7 @@ async function acquireExtensionDispatchLease({
   chatId = '',
   chatConfig = null,
   cycle = null,
+  mentionedCycleIds = [],
   reason = 'auto_dispatch',
 } = {}) {
   if (typeof Logic?.shouldExtensionEnterMirrorMode === 'function') {
@@ -466,6 +467,7 @@ async function acquireExtensionDispatchLease({
       chatId,
       cycle,
       boundRepo: chatConfig?.boundRepo || '',
+      mentionedCycleIds,
     });
     if (mirror.mirror) {
       return {
@@ -492,6 +494,7 @@ async function acquireExtensionDispatchLease({
         clientInstanceId: CLIENT_INSTANCE_ID,
         chatId: chatId || '',
         cycleId: cycle?.id || '',
+        mentionedCycleIds: Array.isArray(mentionedCycleIds) ? mentionedCycleIds : [],
         reason: reason || 'auto_dispatch',
         ttlSec: 45,
       },
@@ -600,12 +603,21 @@ function notifyUser(title, message) {
 async function maybeNotifyExtensionAlert(chatId, rt, store, health, tabTitle = '') {
   if (!chatId || !rt) return;
   const chatConfig = getChatConfigFromStore(store, chatId);
+  const alertCycle =
+    health?.bridgeStatus && typeof Logic?.findRelevantCycle === 'function'
+      ? Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+          tabRuntime: rt,
+          includeRecentTerminal: false,
+        })
+      : null;
   const mirror =
     typeof Logic?.shouldExtensionEnterMirrorMode === 'function'
       ? Logic.shouldExtensionEnterMirrorMode({
           coordination: health?.bridgeStatus?.coordination || null,
           chatId,
+          cycle: alertCycle,
           boundRepo: chatConfig?.boundRepo || '',
+          mentionedCycleIds: rt?.mentionedCycleIds || [],
         })
       : { mirror: false };
   const label = chatConfig?.label || tabTitle || 'Gemini';
@@ -639,37 +651,65 @@ async function maybeNotifyExtensionAlert(chatId, rt, store, health, tabTitle = '
   }
 }
 
-async function ensureWatchdogAndOpenTabs({ injectContent = false } = {}) {
-  try {
-    const existing = await chrome.alarms.get(POLL_ALARM_NAME);
-    if (!existing) {
-      await chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: 0.5 });
-    }
-  } catch {
-    // ignore alarm errors
+let ensureWatchdogInFlight = null;
+
+async function ensureWatchdogAndOpenTabs({ injectContent = false, forceReinject = false } = {}) {
+  if (ensureWatchdogInFlight && !forceReinject) {
+    return ensureWatchdogInFlight;
   }
-  try {
-    const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
-    const store = injectContent ? await readStore() : null;
-    for (const tab of tabs) {
-      if (!tab?.id) continue;
-      maybeMarkTabNonDiscardable(tab);
-      if (injectContent && chrome.scripting?.executeScript) {
-        try {
-          await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['logic.js', 'content.js'] });
-          const cid = getTabChatId(tab);
-          if (cid && store && getChatConfigFromStore(store, cid).continuousMode) {
-            setTimeout(() => {
-              Promise.resolve(chrome.tabs.sendMessage(tab.id, { type: 'RECHECK_LATEST_TURN' })).catch(() => {});
-            }, 300);
+  const run = (async () => {
+    try {
+      const existing = await chrome.alarms.get(POLL_ALARM_NAME);
+      if (!existing) {
+        await chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: 0.5 });
+      }
+    } catch {
+      // ignore alarm errors
+    }
+    try {
+      const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
+      const store = injectContent ? await readStore() : null;
+      for (const tab of tabs) {
+        if (!tab?.id) continue;
+        maybeMarkTabNonDiscardable(tab);
+        if (injectContent && chrome.scripting?.executeScript) {
+          try {
+            if (!forceReinject && typeof chrome.tabs?.sendMessage === 'function') {
+              const alive = await Promise.resolve(chrome.tabs.sendMessage(tab.id, { type: 'PING' })).catch(() => null);
+              if (alive?.ok) {
+                continue;
+              }
+            }
+            await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['logic.js', 'content.js'] });
+            const cid = getTabChatId(tab);
+            if (cid && store && getChatConfigFromStore(store, cid).continuousMode) {
+              const recheckTimer = setTimeout(() => {
+                try {
+                  if (typeof chrome !== 'undefined' && typeof chrome?.tabs?.sendMessage === 'function') {
+                    Promise.resolve(chrome.tabs.sendMessage(tab.id, { type: 'RECHECK_LATEST_TURN' })).catch(() => {});
+                  }
+                } catch {
+                  // ignore teardown/shutdown errors
+                }
+              }, 300);
+              recheckTimer?.unref?.();
+            }
+          } catch {
+            // ignore per-tab injection errors
           }
-        } catch {
-          // ignore per-tab injection errors
         }
       }
+    } catch {
+      // ignore tab query/injection errors
     }
-  } catch {
-    // ignore tab query/injection errors
+  })();
+  ensureWatchdogInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (ensureWatchdogInFlight === run) {
+      ensureWatchdogInFlight = null;
+    }
   }
 }
 
@@ -899,6 +939,20 @@ async function runUnfocusedMicroWake(tabId, prompt, store) {
       ) {
         await chrome.tabs.update(prevActive.id, { active: true }).catch(() => {});
       }
+      if (
+        wasMinimized &&
+        !inWorkerWin &&
+        win?.id != null &&
+        typeof chrome.windows?.update === 'function'
+      ) {
+        const curWin =
+          typeof chrome.windows?.get === 'function'
+            ? await chrome.windows.get(win.id).catch(() => null)
+            : null;
+        if (!curWin?.focused) {
+          await chrome.windows.update(win.id, { state: 'minimized' }).catch(() => {});
+        }
+      }
     }
   });
 }
@@ -1123,9 +1177,17 @@ async function evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime }
       chatId,
       chatConfig,
       cycle: decision.cycle,
+      mentionedCycleIds: latestRuntime?.mentionedCycleIds || [],
       reason: decision.reason,
     });
     if (!lease.allowed) {
+      await appendLog({
+        level: 'info',
+        code: 'AUTO_WAKE_LEASE_BLOCKED',
+        chatId,
+        message: `Auto-wake ignorado (${lease.reason || 'lease_held'})`,
+        detail: `${decision.reason || ''} ${decision.cycle?.id || ''}`.trim(),
+      });
       return latestRuntime;
     }
 
@@ -1163,6 +1225,13 @@ async function evaluateAndMaybeRecover({ chatId, tabId, store, health, runtime }
       await syncTabsForChat(chatId, store, health.bridgeStatus, nextRt);
       return nextRt;
     }
+    await appendLog({
+      level: 'warn',
+      code: 'AUTO_WAKE_INJECT_FAILED',
+      chatId,
+      message: `Falha ao injetar auto-wake (${sent?.reason || 'unknown'})`,
+      detail: `${decision.reason || ''} ${decision.cycle?.id || ''}`.trim(),
+    });
     return latestRuntime;
   } finally {
     activeRecoveries.delete(chatId);
@@ -1197,7 +1266,7 @@ function shouldAutoHealPipelineError({ rt, chatConfig, health }) {
       if (cPath && cPath === bound) return true;
       return Boolean(cName && (cName === bound || bound.endsWith(`\\${cName}`)));
     };
-    if (active.some((c) => matchesBound(c) && String(c.status || '').toLowerCase() === 'executing')) {
+    if (active.some((c) => matchesBound(c) && ['executing', 'queued'].includes(String(c.status || '').toLowerCase()))) {
       return false;
     }
     const latestMatching = recent.find(matchesBound);
@@ -1206,7 +1275,7 @@ function shouldAutoHealPipelineError({ rt, chatConfig, health }) {
       return recent.length < 12;
     }
     const latestStatus = String(latestMatching.status || '').toLowerCase();
-    if (latestStatus === 'failed' || latestStatus === 'executing') return false;
+    if (latestStatus === 'failed' || latestStatus === 'executing' || latestStatus === 'queued') return false;
     if (latestStatus !== 'approved' && latestMatching.verificationPassed === false) return false;
     return true;
   }
@@ -1449,7 +1518,7 @@ async function applyTabStateToRuntime({
         ? latestTurnRole
         : prev.latestTurnRole || 'none';
     const nextMentionedCycleIds = Array.isArray(mentionedCycleIds)
-      ? mentionedCycleIds.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean).slice(-6)
+      ? mentionedCycleIds.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean).slice(-16)
       : Array.isArray(prev.mentionedCycleIds)
         ? prev.mentionedCycleIds
         : [];
@@ -1471,36 +1540,69 @@ async function applyTabStateToRuntime({
       mentionedCycleIds: nextMentionedCycleIds,
       mentionedConversationIds: nextMentionedConvIds,
     };
-    const isWatchdogActive = Boolean(chatConfig.continuousMode || chatConfig.autoReconnect);
-    const trackedCycle =
+    const genericWatchdogEnabled = Boolean(chatConfig.continuousMode || chatConfig.autoReconnect);
+    const initialTrackedCycle =
       health.bridgeReachable && health.bridgeStatus
         ? Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
             tabRuntime: candidateRuntime,
             includeRecentTerminal: false,
           })
         : null;
+    let trackedCycle = initialTrackedCycle;
+    const queuedState =
+      trackedCycle && health.bridgeReachable && health.bridgeStatus
+        ? Logic.resolveQueuedCycleBlockState(health.bridgeStatus, trackedCycle, candidateRuntime)
+        : { isWaiting: false, blockerCycle: null };
+    if (queuedState.blockerCycle) {
+      trackedCycle = queuedState.blockerCycle;
+    }
+    const isDomMentionedCycle = (cycleObj) =>
+      Boolean(
+        cycleObj &&
+          Logic.isCycleExplicitlyMentioned(cycleObj, candidateRuntime, { includeTrackedId: false }),
+      );
+    const activeCycleDomMentioned =
+      isDomMentionedCycle(initialTrackedCycle) || isDomMentionedCycle(trackedCycle);
+    let terminalCycle = null;
+    let terminalCycleDomMentioned = false;
+    if (health.bridgeReachable && health.bridgeStatus && !trackedCycle?.id) {
+      terminalCycle = Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+        tabRuntime: candidateRuntime,
+        includeRecentTerminal: true,
+      });
+      terminalCycleDomMentioned = Boolean(
+        terminalCycle &&
+          terminalCycle.status === 'failed' &&
+          Logic.isCycleExplicitlyMentioned(terminalCycle, candidateRuntime, {
+            includeTrackedId: genericWatchdogEnabled,
+          }),
+      );
+    }
+
+    const hasExplicitCycleRef = Boolean(
+      chatConfig.autoWakeExplicitCycles !== false &&
+        (health.bridgeReachable && health.bridgeStatus
+          ? activeCycleDomMentioned || terminalCycleDomMentioned
+          : Boolean(prev.trackedCycleId && (nextMentionedCycleIds.length > 0 || nextMentionedConvIds.length > 0))),
+    );
+    const isWatchdogActive = Boolean(genericWatchdogEnabled || hasExplicitCycleRef);
+
     let nextTrackedCycleId = prev.trackedCycleId;
     if (health.bridgeReachable && health.bridgeStatus) {
-      if (trackedCycle?.id) {
+      if (trackedCycle?.id && (genericWatchdogEnabled || activeCycleDomMentioned)) {
         nextTrackedCycleId = trackedCycle.id;
+      } else if (terminalCycle?.id && terminalCycleDomMentioned) {
+        nextTrackedCycleId = terminalCycle.id;
       } else {
-        const terminalCycle = Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
-          tabRuntime: candidateRuntime,
-          includeRecentTerminal: true,
-        });
-        const isExplicitTerminal = Boolean(
-          terminalCycle &&
-            terminalCycle.status === 'failed' &&
-            Logic.isCycleExplicitlyMentioned(terminalCycle, candidateRuntime),
-        );
-        nextTrackedCycleId = isExplicitTerminal ? terminalCycle.id : null;
+        nextTrackedCycleId = null;
       }
     }
 
     const isWaitingAg = Boolean(
       isWatchdogActive &&
         trackedCycle &&
-        (trackedCycle.status === 'executing' || trackedCycle.antigravityRunning === true),
+        (genericWatchdogEnabled || activeCycleDomMentioned) &&
+        queuedState.isWaiting,
     );
     const nextWaitingAntigravity = health.bridgeReachable && health.bridgeStatus ? isWaitingAg : Boolean(prev.waitingAntigravity);
     const nextWaitingCycleId =
@@ -1556,6 +1658,7 @@ async function applyTabStateToRuntime({
         ? seededSessionChatTabs.get(chatId) === tabId
         : seededSessionChatTabs.has(chatId);
     const tabChanged = Boolean(tabId != null && prev.tabId != null && prev.tabId !== tabId);
+    const isSameTabSwRestart = Boolean(prev.baselineSeeded && !tabChanged && !sessionTabMatched);
     const shouldSeedBaseline = Boolean(
       health.bridgeReachable &&
         health.bridgeStatus &&
@@ -1563,12 +1666,25 @@ async function applyTabStateToRuntime({
     );
     const nowBaselineMs = Date.now();
     const nextBaselineSeeded = shouldSeedBaseline ? true : Boolean(prev.baselineSeeded);
-    const nextBaselineSeededAt = shouldSeedBaseline ? nowBaselineMs : Number(prev.baselineSeededAt) || 0;
+    const nextBaselineSeededAt = shouldSeedBaseline
+      ? isSameTabSwRestart && Number(prev.baselineSeededAt) > 0
+        ? Number(prev.baselineSeededAt)
+        : nowBaselineMs
+      : Number(prev.baselineSeededAt) || 0;
     let nextBaselineCycleStamps = Array.isArray(prev.baselineCycleStamps) ? prev.baselineCycleStamps : [];
     if (shouldSeedBaseline) {
+      const preservedLiveIds = isSameTabSwRestart
+        ? new Set(
+            [prev.waitingAntigravityCycleId, prev.trackedCycleId]
+              .map((id) => String(id || '').trim().toLowerCase())
+              .filter(Boolean),
+          )
+        : new Set();
       const freshStamps = Logic.seedBaselineCycleStamps(health.bridgeStatus, nowBaselineMs);
       const merged = [...nextBaselineCycleStamps];
       for (const s of freshStamps) {
+        const stampCycleId = String(s || '').split(':')[0].trim().toLowerCase();
+        if (preservedLiveIds.size > 0 && preservedLiveIds.has(stampCycleId)) continue;
         if (!merged.includes(s)) merged.push(s);
       }
       nextBaselineCycleStamps = merged.slice(-40);
@@ -1692,6 +1808,7 @@ async function maybeRetryPendingNextPhase({
       chatId,
       chatConfig,
       cycle: relevantCycle,
+      mentionedCycleIds: rt?.mentionedCycleIds || [],
       reason: 'phase_handoff_retry',
     });
     if (!lease.allowed) {
@@ -1739,6 +1856,10 @@ async function processSettledTurn({
   turnHash,
   forceRecheck = false,
   selectorAudit = null,
+  latestTurnRole = undefined,
+  mentionedCycleIds = undefined,
+  mentionedConversationIds = undefined,
+  continueChipLabel = undefined,
   awaitingUserDecisionCard = false,
   decisionCardReason = '',
   pendingQuestion = undefined,
@@ -1776,11 +1897,30 @@ async function processSettledTurn({
         deduplicated = true;
         return prev;
       }
+      const nextLatestTurnRole =
+        latestTurnRole === 'user' || latestTurnRole === 'assistant' || latestTurnRole === 'none'
+          ? latestTurnRole
+          : 'assistant';
+      const nextMentionedCycleIds = Array.isArray(mentionedCycleIds)
+        ? mentionedCycleIds.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean).slice(-16)
+        : Array.isArray(prev.mentionedCycleIds)
+          ? prev.mentionedCycleIds
+          : [];
+      const nextMentionedConvIds = Array.isArray(mentionedConversationIds)
+        ? mentionedConversationIds.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean).slice(-6)
+        : Array.isArray(prev.mentionedConversationIds)
+          ? prev.mentionedConversationIds
+          : [];
+      const nextContinueChipLabel =
+        typeof continueChipLabel === 'string' ? continueChipLabel.trim() : prev.continueChipLabel || '';
       return {
         ...prev,
         tabId,
         isStreaming: false,
-        latestTurnRole: 'assistant',
+        latestTurnRole: nextLatestTurnRole,
+        mentionedCycleIds: nextMentionedCycleIds,
+        mentionedConversationIds: nextMentionedConvIds,
+        continueChipLabel: nextContinueChipLabel,
         lastTurnHash: turnHash,
         lastTurnClassification: classification,
         lastTurnHasNoHandoffTag: hasNoHandoffTag,
@@ -1818,8 +1958,77 @@ async function processSettledTurn({
       });
     }
 
+    const genericWatchdogEnabled = Boolean(chatConfig.continuousMode || chatConfig.autoReconnect);
+    const settledMatchedActive =
+      health.bridgeReachable && health.bridgeStatus
+        ? Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+            allowUnboundSingle: false,
+            tabRuntime: rt,
+            includeRecentTerminal: false,
+          })
+        : null;
+    const settledMatchedAny =
+      settledMatchedActive ||
+      (health.bridgeReachable && health.bridgeStatus
+        ? Logic.findRelevantCycle(health.bridgeStatus, chatConfig, {
+            allowUnboundSingle: false,
+            tabRuntime: rt,
+            includeRecentTerminal: true,
+          })
+        : null);
+    const settledDomMentioned = Boolean(
+      (settledMatchedActive &&
+        Logic.isCycleExplicitlyMentioned(settledMatchedActive, rt, { includeTrackedId: false })) ||
+        (settledMatchedAny &&
+          settledMatchedAny.status === 'failed' &&
+          Logic.isCycleExplicitlyMentioned(settledMatchedAny, rt, { includeTrackedId: false })),
+    );
+    if (health.bridgeReachable && health.bridgeStatus && (!rt?.baselineSeeded || (settledMatchedActive && settledDomMentioned))) {
+      const settledQueuedState = settledMatchedActive
+        ? Logic.resolveQueuedCycleBlockState(health.bridgeStatus, settledMatchedActive, rt)
+        : { isWaiting: false, blockerCycle: null };
+      const shouldTrackSettled = Boolean(
+        settledMatchedActive?.id && (genericWatchdogEnabled || (chatConfig.autoWakeExplicitCycles !== false && settledDomMentioned)),
+      );
+      const nowBaseMs = Date.now();
+      rt = await updateTabRuntime(chatId, (prev) => {
+        let nextStamps = Array.isArray(prev.baselineCycleStamps) ? [...prev.baselineCycleStamps] : [];
+        let nextBaseAt = Number(prev.baselineSeededAt) || 0;
+        let nextBaseSeeded = Boolean(prev.baselineSeeded);
+        if (!prev.baselineSeeded) {
+          const fresh = Logic.seedBaselineCycleStamps(health.bridgeStatus, nowBaseMs);
+          for (const s of fresh) {
+            if (!nextStamps.includes(s)) nextStamps.push(s);
+          }
+          nextStamps = nextStamps.slice(-40);
+          nextBaseAt = nowBaseMs;
+          nextBaseSeeded = true;
+          seededSessionChatTabs.set(chatId, tabId ?? '__no_tab__');
+        }
+        return {
+          ...prev,
+          baselineSeeded: nextBaseSeeded,
+          baselineSeededAt: nextBaseAt,
+          baselineCycleStamps: nextStamps,
+          ...(shouldTrackSettled
+            ? {
+                trackedCycleId: settledMatchedActive.id,
+                waitingAntigravity: Boolean(settledQueuedState.isWaiting),
+                waitingAntigravityCycleId: settledQueuedState.isWaiting ? settledMatchedActive.id : '',
+              }
+            : {}),
+        };
+      });
+    }
+
     if (classification.kind === 'WAITING_USER_DECISION') {
-      const isWatchdogActive = Boolean(chatConfig.continuousMode || chatConfig.autoReconnect);
+      const hasExplicitCycleRef = Boolean(
+        chatConfig.autoWakeExplicitCycles !== false &&
+          (health.bridgeReachable && health.bridgeStatus
+            ? settledDomMentioned
+            : Boolean(rt?.trackedCycleId)),
+      );
+      const isWatchdogActive = Boolean(genericWatchdogEnabled || hasExplicitCycleRef);
       let shouldLogDecision = false;
       rt = await updateTabRuntime(chatId, (prev) => {
         shouldLogDecision = prev.lastDecisionLoggedTurnHash !== turnHash;
@@ -1904,6 +2113,7 @@ async function processSettledTurn({
                 chatId,
                 chatConfig,
                 cycle: handoffCycle,
+                mentionedCycleIds: rt?.mentionedCycleIds || [],
                 reason: 'phase_handoff',
               })
             : { allowed: true };
@@ -1988,10 +2198,11 @@ async function pollAllMonitoredTabs() {
   try {
     const store = await readStore();
     const runtimes = await readRuntimes();
-    if (Object.keys(store.chats || {}).length === 0 && Object.keys(runtimes || {}).length === 0) {
-      return;
-    }
     const tabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] }).catch(() => []);
+    const hasOpenGeminiTab = tabs.some((t) => {
+      const cid = getTabChatId(t);
+      return Boolean(cid && cid !== 'draft');
+    });
     const hasMonitoredOpenTab = tabs.some((t) => {
       const cid = getTabChatId(t);
       return Boolean(cid && cid !== 'draft' && (Object.hasOwn(store.chats || {}, cid) || Object.hasOwn(runtimes || {}, cid)));
@@ -1999,7 +2210,7 @@ async function pollAllMonitoredTabs() {
     const chatValues = Object.values(store.chats || {});
     const hasAutoReopenContinuous = chatValues.some((cfg) => Boolean(cfg?.continuousMode));
     const hasAutoReconnectBound = chatValues.some((cfg) => Boolean(cfg?.autoReconnect && String(cfg?.boundRepo || '').trim()));
-    if (!hasMonitoredOpenTab && !hasAutoReopenContinuous && !hasAutoReconnectBound) {
+    if (!hasOpenGeminiTab && !hasAutoReopenContinuous && !hasAutoReconnectBound) {
       return;
     }
 
@@ -2014,9 +2225,19 @@ async function pollAllMonitoredTabs() {
     });
 
     const health =
-      hasMonitoredOpenTab || hasAutoReconnectBound
+      hasOpenGeminiTab || hasAutoReconnectBound
         ? await queryBridgeHealth(store.bridgeUrl, { light: !needsFullStatusForHeal })
         : { bridgeReachable: false, bridgeNeedsRestart: false, bridgeStatus: null, bridgeError: '' };
+
+    const hasWakeableBridgeCycles = Boolean(
+      health.bridgeReachable &&
+        health.bridgeStatus &&
+        Array.isArray(health.bridgeStatus.activeCycles) &&
+        health.bridgeStatus.activeCycles.length > 0,
+    );
+    if (!hasMonitoredOpenTab && !hasAutoReopenContinuous && !hasAutoReconnectBound && !hasWakeableBridgeCycles) {
+      return;
+    }
 
     await ensureMonitoredChatsOpen(store, health, tabs);
 
@@ -2026,7 +2247,7 @@ async function pollAllMonitoredTabs() {
       if (!cid || cid === 'draft') continue;
       const isSavedChat = Boolean(store.chats && Object.hasOwn(store.chats, cid));
       const existingRt = Object.hasOwn(runtimes, cid) ? runtimes[cid] : null;
-      if (!isSavedChat && !existingRt) continue;
+      if (!isSavedChat && !existingRt && !hasWakeableBridgeCycles) continue;
 
       const tabUrl = getTabUrl(tab);
       if (isSavedChat && tabUrl && store.chats[cid]?.lastUrl !== tabUrl) {
@@ -2053,6 +2274,23 @@ async function pollAllMonitoredTabs() {
       if (!snap?.ok) continue;
 
       const snapChatId = snap.chatId || cid;
+      const snapChatConfig = getChatConfigFromStore(store, snapChatId);
+      const snapMatchedActiveCycle =
+        health.bridgeReachable && health.bridgeStatus
+          ? Logic.findRelevantCycle(health.bridgeStatus, snapChatConfig, {
+              allowUnboundSingle: false,
+              tabRuntime: snap,
+              includeRecentTerminal: false,
+            })
+          : null;
+      const snapHasVerifiedExplicitCycleRef = Boolean(
+        snapChatConfig.autoWakeExplicitCycles !== false &&
+          snapMatchedActiveCycle &&
+          Logic.isCycleExplicitlyMentioned(snapMatchedActiveCycle, snap, { includeTrackedId: false }),
+      );
+      if (!isSavedChat && !existingRt && !snapHasVerifiedExplicitCycleRef) {
+        continue;
+      }
       if (snap.url && store.chats && Object.hasOwn(store.chats, snapChatId) && store.chats[snapChatId]?.lastUrl !== snap.url) {
         await maybePersistChatLastUrl(snapChatId, snap.url);
       }
@@ -2117,16 +2355,61 @@ async function pollAllMonitoredTabs() {
         health,
       });
 
+      const snapClassification =
+        !snap.isStreaming && (snap.assistantText || snap.awaitingUserDecisionCard)
+          ? Logic.classifyAssistantTurn(snap.assistantText || '', {
+              hasDecisionCard: Boolean(snap.awaitingUserDecisionCard),
+              decisionCardReason: snap.decisionCardReason || '',
+            })
+          : null;
+      const allowColdExplicitCycleWake = Boolean(
+        !existingRt &&
+          hasWakeableBridgeCycles &&
+          snapHasVerifiedExplicitCycleRef &&
+          !snap.isStreaming &&
+          !snap.awaitingUserDecisionCard &&
+          !snap.pendingPermission &&
+          snapClassification?.kind !== 'WAITING_USER_DECISION' &&
+          snapClassification?.kind !== 'PHASE_HANDOFF' &&
+          snapClassification?.kind !== 'ALL_COMPLETE',
+      );
+      if (allowColdExplicitCycleWake && snap.turnHash && !rt?.lastTurnHash) {
+        rt = await updateTabRuntime(snapChatId, (prev) =>
+          prev.lastTurnHash
+            ? prev
+            : {
+                ...prev,
+                lastTurnHash: snap.turnHash,
+                lastTurnClassification: snapClassification || prev.lastTurnClassification,
+              },
+        );
+      }
       const hasUnsettledTurn =
         !snap.isStreaming &&
         Boolean(snap.turnHash) &&
         snap.turnHash !== rt?.lastTurnHash &&
-        !snap.disconnectSignal?.detected;
+        !snap.disconnectSignal?.detected &&
+        !allowColdExplicitCycleWake;
       if (health.bridgeReachable && !hasUnsettledTurn) {
+        const prevCyclesSig = Array.isArray(existingRt?.mentionedCycleIds)
+          ? existingRt.mentionedCycleIds.join(',')
+          : '';
+        const nextCyclesSig = Array.isArray(rt?.mentionedCycleIds) ? rt.mentionedCycleIds.join(',') : '';
+        if (!existingRt || prevCyclesSig !== nextCyclesSig) {
+          const freshRuntimes = await readRuntimes();
+          await pushExtensionTabState({
+            bridgeUrl: store.bridgeUrl,
+            bridgeReachable: health.bridgeReachable,
+            store,
+            runtimes: freshRuntimes,
+            tabs,
+            force: true,
+          });
+        }
         rt = await evaluateAndMaybeRecover({ chatId: snapChatId, tabId: tab.id, store, health, runtime: rt });
       }
 
-      if (snap.isStreaming || !snap.turnHash) {
+      if (snap.isStreaming || !snap.turnHash || (allowColdExplicitCycleWake && rt?.lastTurnHash === snap.turnHash)) {
         swTurnObservation.delete(snapChatId);
         continue;
       }
@@ -2141,10 +2424,12 @@ async function pollAllMonitoredTabs() {
       if (now - obs.firstSeenAt >= SW_QUIESCENCE_MS) {
         const chatCfg = getChatConfigFromStore(store, snapChatId);
         const shouldProcessNewTurn = snap.turnHash !== rt?.lastTurnHash;
-        const snapClassification = Logic.classifyAssistantTurn(snap.assistantText || '', {
-          hasDecisionCard: Boolean(snap.awaitingUserDecisionCard),
-          decisionCardReason: snap.decisionCardReason || '',
-        });
+        const resolvedClassification =
+          snapClassification ||
+          Logic.classifyAssistantTurn(snap.assistantText || '', {
+            hasDecisionCard: Boolean(snap.awaitingUserDecisionCard),
+            decisionCardReason: snap.decisionCardReason || '',
+          });
         const isLateDecisionCard = Boolean(
           snap.awaitingUserDecisionCard && rt?.lastTurnClassification?.kind !== 'WAITING_USER_DECISION',
         );
@@ -2153,7 +2438,7 @@ async function pollAllMonitoredTabs() {
           rt?.lastAutoDispatchedTurnHash !== snap.turnHash &&
           rt?.pendingNextPhasePrompt?.turnHash !== snap.turnHash &&
           !rt?.lastPipelineErrorCode &&
-          (snapClassification.kind === 'PHASE_HANDOFF' || snapClassification.kind === 'ALL_COMPLETE');
+          (resolvedClassification.kind === 'PHASE_HANDOFF' || resolvedClassification.kind === 'ALL_COMPLETE');
         if (shouldProcessNewTurn || shouldForceHandoff || isLateDecisionCard) {
           settlementPromises.push(
             processSettledTurn({
@@ -2164,6 +2449,10 @@ async function pollAllMonitoredTabs() {
               turnHash: snap.turnHash,
               forceRecheck: !shouldProcessNewTurn && (shouldForceHandoff || isLateDecisionCard),
               selectorAudit: snap.selectorAudit || null,
+              latestTurnRole: snap.latestTurnRole,
+              mentionedCycleIds: snap.mentionedCycleIds,
+              mentionedConversationIds: snap.mentionedConversationIds,
+              continueChipLabel: snap.continueChipLabel,
               awaitingUserDecisionCard: Boolean(snap.awaitingUserDecisionCard),
               decisionCardReason: snap.decisionCardReason || '',
               pendingQuestion: snap.pendingQuestion,
@@ -2193,14 +2482,14 @@ async function pollAllMonitoredTabs() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  ensureWatchdogAndOpenTabs({ injectContent: true });
+  ensureWatchdogAndOpenTabs({ injectContent: true, forceReinject: true }).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  ensureWatchdogAndOpenTabs({ injectContent: true });
+  ensureWatchdogAndOpenTabs({ injectContent: true, forceReinject: false }).catch(() => {});
 });
 
-ensureWatchdogAndOpenTabs({ injectContent: false });
+ensureWatchdogAndOpenTabs({ injectContent: true, forceReinject: false }).catch(() => {});
 
 chrome.runtime.onConnect?.addListener?.((port) => {
   if (port?.name !== 'agy-keepalive') return;
@@ -2414,6 +2703,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         turnHash: msg.turnHash,
         forceRecheck: Boolean(msg.forceRecheck),
         selectorAudit: msg.selectorAudit || null,
+        latestTurnRole: msg.latestTurnRole,
+        mentionedCycleIds: msg.mentionedCycleIds,
+        mentionedConversationIds: msg.mentionedConversationIds,
+        continueChipLabel: msg.continueChipLabel,
         awaitingUserDecisionCard: Boolean(msg.awaitingUserDecisionCard),
         decisionCardReason: msg.decisionCardReason || '',
         pendingQuestion: msg.pendingQuestion,

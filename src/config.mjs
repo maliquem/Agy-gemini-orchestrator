@@ -77,6 +77,22 @@ export const VALID_VERIFICATION_PROFILES = Object.freeze([
   'desktop_ui',
   'headless_core',
 ]);
+export const VALID_WAIT_MODES = Object.freeze(['detached', 'blocking']);
+
+export function normalizeWaitMode(raw, fallback = 'detached') {
+  const norm = String(raw || '').trim().toLowerCase();
+  if (norm === 'detached' || norm === 'blocking') return norm;
+  return fallback === 'blocking' ? 'blocking' : 'detached';
+}
+
+function firstDefinedNonEmpty(...vals) {
+  for (const v of vals) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string' && v.trim() === '') continue;
+    return v;
+  }
+  return undefined;
+}
 export const PROMPT_PROFILE_MODES = Object.freeze({
   HELIUM: 'strict_guided',
   HYDROGEN: 'structured_workhorse',
@@ -1025,31 +1041,66 @@ export function loadConfig(overrides = {}) {
   const rawAgyBin = overrides.agyBin ?? process.env.AGY_BIN ?? fileCfg.agyBin ?? 'agy';
   const agyBin = Array.isArray(rawAgyBin) ? rawAgyBin.map(String) : String(rawAgyBin);
   const agyMode = String(overrides.agyMode || fileCfg.agyMode || 'accept-edits');
-  const hasOverrideTimeout = overrides.idleTimeoutSec !== undefined || overrides.printTimeoutSec !== undefined;
-  const rawIdleTimeout =
-    overrides.idleTimeoutSec ??
-    overrides.printTimeoutSec ??
-    process.env.AGY_ORCHESTRATOR_IDLE_TIMEOUT_SEC ??
-    process.env.AGY_ORCHESTRATOR_PRINT_TIMEOUT_SEC ??
-    fileCfg.idleTimeoutSec ??
-    fileCfg.printTimeoutSec ??
-    600;
-  const parsedIdleTimeout = Number(rawIdleTimeout);
-  const validIdleTimeout = Number.isFinite(parsedIdleTimeout) && parsedIdleTimeout > 0 ? parsedIdleTimeout : 600;
-  const printTimeoutSec = hasOverrideTimeout
-    ? Math.max(0.05, Math.min(3600, validIdleTimeout))
-    : Math.max(30, Math.min(3600, validIdleTimeout));
-  const idleTimeoutSec = printTimeoutSec;
+  const hasOverrideTimeout = firstDefinedNonEmpty(overrides.idleTimeoutSec, overrides.printTimeoutSec) !== undefined;
+  const rawIdleTimeout = firstDefinedNonEmpty(
+    overrides.idleTimeoutSec,
+    overrides.printTimeoutSec,
+    process.env.AGY_ORCHESTRATOR_IDLE_TIMEOUT_SEC,
+    process.env.AGY_ORCHESTRATOR_PRINT_TIMEOUT_SEC,
+    fileCfg.idleTimeoutSec,
+    fileCfg.printTimeoutSec,
+  );
+  let idleTimeoutSec = 0;
+  let printTimeoutSec = 86_400;
+  if (rawIdleTimeout !== undefined) {
+    const parsedIdleTimeout = Number(rawIdleTimeout);
+    if (Number.isFinite(parsedIdleTimeout) && parsedIdleTimeout > 0) {
+      printTimeoutSec = hasOverrideTimeout
+        ? Math.max(0.05, Math.min(86_400, parsedIdleTimeout))
+        : Math.max(30, Math.min(86_400, parsedIdleTimeout));
+      idleTimeoutSec = printTimeoutSec;
+    }
+  }
 
-  const rawMaxWall =
-    overrides.maxWallTimeoutSec ??
-    process.env.AGY_ORCHESTRATOR_MAX_WALL_TIMEOUT_SEC ??
-    fileCfg.maxWallTimeoutSec;
-  const defaultMaxWall = Math.max(printTimeoutSec, 2400);
-  const parsedMaxWall = rawMaxWall !== undefined ? Number(rawMaxWall) : defaultMaxWall;
-  const maxWallTimeoutSec = Math.max(
-    printTimeoutSec,
-    Math.min(14_400, Number.isFinite(parsedMaxWall) && parsedMaxWall > 0 ? parsedMaxWall : defaultMaxWall),
+  const hasOverrideWall = firstDefinedNonEmpty(overrides.maxWallTimeoutSec) !== undefined;
+  const rawMaxWall = firstDefinedNonEmpty(
+    overrides.maxWallTimeoutSec,
+    process.env.AGY_ORCHESTRATOR_MAX_WALL_TIMEOUT_SEC,
+    fileCfg.maxWallTimeoutSec,
+  );
+  let maxWallTimeoutSec = 0;
+  if (rawMaxWall !== undefined) {
+    const parsedMaxWall = Number(rawMaxWall);
+    if (Number.isFinite(parsedMaxWall) && parsedMaxWall > 0) {
+      const minWall = hasOverrideTimeout || hasOverrideWall ? 0.05 : Math.max(30, idleTimeoutSec);
+      maxWallTimeoutSec = Math.max(minWall, Math.min(86_400, parsedMaxWall));
+    }
+  }
+
+  const rawStallWarn = firstDefinedNonEmpty(
+    overrides.stallWarnSec,
+    process.env.AGY_ORCHESTRATOR_STALL_WARN_SEC,
+    fileCfg.stallWarnSec,
+  );
+  let stallWarnSec = 900;
+  if (rawStallWarn !== undefined) {
+    const parsedStallWarn = Number(rawStallWarn);
+    if (Number.isFinite(parsedStallWarn)) {
+      if (parsedStallWarn <= 0) {
+        stallWarnSec = 0;
+      } else {
+        const minStallWarn = firstDefinedNonEmpty(overrides.stallWarnSec) !== undefined ? 0.05 : 30;
+        stallWarnSec = Math.max(minStallWarn, Math.min(86_400, parsedStallWarn));
+      }
+    }
+  }
+
+  const explicitDefaultWaitMode =
+    hasNonEmptyString(overrides.defaultWaitMode) ||
+    hasNonEmptyString(process.env.AGY_ORCHESTRATOR_WAIT_MODE);
+  const defaultWaitMode = normalizeWaitMode(
+    overrides.defaultWaitMode ?? process.env.AGY_ORCHESTRATOR_WAIT_MODE ?? fileCfg.defaultWaitMode,
+    'detached',
   );
 
   const rawCancelDrain =
@@ -1299,6 +1350,9 @@ export function loadConfig(overrides = {}) {
     printTimeoutSec,
     idleTimeoutSec,
     maxWallTimeoutSec,
+    stallWarnSec,
+    defaultWaitMode,
+    explicitDefaultWaitMode,
     cancelDrainMs,
     noAuth,
     trustProxy,
@@ -1451,6 +1505,10 @@ export function resolveLiveCycleDefaults(config = {}) {
       : config.deleteCompletedConversations !== undefined
         ? Boolean(config.deleteCompletedConversations)
         : true;
+  let defaultWaitMode =
+    !ignoreConfigFile && fromLoadConfig && !config.explicitDefaultWaitMode
+      ? 'detached'
+      : normalizeWaitMode(config.defaultWaitMode, 'detached');
 
   const fileCfg = readConfigFile(ignoreConfigFile);
   const toolkitCfg = readToolkitConfigFile(ignoreConfigFile, config.homeDir || os.homedir());
@@ -1534,6 +1592,10 @@ export function resolveLiveCycleDefaults(config = {}) {
     if (parsed !== undefined) deleteCompletedConversations = parsed;
   }
 
+  if (!config.explicitDefaultWaitMode && hasNonEmptyString(fileCfg.defaultWaitMode)) {
+    defaultWaitMode = normalizeWaitMode(fileCfg.defaultWaitMode, defaultWaitMode);
+  }
+
   return {
     defaultExecutor,
     autoAnalise,
@@ -1547,5 +1609,6 @@ export function resolveLiveCycleDefaults(config = {}) {
     autoCleanCompleted,
     autoCleanPolicy,
     deleteCompletedConversations,
+    defaultWaitMode,
   };
 }

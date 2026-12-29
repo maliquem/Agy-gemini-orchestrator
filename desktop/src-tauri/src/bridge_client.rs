@@ -538,6 +538,21 @@ pub fn apply_bridge_headers(
     req
 }
 
+/// Parse lowercased `coordination.extensionMentionedCycleIds` from `/bridge/status`.
+pub fn parse_extension_mentioned_cycle_ids(val: &Value) -> HashSet<String> {
+    val.get("coordination")
+        .and_then(|c| c.get("extensionMentionedCycleIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parse `/bridge/status` JSON into structured connection state, cycles, repos, and MCP telemetry.
 pub fn parse_bridge_status_payload(
     val: &Value,
@@ -819,7 +834,7 @@ impl WatchdogEngine {
         self.baseline_seeded = true;
         for cycle in cycles {
             let status_lower = cycle.status.to_ascii_lowercase();
-            if status_lower == "executing" {
+            if status_lower == "executing" || status_lower == "queued" {
                 self.live_session_cycles.insert(cycle.id.clone());
                 continue;
             }
@@ -982,6 +997,32 @@ impl WatchdogEngine {
         }
     }
 
+    /// Returns true while at least one cycle is waiting out `WAKE_SETTLE_DELAY_SECS` before waking.
+    pub fn has_pending_wakes(&self) -> bool {
+        !self.pending_wake_since.is_empty()
+    }
+
+    /// Returns true if `tab` explicitly references `cycle` by cycle ID or Antigravity conversation UUID
+    /// (Priority 1 or Priority 2), rather than matching only via loose `bound_repo` fallback (Priority 3).
+    pub fn tab_explicitly_owns_cycle(tab: &TabEntry, cycle: &CycleSummary) -> bool {
+        if tab
+            .mentioned_cycle_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&cycle.id))
+        {
+            return true;
+        }
+        let mut cycle_convs: Vec<&str> = cycle.conversation_ids.iter().map(String::as_str).collect();
+        if let Some(cid) = cycle.conversation_id.as_deref() {
+            cycle_convs.push(cid);
+        }
+        !cycle_convs.is_empty()
+            && tab
+                .mentioned_conversation_ids
+                .iter()
+                .any(|id| cycle_convs.iter().any(|c| c.eq_ignore_ascii_case(id)))
+    }
+
     /// Evaluate cycles against live Gemini tabs and emit any ready wake actions.
     pub fn evaluate_cycles(
         &mut self,
@@ -990,17 +1031,35 @@ impl WatchdogEngine {
         mcp: &McpTelemetry,
         now_secs: u64,
     ) -> Vec<WatchdogAction> {
+        let empty = HashSet::new();
+        self.evaluate_cycles_with_coordination(tabs, cycles, mcp, &empty, now_secs)
+    }
+
+    /// Evaluate cycles against live Gemini tabs while respecting cross-client ownership
+    /// (`coordination.extensionMentionedCycleIds`) so Desktop does not steal a Chrome-owned cycle
+    /// via loose Priority-3 `bound_repo` fallback.
+    pub fn evaluate_cycles_with_coordination(
+        &mut self,
+        tabs: &[TabEntry],
+        cycles: &[CycleSummary],
+        mcp: &McpTelemetry,
+        extension_mentioned_cycle_ids: &HashSet<String>,
+        now_secs: u64,
+    ) -> Vec<WatchdogAction> {
         if !self.baseline_seeded {
             self.seed_initial_baseline(cycles, now_secs);
         }
 
         for cycle in cycles {
-            if cycle.status.eq_ignore_ascii_case("executing") {
+            if cycle.status.eq_ignore_ascii_case("executing")
+                || cycle.status.eq_ignore_ascii_case("queued")
+            {
                 self.live_session_cycles.insert(cycle.id.clone());
             }
         }
 
         let mut actions = Vec::new();
+        let mut still_pending: HashSet<(String, u32, String)> = HashSet::new();
         let mcp_cold = Self::is_mcp_cold(mcp, now_secs);
 
         for cycle in cycles {
@@ -1013,9 +1072,16 @@ impl WatchdogEngine {
                 continue;
             }
 
-            let Some(tab) = Self::match_tab_for_cycle(tabs, cycle) else {
+            let Some(tab) = Self::match_tab_for_cycle_any(tabs, cycle) else {
                 continue;
             };
+
+            // Respect Chrome Extension explicit cycle ownership: do not steal via loose Priority-3 bound_repo.
+            if !Self::tab_explicitly_owns_cycle(tab, cycle)
+                && extension_mentioned_cycle_ids.contains(&cycle.id.to_ascii_lowercase())
+            {
+                continue;
+            }
 
             // Per-tab/chat attach baseline guard: if this hydrated (tab.label, chat_id) context is
             // newly attached (new tab after DOM hydration OR navigating an existing tab to an older chat)
@@ -1046,6 +1112,7 @@ impl WatchdogEngine {
 
             let first_seen = *self.pending_wake_since.entry(key.clone()).or_insert(now_secs);
             if now_secs.saturating_sub(first_seen) < WAKE_SETTLE_DELAY_SECS {
+                still_pending.insert(key);
                 continue;
             }
 
@@ -1089,15 +1156,27 @@ impl WatchdogEngine {
             });
         }
 
-        // Prune closed/hibernated/navigated-away contexts and only mark tabs seeded once hydrated
-        let live_ctx_keys: HashSet<(String, Option<String>)> = tabs
+        // Prune stale pending_wake_since entries whose cycle transitioned, became busy, or lost ownership
+        self.pending_wake_since
+            .retain(|k, _| still_pending.contains(k));
+
+        // Prune closed/navigated-away contexts and mark live hydrated tabs as seeded.
+        // Retain already-seeded contexts across RAM Guard hibernation so a tab active earlier in
+        // this session still wakes on fast start->fail cycles while hibernated.
+        let existing_ctx_keys: HashSet<(String, Option<String>)> = tabs
             .iter()
-            .filter(|t| t.kind == TabKind::Gemini && !t.hibernated && Self::tab_has_hydrated_context(t))
+            .filter(|t| t.kind == TabKind::Gemini && Self::tab_has_hydrated_context(t))
             .map(Self::tab_context_key)
             .collect();
-        self.seeded_tab_contexts.retain(|k| live_ctx_keys.contains(k));
-        for key in live_ctx_keys {
-            self.seeded_tab_contexts.insert(key);
+        self.seeded_tab_contexts
+            .retain(|k| existing_ctx_keys.contains(k));
+        for tab in tabs {
+            if tab.kind == TabKind::Gemini
+                && !tab.hibernated
+                && Self::tab_has_hydrated_context(tab)
+            {
+                self.seeded_tab_contexts.insert(Self::tab_context_key(tab));
+            }
         }
 
         actions
@@ -1339,16 +1418,26 @@ pub fn should_auto_continue_tab(
     ) {
         return false;
     }
-    // Never auto-continue while a linked cycle is actively executing in Antigravity
+    // Never auto-continue while a linked cycle is actively executing or queued in Antigravity
+    // (unless another linked cycle for this tab has already failed or reached awaiting_review).
+    let mut has_linked_queued = false;
+    let mut has_linked_review_or_failed = false;
     for cycle in cycles {
-        let is_executing =
-            cycle.antigravity_running || cycle.status.eq_ignore_ascii_case("executing");
-        if !is_executing {
+        if WatchdogEngine::match_tab_for_cycle_any(std::slice::from_ref(tab), cycle).is_none() {
             continue;
         }
-        if WatchdogEngine::match_tab_for_cycle_any(std::slice::from_ref(tab), cycle).is_some() {
+        let status_lower = cycle.status.to_ascii_lowercase();
+        if cycle.antigravity_running || status_lower == "executing" {
             return false;
         }
+        if status_lower == "queued" {
+            has_linked_queued = true;
+        } else if status_lower == "awaiting_review" || status_lower == "failed" {
+            has_linked_review_or_failed = true;
+        }
+    }
+    if has_linked_queued && !has_linked_review_or_failed {
+        return false;
     }
     true
 }
@@ -2086,5 +2175,208 @@ mod tests {
         assert_eq!(parsed.detected_model.as_deref(), Some("2.5 Pro"));
         assert_eq!(parsed.turn_count, 14);
         assert!(!parsed.context_heavy);
+    }
+
+    #[test]
+    fn watchdog_has_pending_wakes_and_respects_extension_mentioned_cycle_ids() {
+        let mut engine = WatchdogEngine::default();
+        let mcp = McpTelemetry {
+            connector_warm: true,
+            last_mcp_activity_at: Some("2026-12-27T13:33:30Z".into()),
+            total_mcp_calls: 10,
+            ..Default::default()
+        };
+
+        let mut desktop_tab = sample_tab("gemini-11", TabStatus::Idle, false);
+        desktop_tab.bound_repo = Some("Agy-gemini-orchestrator".into());
+        desktop_tab.mentioned_cycle_ids = vec![];
+
+        let mut cycle = sample_cycle("executing");
+        cycle.id = "cyc_chrome_only_01".into();
+        cycle.repo_name = "Agy-gemini-orchestrator".into();
+        cycle.repo_path = "C:\\src\\Agy-gemini-orchestrator".into();
+
+        // Parse coordination.extensionMentionedCycleIds from /bridge/status payload
+        let status_val = serde_json::json!({
+            "coordination": {
+                "desktopOnline": true,
+                "extensionMentionedCycleIds": ["CYC_CHROME_ONLY_01"]
+            }
+        });
+        let ext_owned = parse_extension_mentioned_cycle_ids(&status_val);
+        assert!(ext_owned.contains("cyc_chrome_only_01"));
+
+        // Seed executing cycle
+        let _ = engine.evaluate_cycles_with_coordination(
+            &[desktop_tab.clone()],
+            &[cycle.clone()],
+            &mcp,
+            &ext_owned,
+            1000,
+        );
+
+        // Transition to awaiting_review: Desktop must NOT steal Chrome-owned cycle via loose bound_repo fallback
+        cycle.status = "awaiting_review".into();
+        cycle.antigravity_running = false;
+        let blocked_t0 = engine.evaluate_cycles_with_coordination(
+            &[desktop_tab.clone()],
+            &[cycle.clone()],
+            &mcp,
+            &ext_owned,
+            1005,
+        );
+        assert!(blocked_t0.is_empty());
+        assert!(
+            !engine.has_pending_wakes(),
+            "Chrome-owned cycle must not arm pending_wake_since via Priority-3 bound_repo fallback"
+        );
+        let blocked_t1 = engine.evaluate_cycles_with_coordination(
+            &[desktop_tab.clone()],
+            &[cycle.clone()],
+            &mcp,
+            &ext_owned,
+            1020,
+        );
+        assert!(blocked_t1.is_empty());
+
+        // When Desktop tab explicitly mentions the cycle ID (Priority 1), Desktop arms pending_wake_since
+        // and wakes promptly after WAKE_SETTLE_DELAY_SECS (3s)
+        desktop_tab.mentioned_cycle_ids = vec!["cyc_chrome_only_01".into()];
+        let armed = engine.evaluate_cycles_with_coordination(
+            &[desktop_tab.clone()],
+            &[cycle.clone()],
+            &mcp,
+            &ext_owned,
+            1025,
+        );
+        assert!(armed.is_empty());
+        assert!(
+            engine.has_pending_wakes(),
+            "has_pending_wakes() must be true while waiting WAKE_SETTLE_DELAY_SECS"
+        );
+
+        let woken = engine.evaluate_cycles_with_coordination(
+            &[desktop_tab],
+            &[cycle],
+            &mcp,
+            &ext_owned,
+            1025 + WAKE_SETTLE_DELAY_SECS,
+        );
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].cycle_id, "cyc_chrome_only_01");
+        assert!(
+            !engine.has_pending_wakes(),
+            "has_pending_wakes() must clear once wake action is emitted"
+        );
+
+        // Verify pending_wake_since is pruned if a pending cycle transitions to approved before WAKE_SETTLE_DELAY_SECS
+        let mut cycle2 = sample_cycle("executing");
+        cycle2.id = "cyc_prune_check_02".into();
+        let mut tab2 = sample_tab("gemini-12", TabStatus::Idle, false);
+        tab2.mentioned_cycle_ids = vec!["cyc_prune_check_02".into()];
+        let _ = engine.evaluate_cycles(&[tab2.clone()], &[cycle2.clone()], &mcp, 2000);
+        cycle2.status = "awaiting_review".into();
+        cycle2.antigravity_running = false;
+        let _ = engine.evaluate_cycles(&[tab2.clone()], &[cycle2.clone()], &mcp, 2001);
+        assert!(engine.has_pending_wakes());
+        cycle2.status = "approved".into();
+        let _ = engine.evaluate_cycles(&[tab2], &[cycle2], &mcp, 2002);
+        assert!(
+            !engine.has_pending_wakes(),
+            "has_pending_wakes() must prune stale entries when cycle transitions to approved"
+        );
+    }
+
+    #[test]
+    fn watchdog_auto_wakes_hibernated_tab_when_no_live_match_and_prefers_live_within_tier() {
+        let mut engine = WatchdogEngine::default();
+        let mcp = McpTelemetry {
+            connector_warm: true,
+            last_mcp_activity_at: Some("2099-01-01T00:00:00Z".into()),
+            total_mcp_calls: 5,
+            ..Default::default()
+        };
+
+        // 1. Live tab observes executing cycle, then gets hibernated by RAM Guard before completion
+        let mut hib_tab = sample_tab("gemini-hib-1", TabStatus::Idle, false);
+        hib_tab.mentioned_cycle_ids = vec!["cyc_hib_wake_01".into()];
+
+        let mut cycle = sample_cycle("executing");
+        cycle.id = "cyc_hib_wake_01".into();
+
+        // Seed while live and executing
+        let _ = engine.evaluate_cycles(&[hib_tab.clone()], &[cycle.clone()], &mcp, 5000);
+
+        // Tab is hibernated, then cycle finishes -> watchdog must wake the hibernated tab
+        hib_tab.hibernated = true;
+        hib_tab.status = TabStatus::Hibernated;
+        cycle.status = "awaiting_review".into();
+        cycle.antigravity_running = false;
+
+        let armed = engine.evaluate_cycles(&[hib_tab.clone()], &[cycle.clone()], &mcp, 5010);
+        assert!(armed.is_empty());
+        assert!(engine.has_pending_wakes());
+
+        let woken = engine.evaluate_cycles(
+            &[hib_tab.clone()],
+            &[cycle.clone()],
+            &mcp,
+            5010 + WAKE_SETTLE_DELAY_SECS,
+        );
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].tab_label, "gemini-hib-1");
+        assert_eq!(woken[0].cycle_id, "cyc_hib_wake_01");
+
+        // 2. When both a live tab and a hibernated tab match the same tier, live tab is preferred
+        let mut hib_same_tier = sample_tab("gemini-hib-2", TabStatus::Hibernated, false);
+        hib_same_tier.hibernated = true;
+        hib_same_tier.mentioned_cycle_ids = vec!["cyc_live_wins_02".into()];
+
+        let mut live_same_tier = sample_tab("gemini-live-2", TabStatus::Idle, false);
+        live_same_tier.mentioned_cycle_ids = vec!["cyc_live_wins_02".into()];
+
+        let mut cycle2 = sample_cycle("executing");
+        cycle2.id = "cyc_live_wins_02".into();
+        let _ = engine.evaluate_cycles(
+            &[hib_same_tier.clone(), live_same_tier.clone()],
+            &[cycle2.clone()],
+            &mcp,
+            6000,
+        );
+        cycle2.status = "awaiting_review".into();
+        cycle2.antigravity_running = false;
+        let _ = engine.evaluate_cycles(
+            &[hib_same_tier.clone(), live_same_tier.clone()],
+            &[cycle2.clone()],
+            &mcp,
+            6005,
+        );
+        let woken2 = engine.evaluate_cycles(
+            &[hib_same_tier, live_same_tier],
+            &[cycle2],
+            &mcp,
+            6005 + WAKE_SETTLE_DELAY_SECS,
+        );
+        assert_eq!(woken2.len(), 1);
+        assert_eq!(woken2[0].tab_label, "gemini-live-2");
+
+        // 3. Startup pre-existing failed cycle on a hibernated tab is still suppressed by baseline guard
+        let mut fresh_engine = WatchdogEngine::default();
+        let mut startup_hib = sample_tab("gemini-hib-old", TabStatus::Hibernated, false);
+        startup_hib.hibernated = true;
+        startup_hib.mentioned_cycle_ids = vec!["cyc_old_failed".into()];
+        let mut old_failed = sample_cycle("failed");
+        old_failed.id = "cyc_old_failed".into();
+        old_failed.antigravity_running = false;
+
+        let t0 = fresh_engine.evaluate_cycles(&[startup_hib.clone()], &[old_failed.clone()], &mcp, 7000);
+        let t1 = fresh_engine.evaluate_cycles(
+            &[startup_hib],
+            &[old_failed],
+            &mcp,
+            7000 + WAKE_SETTLE_DELAY_SECS + 5,
+        );
+        assert!(t0.is_empty());
+        assert!(t1.is_empty());
     }
 }

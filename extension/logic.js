@@ -75,6 +75,7 @@
   const DEFAULT_CHAT_CONFIG = Object.freeze({
     continuousMode: false,
     autoReconnect: false,
+    autoWakeExplicitCycles: true,
     requireCleanTests: true,
     doCommit: true,
     doMerge: false,
@@ -636,10 +637,22 @@
   }
 
   function normalizeRepoForCoordination(raw) {
-    return String(raw || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+    const s = String(raw || '').trim().replace(/[\\/]+$/, '');
+    if (!s) return '';
+    if (/[\\/]/.test(s)) {
+      const parts = s.split(/[\\/]+/).filter(Boolean);
+      return (parts[parts.length - 1] || s).toLowerCase();
+    }
+    return s.toLowerCase();
   }
 
-  function shouldExtensionEnterMirrorMode({ coordination = null, chatId = '', cycle = null, boundRepo = '' } = {}) {
+  function shouldExtensionEnterMirrorMode({
+    coordination = null,
+    chatId = '',
+    cycle = null,
+    boundRepo = '',
+    mentionedCycleIds = [],
+  } = {}) {
     if (!coordination || !coordination.desktopOnline) {
       return { mirror: false, reason: null };
     }
@@ -650,7 +663,34 @@
     if (normChatId && activeChats.includes(normChatId)) {
       return { mirror: true, reason: 'desktop_active_chat' };
     }
-    const targetRepo = normalizeRepoForCoordination(cycle?.repoPath || cycle?.repo || boundRepo || '');
+    const cycleIdLower = String(cycle?.id || '').trim().toLowerCase();
+    const desktopMentioned = Array.isArray(coordination.desktopMentionedCycleIds)
+      ? coordination.desktopMentionedCycleIds.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    const localMentioned = Array.isArray(mentionedCycleIds)
+      ? mentionedCycleIds.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (cycleIdLower && desktopMentioned.includes(cycleIdLower)) {
+      return { mirror: true, reason: 'desktop_mentioned_cycle' };
+    }
+    const extMentionedSet = new Set(
+      [
+        ...(Array.isArray(coordination.extensionMentionedCycleIds) ? coordination.extensionMentionedCycleIds : []),
+        ...localMentioned,
+      ]
+        .map((c) => String(c || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+    if (cycleIdLower && extMentionedSet.has(cycleIdLower)) {
+      return { mirror: false, reason: null };
+    }
+    if (!cycleIdLower && localMentioned.length > 0) {
+      if (localMentioned.some((id) => desktopMentioned.includes(id))) {
+        return { mirror: true, reason: 'desktop_mentioned_cycle' };
+      }
+      return { mirror: false, reason: null };
+    }
+    const targetRepo = normalizeRepoForCoordination(cycle?.repoPath || cycle?.repo || cycle?.repoName || boundRepo || '');
     const activeRepos = Array.isArray(coordination.desktopActiveRepos)
       ? coordination.desktopActiveRepos.map(normalizeRepoForCoordination).filter(Boolean)
       : [];
@@ -1289,8 +1329,47 @@
         : false;
     };
 
-    const matchesByMention = (pool) => {
+    const activeCyclePriority = (c) => {
+      if (!c) return 99;
+      const st = String(c.status || '').trim().toLowerCase();
+      if (st === 'awaiting_review' || st === 'executing' || c.antigravityRunning === true) return 0;
+      if (st === 'queued') return 2;
+      return 1;
+    };
+
+    const pickHighestPriority = (candidates) => {
+      let best = null;
+      let bestRank = 99;
+      for (const c of candidates) {
+        const rank = activeCyclePriority(c);
+        if (rank < bestRank) {
+          best = c;
+          bestRank = rank;
+          if (bestRank === 0) break;
+        }
+      }
+      return best;
+    };
+
+    const matchesByMention = (pool, { prioritizeActive = false } = {}) => {
       if (pool.length === 0) return null;
+      if (prioritizeActive) {
+        const idMatches = [];
+        for (const id of mentionedIds) {
+          const match = pool.find(
+            (c) => String(c?.id || '').trim().toLowerCase() === id && (!bound || matchesRepo(c)),
+          );
+          if (match) idMatches.push(match);
+        }
+        if (idMatches.length > 0) return pickHighestPriority(idMatches);
+        const convMatches = [];
+        for (const convId of mentionedConvs) {
+          const match = pool.find((c) => (!bound || matchesRepo(c)) && cycleHasConv(c, convId));
+          if (match) convMatches.push(match);
+        }
+        if (convMatches.length > 0) return pickHighestPriority(convMatches);
+        return null;
+      }
       for (const id of mentionedIds) {
         const match = pool.find(
           (c) => String(c?.id || '').trim().toLowerCase() === id && (!bound || matchesRepo(c)),
@@ -1306,13 +1385,13 @@
 
     if (bound) {
       return (
-        matchesByMention(active) ||
-        active.find(matchesRepo) ||
+        matchesByMention(active, { prioritizeActive: true }) ||
+        pickHighestPriority(active.filter(matchesRepo)) ||
         (includeRecentTerminal ? matchesByMention(terminal) || terminal.find(matchesRepo) || null : null)
       );
     }
 
-    const mentionedActive = matchesByMention(active);
+    const mentionedActive = matchesByMention(active, { prioritizeActive: true });
     if (mentionedActive) return mentionedActive;
     if (includeRecentTerminal) {
       const mentionedTerminal = matchesByMention(terminal);
@@ -1321,11 +1400,13 @@
     return allowUnboundSingle && active.length === 1 ? active[0] : null;
   }
 
-  function isCycleExplicitlyMentioned(cycle, tabRuntime) {
+  function isCycleExplicitlyMentioned(cycle, tabRuntime, { includeTrackedId = true } = {}) {
     if (!cycle?.id || !tabRuntime) return false;
     const cycleIdLower = String(cycle.id).trim().toLowerCase();
-    const trackedLower = String(tabRuntime.trackedCycleId || '').trim().toLowerCase();
-    if (trackedLower && trackedLower === cycleIdLower) return true;
+    if (includeTrackedId) {
+      const trackedLower = String(tabRuntime.trackedCycleId || '').trim().toLowerCase();
+      if (trackedLower && trackedLower === cycleIdLower) return true;
+    }
     if (
       Array.isArray(tabRuntime.mentionedCycleIds) &&
       tabRuntime.mentionedCycleIds.some((id) => String(id || '').trim().toLowerCase() === cycleIdLower)
@@ -1396,11 +1477,66 @@
     return false;
   }
 
+  function resolveQueuedCycleBlockState(bridgeStatus, cycle, tabRuntime = null) {
+    if (!cycle) return { isWaiting: false, blockerCycle: null };
+    const status = String(cycle.status || '').trim().toLowerCase();
+    if (status === 'executing' || cycle.antigravityRunning === true) {
+      return { isWaiting: true, blockerCycle: null };
+    }
+    if (status !== 'queued') {
+      return { isWaiting: false, blockerCycle: null };
+    }
+
+    const active = Array.isArray(bridgeStatus?.activeCycles) ? bridgeStatus.activeCycles : [];
+    const recentTerminal = Array.isArray(bridgeStatus?.recentTerminalCycles) ? bridgeStatus.recentTerminalCycles : [];
+    const recent = Array.isArray(bridgeStatus?.recentCycles) ? bridgeStatus.recentCycles : [];
+    const allKnown = [...active, ...recentTerminal, ...recent];
+    const findById = (targetId) => {
+      const clean = String(targetId || '').trim().toLowerCase();
+      if (!clean) return null;
+      return allKnown.find((c) => String(c?.id || '').trim().toLowerCase() === clean) || null;
+    };
+
+    const queues = Array.isArray(bridgeStatus?.planQueues) ? bridgeStatus.planQueues : [];
+    const cycleIdLower = String(cycle.id || '').trim().toLowerCase();
+    const cycleQueueId = String(cycle.planQueueId || '').trim();
+    const matchedQueue =
+      queues.find((q) => {
+        if (!q || typeof q !== 'object') return false;
+        if (cycleQueueId && String(q.id || q.queue_id || '').trim() === cycleQueueId) return true;
+        if (Array.isArray(q.cycleIds)) {
+          return q.cycleIds.some((id) => String(id || '').trim().toLowerCase() === cycleIdLower);
+        }
+        return false;
+      }) || null;
+
+    if (matchedQueue) {
+      const qStatus = String(matchedQueue.status || '').trim().toLowerCase();
+      if (qStatus !== 'running') {
+        const blocker =
+          (matchedQueue.blockerCycleId ? findById(matchedQueue.blockerCycleId) : null) ||
+          (matchedQueue.awaitingCycleId ? findById(matchedQueue.awaitingCycleId) : null);
+        return { isWaiting: false, blockerCycle: blocker };
+      }
+      return { isWaiting: true, blockerCycle: null };
+    }
+
+    // Fallback when planQueues is absent: check if an explicitly mentioned failed sibling shares planQueueId
+    if (cycleQueueId) {
+      for (const c of [...recentTerminal, ...recent]) {
+        if (!c || String(c.status || '').trim().toLowerCase() !== 'failed') continue;
+        if (String(c.planQueueId || '').trim() !== cycleQueueId) continue;
+        if (!tabRuntime || isCycleExplicitlyMentioned(c, tabRuntime)) {
+          return { isWaiting: false, blockerCycle: c };
+        }
+      }
+    }
+
+    return { isWaiting: true, blockerCycle: null };
+  }
+
   function evaluateStallAndRecovery({ bridgeStatus, chatConfig, tabRuntime, nowMs = Date.now() } = {}) {
     const cfg = { ...DEFAULT_CHAT_CONFIG, ...(chatConfig || {}) };
-    if (!cfg.continuousMode && !cfg.autoReconnect) {
-      return { shouldRecover: false, reason: 'auto_reconnect_disabled', cycle: null };
-    }
     if (tabRuntime?.isStreaming) {
       return { shouldRecover: false, reason: 'still_streaming', cycle: null };
     }
@@ -1408,12 +1544,12 @@
       return { shouldRecover: false, reason: 'user_typing', cycle: null };
     }
 
-    const activeCycle = findRelevantCycle(bridgeStatus, cfg, {
+    let activeCycle = findRelevantCycle(bridgeStatus, cfg, {
       allowUnboundSingle: false,
       tabRuntime,
       includeRecentTerminal: false,
     });
-    const anyLinkedCycle =
+    let anyLinkedCycle =
       activeCycle ||
       findRelevantCycle(bridgeStatus, cfg, {
         allowUnboundSingle: false,
@@ -1421,8 +1557,32 @@
         includeRecentTerminal: true,
       });
 
-    // Rule 1: Never disturb Gemini while the linked Antigravity cycle is actively executing
-    if (activeCycle && (activeCycle.status === 'executing' || activeCycle.antigravityRunning === true)) {
+    const initialActiveCycle = activeCycle;
+    let waitState = { isWaiting: false, blockerCycle: null };
+    if (activeCycle) {
+      waitState = resolveQueuedCycleBlockState(bridgeStatus, activeCycle, tabRuntime);
+      if (waitState.blockerCycle) {
+        anyLinkedCycle = waitState.blockerCycle;
+        if (String(waitState.blockerCycle.status || '').toLowerCase() === 'awaiting_review') {
+          activeCycle = waitState.blockerCycle;
+        }
+      }
+    }
+
+    const genericWatchdogEnabled = Boolean(cfg.continuousMode || cfg.autoReconnect);
+    const hasExplicitCycleWake =
+      cfg.autoWakeExplicitCycles !== false &&
+      Boolean(
+        (initialActiveCycle && isCycleExplicitlyMentioned(initialActiveCycle, tabRuntime, { includeTrackedId: false })) ||
+          (activeCycle && isCycleExplicitlyMentioned(activeCycle, tabRuntime, { includeTrackedId: false })) ||
+          (anyLinkedCycle && isCycleExplicitlyMentioned(anyLinkedCycle, tabRuntime, { includeTrackedId: false })),
+      );
+    if (!genericWatchdogEnabled && !hasExplicitCycleWake) {
+      return { shouldRecover: false, reason: 'auto_reconnect_disabled', cycle: null };
+    }
+
+    // Rule 1: Never disturb Gemini while the linked Antigravity cycle is actively executing or queued in a running Plan Queue
+    if (activeCycle && waitState.isWaiting) {
       return {
         shouldRecover: false,
         reason: 'waiting_antigravity',
@@ -1517,7 +1677,14 @@
 
     // Rule 2B: Tracked or mentioned Antigravity cycle ended in failed while Gemini was waiting
     if (anyLinkedCycle && anyLinkedCycle.status === 'failed') {
-      if (isCycleExplicitlyMentioned(anyLinkedCycle, tabRuntime)) {
+      const isExplicitFailedCycle =
+        isCycleExplicitlyMentioned(anyLinkedCycle, tabRuntime, { includeTrackedId: genericWatchdogEnabled }) ||
+        Boolean(
+          waitState.blockerCycle === anyLinkedCycle &&
+            initialActiveCycle &&
+            isCycleExplicitlyMentioned(initialActiveCycle, tabRuntime, { includeTrackedId: genericWatchdogEnabled }),
+        );
+      if (isExplicitFailedCycle) {
         const failStamp = `${anyLinkedCycle.id}:failed@${anyLinkedCycle.updatedAt || ''}`;
         const failUpdatedMs = Date.parse(anyLinkedCycle.updatedAt || '') || 0;
         const baselineSeededAt = Number(tabRuntime?.baselineSeededAt) || 0;
@@ -1548,8 +1715,8 @@
       }
     }
 
-    // Rule 3: Disconnect signal and stream drop (only when Antigravity is not executing)
-    if (tabRuntime?.disconnectSignal?.detected) {
+    // Rule 3: Disconnect signal and stream drop (only when Antigravity is not executing and generic watchdog is enabled)
+    if (genericWatchdogEnabled && tabRuntime?.disconnectSignal?.detected) {
       if (!cfg.continuousMode && !hasTrackedCycle) {
         return { shouldRecover: false, reason: 'no_active_cycle', cycle: null };
       }
@@ -1564,7 +1731,13 @@
 
     const lastStreamEndAt = Number(tabRuntime?.lastStreamEndAt) || 0;
     const lastTurnSettledAt = Number(tabRuntime?.lastTurnSettledAt) || 0;
-    if ((cfg.continuousMode || hasTrackedCycle) && lastStreamEndAt > 0 && lastTurnSettledAt < lastStreamEndAt && nowMs - lastStreamEndAt >= stallTimeoutMs) {
+    if (
+      genericWatchdogEnabled &&
+      (cfg.continuousMode || hasTrackedCycle) &&
+      lastStreamEndAt > 0 &&
+      lastTurnSettledAt < lastStreamEndAt &&
+      nowMs - lastStreamEndAt >= stallTimeoutMs
+    ) {
       return {
         shouldRecover: true,
         reason: 'stream_drop_stalled',
@@ -2027,6 +2200,7 @@
     normalizeDecisionCard,
     computeRecoveryBackoffMs,
     findRelevantCycle,
+    resolveQueuedCycleBlockState,
     isCycleExplicitlyMentioned,
     seedBaselineCycleStamps,
     evaluateStallAndRecovery,

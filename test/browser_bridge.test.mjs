@@ -1848,7 +1848,7 @@ test('11. Logic.buildGeminiChatUrl and Logic.shouldKeepChatOpen validate IDs, pr
   );
 });
 
-test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous STEP_* RPCs, and agy-keepalive port lifecycle', () => {
+test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), STEP_* RPCs, and agy-keepalive port lifecycle', async () => {
   const contentSrc = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'extension', 'content.js'), 'utf8');
 
   const NodeConst = {
@@ -2204,14 +2204,14 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   assert.ok(composerEl._dispatched.some((e) => e.type === 'change'));
   assert.ok(richTa._dispatched.some((e) => e.type === 'input'));
 
+  const sendAsyncStep = (msg) =>
+    new Promise((resolve) => {
+      const ret = listener(msg, {}, (r) => resolve({ ret, reply: r }));
+      assert.equal(ret, true, `${msg.type} must return true for async sendResponse`);
+    });
+
   // STEP_RESOLVE_MENTION without overlay appends pending body without clicking option
-  let resolveNoopReply = null;
-  assert.equal(
-    listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
-      resolveNoopReply = r;
-    }),
-    false,
-  );
+  const { reply: resolveNoopReply } = await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 0 });
   assert.equal(resolveNoopReply.ok, true);
   assert.equal(resolveNoopReply.resolvedChip, false);
   assert.equal(mentionOptClicked, false);
@@ -2222,13 +2222,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   // STEP_RESOLVE_MENTION with visible .cdk-overlay-container option clicks it & preserves prompt body
   listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2', force: true }, {}, () => {});
   mentionOverlayVisible = true;
-  let resolveChipReply = null;
-  assert.equal(
-    listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
-      resolveChipReply = r;
-    }),
-    false,
-  );
+  const { reply: resolveChipReply } = await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 50 });
   assert.equal(resolveChipReply.ok, true);
   assert.equal(resolveChipReply.resolvedChip, true);
   assert.equal(mentionOptClicked, true);
@@ -2244,10 +2238,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
     childNodes: [makeText('@Agy Gemini Orchestrator')],
     order: 101,
   });
-  let resolveInlineChipReply = null;
-  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
-    resolveInlineChipReply = r;
-  });
+  const { reply: resolveInlineChipReply } = await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 50 });
   assert.equal(resolveInlineChipReply.ok, true);
   assert.equal(resolveInlineChipReply.resolvedChip, true);
   assert.equal(mentionOptClicked, true);
@@ -2265,10 +2256,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   assert.equal(guardRejectedReply.reason, 'composer_not_empty');
   inlineMentionChipEl = null;
   composerEl.textContent = '';
-  let staleCheckReply = null;
-  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
-    staleCheckReply = r;
-  });
+  const { reply: staleCheckReply } = await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 50 });
   assert.equal(staleCheckReply.ok, true);
   assert.equal(staleCheckReply.resolvedChip, true);
   assert.equal(composerEl.textContent, '');
@@ -2289,7 +2277,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   });
   assert.equal(focusedReply.ok, true);
   assert.equal(focusedReply.insertionTier, 'execCommand');
-  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, () => {});
+  await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 0 });
   assert.deepEqual(
     execCalls.map((c) => c.val),
     ['@Agy Gemini Orchestrator', ' Corpo focado'],
@@ -2304,7 +2292,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   });
   assert.equal(partialFailReply.ok, true);
   assert.equal(partialFailReply.insertionTier, 'dom_direct');
-  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, () => {});
+  await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 0 });
   assert.equal(composerEl.childNodes[0].textContent, '@Agy Gemini Orchestrator');
   assert.equal(composerEl.childNodes[1].textContent, ' Fallback focado');
   isDocHidden = true;
@@ -2320,10 +2308,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   });
   assert.equal(taInsReply.ok, true);
   assert.equal(textareaEl.value, '@Agy Gemini Orchestrator Corpo textarea');
-  let taResReply = null;
-  listener({ type: 'STEP_RESOLVE_MENTION' }, {}, (r) => {
-    taResReply = r;
-  });
+  const { reply: taResReply } = await sendAsyncStep({ type: 'STEP_RESOLVE_MENTION', mentionWaitMs: 0 });
   assert.equal(taResReply.ok, true);
   assert.equal(taResReply.resolvedChip, false);
   assert.equal(textareaEl.value, '@Agy Gemini Orchestrator Corpo textarea');
@@ -2332,13 +2317,7 @@ test('12. content.js PULL_TAB_SNAPSHOT (0-FPS hidden DOM traversal), synchronous
   composerEl.textContent = '';
   listener({ type: 'STEP_INSERT_PROMPT', prompt: 'Linha 1\nLinha 2', force: true }, {}, () => {});
 
-  let subReply = null;
-  assert.equal(
-    listener({ type: 'STEP_SUBMIT_PROMPT' }, {}, (r) => {
-      subReply = r;
-    }),
-    false,
-  );
+  const { reply: subReply } = await sendAsyncStep({ type: 'STEP_SUBMIT_PROMPT', sendButtonWaitMs: 50 });
   assert.equal(subReply.ok, true);
   assert.equal(subReply.clickedButton, true);
   assert.equal(subReply.immediateVerified, true);

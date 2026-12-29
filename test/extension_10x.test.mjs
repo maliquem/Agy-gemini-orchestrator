@@ -1023,3 +1023,194 @@ test('8. Popup renders "Desktop ativo · Modo espelho" badge when Desktop leads 
   popupApi.renderSnapshot();
   assert.equal(mirrorBadge.classList.contains('hidden'), true);
 });
+
+test('10. extension/content.js allows 0x0 rects only on minimized 0x0 viewport and extension/background.js restores minimized window after micro-wake', async () => {
+  // Part A: content.js zero-viewport visibility guard
+  const h = createContentHarness({ hidden: false, hasFocus: false });
+  try {
+    const stopBtn = h.makeEl({
+      tagName: 'BUTTON',
+      attrs: { 'aria-label': 'Stop response' },
+    });
+    stopBtn.getBoundingClientRect = () => ({ width: 0, height: 0, bottom: 0 });
+    h.body.appendChild(stopBtn);
+
+    // Positive viewport + doc.hidden === false -> 0x0 visibleOnly control is rejected
+    h.sandbox.innerWidth = 1280;
+    h.sandbox.innerHeight = 800;
+    h.sandbox.document.documentElement.clientWidth = 1280;
+    h.sandbox.document.documentElement.clientHeight = 800;
+    const snapVisible = h.callContentSync({ type: 'PULL_TAB_SNAPSHOT' });
+    assert.equal(snapVisible.selectorAudit.stopButton.found, false);
+
+    // Minimized 0x0 viewport with doc.hidden === false -> 0x0 control is accepted
+    h.sandbox.innerWidth = 0;
+    h.sandbox.innerHeight = 0;
+    h.sandbox.document.documentElement.clientWidth = 0;
+    h.sandbox.document.documentElement.clientHeight = 0;
+    const snapMinimized = h.callContentSync({ type: 'PULL_TAB_SNAPSHOT' });
+    assert.equal(snapMinimized.selectorAudit.stopButton.found, true);
+
+    // Explicit aria-hidden still rejected even with 0x0 viewport
+    stopBtn.attrs['aria-hidden'] = 'true';
+    const snapHidden = h.callContentSync({ type: 'PULL_TAB_SNAPSHOT' });
+    assert.equal(snapHidden.selectorAudit.stopButton.found, false);
+  } finally {
+    h.teardown();
+  }
+
+  // Part B: background.js runUnfocusedMicroWake restores minimized window in finally
+  const bgSrc = fs.readFileSync(BG_PATH, 'utf8');
+  assert.ok(
+    bgSrc.includes("chrome.windows.update(win.id, { state: 'minimized' })"),
+    'runUnfocusedMicroWake must restore minimized Chrome window in finally',
+  );
+  const windowUpdates = [];
+  const tabUpdates = [];
+  const storageData = {
+    agy_bridge_store_v1: {
+      bridgeUrl: 'http://127.0.0.1:4877',
+      backgroundPolicy: {
+        autoReopenClosedChat: false,
+        microWakeUnfocusedTab: true,
+        useWorkerWindow: false,
+        workerWindowId: null,
+      },
+      chats: {
+        chat_min_1: {
+          ...Logic.DEFAULT_CHAT_CONFIG,
+          chatId: 'chat_min_1',
+          continuousMode: true,
+          autoReconnect: true,
+          boundRepo: 'C:\\src\\Agy-gemini-orchestrator',
+        },
+      },
+      logs: [],
+    },
+    agy_bridge_runtime_v1: {},
+  };
+
+  let verifyCalls = 0;
+  let winGetCalls = 0;
+  let userFocusedMidWake = false;
+  const fakeTabs = [
+    { id: 50, url: 'https://gemini.google.com/app/chat_min_1', active: false, windowId: 7 },
+    { id: 51, url: 'https://example.com', active: true, windowId: 7 },
+  ];
+  const prevGlobals = { chrome: globalThis.chrome, fetch: globalThis.fetch };
+  try {
+    globalThis.chrome = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            const out = {};
+            for (const k of keys) out[k] = storageData[k];
+            return out;
+          },
+          set: async (patch) => Object.assign(storageData, patch),
+        },
+      },
+      tabs: {
+        query: async (q) => fakeTabs.filter((t) => (q?.active ? t.active : true)),
+        get: async (id) => fakeTabs.find((t) => t.id === id) || null,
+        update: async (id, patch) => {
+          tabUpdates.push({ id, patch });
+          return {};
+        },
+        sendMessage: async (_tabId, msg) => {
+          if (msg?.type === 'STEP_INSERT_PROMPT') return { ok: true, inserted: true };
+          if (msg?.type === 'STEP_RESOLVE_MENTION') return { ok: true, resolvedChip: false };
+          if (msg?.type === 'STEP_SUBMIT_PROMPT') return { ok: true, immediateVerified: false };
+          if (msg?.type === 'STEP_VERIFY_PROMPT') {
+            verifyCalls += 1;
+            // Fail initial verification so micro-wake triggers, succeed inside micro-wake
+            return { ok: true, sent: verifyCalls >= 2, verified: verifyCalls >= 2 };
+          }
+          return { ok: true };
+        },
+      },
+      windows: {
+        get: async (id) => {
+          winGetCalls += 1;
+          if (userFocusedMidWake && winGetCalls >= 2) {
+            return { id, state: 'normal', focused: true };
+          }
+          return { id, state: 'minimized', focused: false };
+        },
+        update: async (id, patch) => {
+          windowUpdates.push({ id, patch });
+          return {};
+        },
+      },
+      alarms: { get: async () => null, create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      notifications: { create: () => {} },
+      runtime: {
+        getManifest: () => ({ version: '1.0.0' }),
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onConnect: { addListener() {} },
+        onMessage: { addListener() {} },
+      },
+    };
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+
+    // Load background.js in a clean VM context with Logic + chrome globals
+    const bgSandbox = {
+      ...globalThis,
+      chrome: globalThis.chrome,
+      fetch: globalThis.fetch,
+      AgyBridgeLogic: Logic,
+      importScripts: () => {},
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      console,
+      URL,
+      Date,
+    };
+    bgSandbox.globalThis = bgSandbox;
+    bgSandbox.self = bgSandbox;
+    vm.createContext(bgSandbox);
+    const vmBgSrc = bgSrc.replace(/^\s*import\s+['"]\.\/logic\.js['"];?\s*/, '');
+    vm.runInContext(vmBgSrc, bgSandbox);
+    // 1. Minimized window stays unfocused -> restored back to minimized in finally
+    const res = await vm.runInContext(
+      `runUnfocusedMicroWake(50, '@Agy Gemini Orchestrator test', ${JSON.stringify(storageData.agy_bridge_store_v1)})`,
+      bgSandbox,
+    );
+    assert.equal(res.verified, true);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(windowUpdates)),
+      [
+        { id: 7, patch: { state: 'normal', focused: false } },
+        { id: 7, patch: { state: 'minimized' } },
+      ],
+      'Expected micro-wake to temporarily un-minimize without focus and then restore state: minimized',
+    );
+    assert.ok(
+      tabUpdates.some((u) => u.id === 50 && u.patch.active === true) &&
+        tabUpdates.some((u) => u.id === 51 && u.patch.active === true),
+      'Expected micro-wake to activate target tab and restore previously active tab',
+    );
+
+    // 2. If the user focuses Chrome during the micro-wake, finally MUST NOT re-minimize it
+    windowUpdates.length = 0;
+    winGetCalls = 0;
+    userFocusedMidWake = true;
+    const resFocused = await vm.runInContext(
+      `runUnfocusedMicroWake(50, '@Agy Gemini Orchestrator test 2', ${JSON.stringify(storageData.agy_bridge_store_v1)})`,
+      bgSandbox,
+    );
+    assert.equal(resFocused.verified, true);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(windowUpdates)),
+      [{ id: 7, patch: { state: 'normal', focused: false } }],
+      'Must not re-minimize Chrome window if user focused it during micro-wake',
+    );
+  } finally {
+    globalThis.chrome = prevGlobals.chrome;
+    globalThis.fetch = prevGlobals.fetch;
+  }
+});
