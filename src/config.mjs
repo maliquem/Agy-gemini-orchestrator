@@ -104,7 +104,7 @@ const TRANSLATION_EXCLUSIVITY_ERR =
   'Opus and Sonnet executors ("claude-opus-5-5-*", "claude-sonnet-5-5-*") are reserved exclusively for translation/localization cycles. Use auto, helium-medium, hydrogen-high, helium-xhigh, neon-high, or neon-xhigh for non-translation tasks.';
 
 const TRANSLATION_CYCLE_RE =
-  /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:(?:the|all|these|those|key)\s+)?(?:scenes?|dialog(?:ue)?s?|lines?|script|strings)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
+  /\b(gametrans|scene_submit_step|biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|glossario|glossary|traduc(?:ao|oes)|traduzir|traduza|revisar-traducao|revisao\s+de\s+traduc(?:ao|oes)|revisar\s+traduc(?:ao|oes)|translation\s+revision|legacy\s+(?:translation|localization|script)|align_legacy|triage_legacy|polish_existing|voice_blind_audit|wrap_syntactic_dp|blind\s+a\/b|(?:blind\s+)?(?:spoken\s+)?table-?read|(?:stage|etapa)\s*3[ab]|abertura\s+literaria|cross-?scene\s+(?:voice|localization|translation)|localizacao\s+literaria|literary\s+(?:translation|localization)|translate\s+(?:(?:the|all|these|those|key)\s+)?(?:scenes?|dialog(?:ue)?s?|lines?|script|strings|poems?|poetry|jokes?|puns?|wordplay|cutscenes?)|passo\s*[123]\b[\s\S]{0,80}\b(?:fidelidade|localizador|revisao|editorial|gametrans)|(?:zh|jp|ja|ko|cjk)\s*(?:->|→)\s*(?:en|pt(?:-br)?)|en\s*(?:->|→)\s*pt(?:-br)?)\b/;
 
 export function isClaudeTranslationModel(modelId) {
   return /^claude-(?:opus|sonnet)-/i.test(String(modelId || '').trim());
@@ -118,19 +118,33 @@ export function isTranslationCycle({ title = '', plan = '' } = {}) {
   return TRANSLATION_CYCLE_RE.test(normalized);
 }
 
-export function resolvePromptProfile(modelId, { title = '', plan = '' } = {}) {
+export function resolvePromptProfile(modelId, { title = '', plan = '', verificationProfile = '' } = {}) {
   const norm = String(modelId || '').trim().toLowerCase();
+  const normVp = String(verificationProfile || '').trim().toLowerCase();
+  const translationTask = isTranslationCycle({ title, plan });
+  const l10nContext = translationTask || normVp === 'game_l10n';
+
   if (/^claude-(?:opus|sonnet)-/i.test(norm)) {
+    return { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N };
+  }
+  if (/^gemini-(?:4-)?helium-high$/i.test(norm)) {
     return { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N };
   }
   if (/^gemini-(?:4-)?hydrogen/i.test(norm)) {
     return { family: 'hydrogen_family', mode: PROMPT_PROFILE_MODES.HYDROGEN };
   }
+  if (/^gemini-(?:4-|pro-orchestrator-)?neon-high$/i.test(norm)) {
+    return l10nContext
+      ? { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N }
+      : { family: 'neon_family', mode: PROMPT_PROFILE_MODES.NEON };
+  }
   if (/^gemini-(?:4-|pro-orchestrator-)?neon/i.test(norm)) {
-    return { family: 'neon_family', mode: PROMPT_PROFILE_MODES.NEON };
+    return translationTask
+      ? { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N }
+      : { family: 'neon_family', mode: PROMPT_PROFILE_MODES.NEON };
   }
   if (/^gemini-(?:4-)?carbon/i.test(norm)) {
-    return isTranslationCycle({ title, plan })
+    return l10nContext
       ? { family: 'literary_l10n', mode: PROMPT_PROFILE_MODES.L10N }
       : { family: 'neon_family', mode: PROMPT_PROFILE_MODES.NEON };
   }
@@ -402,13 +416,32 @@ export function fallbackClassifyCycle(promptText) {
     /\b(?:arquitetura|architecture|redesign|inserir-iso|pointer\s+table|watcher)\b/.test(norm);
 
   const translationExcluded = criticalSurgical || perfOrStoragePrecision || debugRootCause || archIsoWatcher;
+  const hasLiteraryDomainContext =
+    TRANSLATION_CYCLE_RE.test(norm) ||
+    /\b(?:traduz\w*|traduc\w*|tradui\w*|translat\w*|localiz\w*|literari[ao]s?|literary|editorial|prosa|prose|versoes\s+literarias|scene_submit_step|scene_next|vwf_shorten_overflows|biblia\.md)\b/.test(
+      norm,
+    );
+  const isStep1Only = /\b(?:passo|step)\s*1\b/.test(norm) && !/\b(?:passo|step)\s*[234]\b/.test(norm);
+  const hasPoetryJokeOrPun =
+    !isStep1Only &&
+    hasLiteraryDomainContext &&
+    /\b(?:poemas?|poesia|poetry|piadas?|jokes?|trocadilhos?|puns?|word-?\s?play|kakekotoba|shuangguan|dajare|duilian|comedia|comedy|gags?)\b/.test(
+      norm,
+    );
+  const isKeySceneOrStep4 =
+    /\b(?:abertura\s+literaria|(?:stage|etapa)\s*3[ab]|(?:blind\s+)?(?:spoken\s+)?table-?read|blind\s+a\/b|voice_blind_audit|desempate\s+cego)\b/.test(
+      norm,
+    ) ||
+    (hasLiteraryDomainContext &&
+      /\b(?:cenas?-chave|key\s+scenes?|climax|opening\s+cutscene|cross-?scene|passo\s*4|step\s*4)\b/.test(norm));
+
   if (
     !codeSignal &&
     !translationExcluded &&
     (TRANSLATION_CYCLE_RE.test(norm) ||
-      /\b(?:vwf_shorten_overflows|biblia\.md|cenas?-chave|key\s+scenes?|kakekotoba|shuangguan|duilian|desempate\s+cego)\b/.test(
-        norm,
-      ))
+      hasPoetryJokeOrPun ||
+      isKeySceneOrStep4 ||
+      /\b(?:vwf_shorten_overflows|biblia\.md|kakekotoba|shuangguan|dajare|duilian)\b/.test(norm))
   ) {
     const hasExplicitGlossaryAuthoring =
       /\b(?:biblia\s+de\s+localizacao|localization\s+bible|biblia_serie|biblia\.md|biblia\s+da\s+serie|series\s+bible|bible_sync|glossary_upsert|glossary_promote_to_series|glossario_serie)\b/.test(
@@ -424,20 +457,25 @@ export function fallbackClassifyCycle(promptText) {
       !/\b(?:create|build|author|write|draft|update|edit|expand|add|sync|promote|establish|lock|bootstrap|gerar|gere|criar|crie|construir|construa|montar|monte|atualizar|atualize|editar|edite|expandir|expanda|adicionar|adicione|sincronizar|sincronize|promover|promova|travar|trave|definir|defina)\s+(?:the\s+|a\s+|o\s+|an\s+|new\s+|living\s+|localization\s+|series\s+|novo\s+|vivo\s+){0,3}(?:glossary|glossario|bible|biblia)\b/.test(
         norm,
       );
-    const isKeySceneOrStep4 =
-      /\b(?:cenas?-chave|key\s+scenes?|poemas?|poetry|trocadilhos?|wordplay|kakekotoba|shuangguan|duilian|cross-?scene|passo\s*4|step\s*4|desempate\s+cego)\b/.test(
-        norm,
-      );
-    const isStep123 = /\b(?:passo|step)\s*[123]\b/.test(norm);
+    const isStep123 = /\b(?:(?:passo|step)\s*[123]|(?:stage|etapa)\s*3[ab]?)\b/.test(norm);
 
     if (
       /\b(?:glossary_upsert|glossary_promote_to_series|bible_sync)\b/.test(norm) ||
-      (!isStep123 && !isKeySceneOrStep4 && (hasExplicitGlossaryAuthoring || (hasGlossaryTerm && !isGlossaryReferenceOnly)))
+      (!isStep123 &&
+        !isKeySceneOrStep4 &&
+        (hasExplicitGlossaryAuthoring || (!hasPoetryJokeOrPun && hasGlossaryTerm && !isGlossaryReferenceOnly)))
     ) {
       return { modelId: 'gemini-4-carbon-high', isTranslation: true, reasons: ['Localization Bible / Glossary (Carbon High)'] };
     }
+    if (hasPoetryJokeOrPun) {
+      return { modelId: 'gemini-4-carbon-high', isTranslation: true, reasons: ['Poetry / jokes / puns / wordplay (Carbon High)'] };
+    }
     if (isKeySceneOrStep4) {
-      return { modelId: 'gemini-4-neon-high', isTranslation: true, reasons: ['Key scenes / poetry / wordplay / Step 4 (Neon High)'] };
+      return {
+        modelId: 'gemini-4-neon-high',
+        isTranslation: true,
+        reasons: ['Key scenes / cross-scene review / Stage 3A-3B / Step 4 (Neon High)'],
+      };
     }
     return { modelId: 'gemini-helium-high', isTranslation: true, reasons: ['General literary translation (Helium High)'] };
   }

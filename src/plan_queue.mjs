@@ -379,7 +379,6 @@ export class PlanQueueService {
       const enforceEvidenceGate =
         enforceGateRaw === undefined ? liveDefaults.autoEvidenceGate : Boolean(enforceGateRaw);
       const stopForReview = Boolean(raw.stop_for_review ?? raw.stopForReview);
-      const promptProfile = resolvePromptProfile(executorModel, { title: pTitle, plan: pPlan }).mode;
 
       preparedSpecs.push({
         index: i,
@@ -391,7 +390,6 @@ export class PlanQueueService {
         carbonNotes: combinedNotes,
         autoAnalise,
         requestedVerificationProfile,
-        promptProfile,
         visualTargets: raw.visual_targets ?? raw.visualTargets ?? [],
         immutableFiles: raw.immutable_files ?? raw.immutableFiles ?? [],
         contextFiles: raw.context_files ?? raw.contextFiles ?? [],
@@ -448,6 +446,11 @@ export class PlanQueueService {
         ) {
           verificationProfile = 'headless_core';
         }
+        const promptProfile = resolvePromptProfile(spec.executorModel, {
+          title: spec.title,
+          plan: spec.plan,
+          verificationProfile,
+        }).mode;
         const cycle = this.store.createCycle({
           title: spec.title,
           repo: targetRepo,
@@ -463,7 +466,7 @@ export class PlanQueueService {
           autoAnalise: spec.autoAnalise,
           verificationProfile,
           requestedVerificationProfile: spec.requestedVerificationProfile,
-          promptProfile: spec.promptProfile,
+          promptProfile,
           visualTargets: spec.visualTargets,
           immutableFiles: spec.immutableFiles,
           contextFiles: spec.contextFiles,
@@ -474,7 +477,7 @@ export class PlanQueueService {
           planQueueTotal: preparedSpecs.length,
         });
         createdCycles.push(cycle);
-        cyclesByIndex[i] = { cycle, spec, verificationProfile };
+        cyclesByIndex[i] = { cycle, spec, verificationProfile, promptProfile };
       }
 
       const nowIso = new Date().toISOString();
@@ -498,13 +501,13 @@ export class PlanQueueService {
         blockerCycleId: null,
         blockerReason: null,
         pausedAtPhase: null,
-        phases: cyclesByIndex.map(({ cycle, spec, verificationProfile }) => ({
+        phases: cyclesByIndex.map(({ cycle, spec, verificationProfile, promptProfile }) => ({
           index: spec.index,
           cycleId: cycle.id,
           title: cycle.title,
           executorModel: cycle.executorModel,
           verificationProfile,
-          promptProfile: spec.promptProfile,
+          promptProfile,
           stopForReview: spec.stopForReview,
           lastKnownStatus: cycle.status,
         })),

@@ -7,6 +7,7 @@ import {
   PROMPT_PROFILE_MODES,
   isClaudeTranslationModel,
   isPidAlive,
+  isTranslationCycle,
   normalizeGoldQualityMode,
   readLsBridge,
   resolveCycleExecutorModel,
@@ -190,10 +191,25 @@ export function resolveCycleEvidenceGate(cycle, config) {
   return Boolean(resolveLiveCycleDefaults(config).autoEvidenceGate);
 }
 
+function buildL10nParallelFanOutBlock() {
+  return (
+    `\n- Parallel Subagent Fan-Out (Map -> Blind Judge -> Atomic Master Reduce — AUTHORIZED & RECOMMENDED for /traducao and /revisar-traducao):\n` +
+    `  * For translation or legacy revision batches spanning >= 4 scenes or >= 40 lines, spawn 4 to 8 concurrent subagents per wave via \`invoke_subagent\` instead of translating or polishing sequentially in one thread:\n` +
+    `    1. Shard Map (\`TypeName: "self"\`, \`Workspace: "share"\`): split target scenes into disjoint scene-ID shards and assign each subagent its own temporary output file under \`<Artifact Directory Path>/scratch/l10n_shards/shard_<NN>.json\` (or remove temporary repo shard files before finishing; subagents MUST NEVER edit shared live output files like \`traducao_final.jsonl\`, \`.tsv\`, or \`.po\` concurrently, and code/tooling compilation edits remain single-writer).\n` +
+    `    2. Parallel Blind Audit (\`TypeName: "research"\`, clean context): run parallel clean-context subagents for Stage 3A Blind Spoken Table-Read (without source CJK), Stage 3B Source/Bible/Glossary confrontation, and Monotonic Blind A/B judging (Legacy vs. Candidate in randomized order).\n` +
+    `    3. Atomic Master Reduce: only the master session merges winning shards atomically into the live output files, removes any temporary shard files from the working tree, and runs 1 unified deterministic VWF / tag / binary-fit verification command strictly after the final file edit.`
+  );
+}
+
 export function buildModelDirectiveBlock(modelId, cycle = {}) {
+  const verificationProfile = String(cycle?.verificationProfile || '').trim();
+  const isL10nContext =
+    isTranslationCycle({ title: cycle?.title || '', plan: cycle?.plan || '' }) ||
+    verificationProfile.toLowerCase() === 'game_l10n';
   const { mode } = resolvePromptProfile(modelId || cycle?.executorModel || '', {
     title: cycle?.title || '',
     plan: cycle?.plan || '',
+    verificationProfile,
   });
   const immutableLines =
     Array.isArray(cycle?.immutableFiles) && cycle.immutableFiles.length
@@ -205,7 +221,8 @@ export function buildModelDirectiveBlock(modelId, cycle = {}) {
       `- Goal-first invariant preservation: satisfy all architectural, memory/ABI, concurrency, zero-alloc hot-path, and rendering invariants before and after edits.\n` +
       `- BLAST-RADIUS LOCK: modify ONLY files and functions strictly required by the plan. Do NOT opportunistically refactor adjacent modules, rename public APIs, reorganize unrelated imports, or add speculative abstractions.` +
       immutableLines +
-      `\n- Evidence-backed optimization: any optimization beyond literal bugfix/feature requirements must preserve exact functional equivalence and prove measurable benefit without regression.`
+      `\n- Evidence-backed optimization: any optimization beyond literal bugfix/feature requirements must preserve exact functional equivalence and prove measurable benefit without regression.` +
+      (isL10nContext ? buildL10nParallelFanOutBlock() : '')
     );
   }
   if (mode === PROMPT_PROFILE_MODES.L10N) {
@@ -214,10 +231,16 @@ export function buildModelDirectiveBlock(modelId, cycle = {}) {
       `- Follow the Localization Bible & Living Glossary strictly for character voice, register, locked terms, and honorifics.\n` +
       `- Keep target-language prose natural and idiomatic (avoid literal translationese) and preserve control tags/placeholders verbatim.\n` +
       `- Enforce strict VWF pixel/character width limits so no dialog or menu line overflows its box.\n` +
-      `- Leave zero untranslated source CJK/EN residue in strings or graphical UI text.` +
-      immutableLines
+      `- Leave zero untranslated source CJK/EN residue in strings or graphical UI text.\n` +
+      `- BLAST-RADIUS LOCK: modify ONLY target localization files, scene scripts, or paths strictly required by the plan. Do NOT opportunistically refactor unrelated pipeline/engine modules.` +
+      immutableLines +
+      buildL10nParallelFanOutBlock()
     );
   }
+  const l10nAddendum = isL10nContext
+    ? `\n- BLAST-RADIUS LOCK (Translation / Revision Scope): modify ONLY target translation/localization files or pipeline code strictly required by the plan; keep code compilation edits single-writer.` +
+      buildL10nParallelFanOutBlock()
+    : '';
   if (mode === PROMPT_PROFILE_MODES.HYDROGEN) {
     return (
       `\n\nModel Execution Profile — Hydrogen Multi-File Engineering Workhorse (structured_workhorse):\n` +
@@ -225,7 +248,8 @@ export function buildModelDirectiveBlock(modelId, cycle = {}) {
       `2. Complete end-to-end wiring: connect every new helper, option, export, and call path cleanly with zero orphan helpers or disconnected plumbing.\n` +
       `3. Convention discipline: strictly follow existing repository patterns and structure without unrelated churn or speculative refactors.\n` +
       `4. Thorough verification: add focused unit and cross-module integration tests covering boundary conditions and failure paths.` +
-      immutableLines
+      immutableLines +
+      l10nAddendum
     );
   }
   return (
@@ -234,7 +258,8 @@ export function buildModelDirectiveBlock(modelId, cycle = {}) {
     `2. 1-to-1 acceptance mapping: explicitly map every acceptance criterion to a concrete automated test or visual capture.\n` +
     `3. Mandatory edge-case matrix: test bounds/overflow limits, empty or truncated inputs, encoding/CJK/diacritics, state transitions, and error/cleanup paths.\n` +
     `4. Zero stubs/TODOs/placeholders: never leave partial implementations or hardcoded bypasses.` +
-    immutableLines
+    immutableLines +
+    l10nAddendum
   );
 }
 
@@ -880,7 +905,11 @@ export function evaluateRoundVerification({
     });
   const promptProfile =
     cycle?.promptProfile ||
-    resolvePromptProfile(cycle?.executorModel || '', { title: cycle?.title || '', plan: cycle?.plan || '' }).mode;
+    resolvePromptProfile(cycle?.executorModel || '', {
+      title: cycle?.title || '',
+      plan: cycle?.plan || '',
+      verificationProfile: profile || cycle?.verificationProfile || '',
+    }).mode;
 
   const repoRoot = String(cycle?.repo || '').trim();
   const isNonGit = git?.isGit === false;
@@ -1186,7 +1215,8 @@ function buildInSessionAnaliseBlock({ goldMode = 'gold' } = {}) {
     `1. Materialize the clean diff (\`git diff HEAD\` plus relevant untracked new files, excluding lockfiles/\`target\`/\`build\`/\`dist\`/\`node_modules\`) to \`<Artifact Directory Path>/scratch/analise-diff.patch\`.\n` +
     `2. Call \`invoke_subagent\` exactly ONCE with \`TypeName: "research"\`, \`Model: "inherit"\` (exact same model and effort as this master session), and \`Role: "Clean Code Reviewer"\`, sending ONLY the clean \`/analise\` brief (\`AVISOS.md\` + guides for touched languages in \`~/.gemini/config/plugins/agy-toolkit/skills/analise/references/guias/\` + \`ponytail-review\` + ${craftClause} + literal original plan/acceptance criteria + patch path and \`--stat\`, WITHOUT any implementation summary or justification).\n` +
     `3. Receive the subagent findings back inside THIS master session: if it returns \`APPROVED — 0 findings\`, proceed to the final summary; otherwise inspect and fix ALL confirmed findings directly in this master session (single anti-loop pass — do NOT re-run \`/analise\` on the fix) and re-run builds/tests synchronously after the last edit.\n` +
-    `4. Include in the final summary a \`/analise:\` line/section with \`APPROVED — 0 findings\` or 1 line per finding (\`fixed\`, \`false_positive (<reason>)\`, \`not_fixed (<reason>)\`).`
+    `4. Include in the final summary a \`/analise:\` line/section with \`APPROVED — 0 findings\` or 1 line per finding (\`fixed\`, \`false_positive (<reason>)\`, \`not_fixed (<reason>)\`).\n` +
+    `- Scope note: this single-subagent limit applies strictly to the final end-of-session \`/analise\` code/diff review and never restricts parallel shard or blind-judge subagents during \`/traducao\` or \`/revisar-traducao\` execution.`
   );
 }
 
@@ -2205,10 +2235,6 @@ export class LoopExecutor extends EventEmitter {
         plan: cycle.plan,
       });
     }
-    cycle.promptProfile = resolvePromptProfile(cycle.executorModel, {
-      title: cycle.title,
-      plan: cycle.plan,
-    }).mode;
     const requestedProfile = String(cycle.requestedVerificationProfile || cycle.verificationProfile || 'auto')
       .trim()
       .toLowerCase();
@@ -2225,6 +2251,11 @@ export class LoopExecutor extends EventEmitter {
       resolvedProfile = 'headless_core';
     }
     cycle.verificationProfile = resolvedProfile;
+    cycle.promptProfile = resolvePromptProfile(cycle.executorModel, {
+      title: cycle.title,
+      plan: cycle.plan,
+      verificationProfile: resolvedProfile,
+    }).mode;
     return cycle;
   }
 
@@ -2753,7 +2784,11 @@ export class LoopExecutor extends EventEmitter {
     triedModels.add(nextModel);
     round.model = nextModel;
     cycle.executorModel = nextModel;
-    cycle.promptProfile = resolvePromptProfile(nextModel, { title: cycle.title, plan: cycle.plan }).mode;
+    cycle.promptProfile = resolvePromptProfile(nextModel, {
+      title: cycle.title,
+      plan: cycle.plan,
+      verificationProfile: cycle.verificationProfile || '',
+    }).mode;
     if (isClaudeTranslationModel(activeModel) && !isClaudeTranslationModel(nextModel)) {
       try {
         markRouterClaudeQuotaExhausted({ config: this.config });

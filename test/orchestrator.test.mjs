@@ -2050,7 +2050,34 @@ test('12. Pareto 5-model frontier mapping, fallbackClassifyCycle, CLI --no-anali
       'gemini-4-carbon-high',
     );
     assert.equal(
-      fallbackClassifyCycle('Key scenes and poetry\nTranslate key scenes, poems, and kakekotoba wordplay for Step 4.').modelId,
+      fallbackClassifyCycle('Key scenes and Step 4\nTranslate dramatic key scenes of the climax, cross-scene voice review, Stage 3A, and Step 4 tie-breaker.').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Poetry and kakekotoba\nTranslate poems, jokes, and kakekotoba wordplay in literary localization.').modelId,
+      'gemini-4-carbon-high',
+    );
+    assert.deepEqual(
+      {
+        modelId: fallbackClassifyCycle('Poetry pass\nTranslate poems, jokes, and puns for chapter 2').modelId,
+        isTranslation: fallbackClassifyCycle('Poetry pass\nTranslate poems, jokes, and puns for chapter 2').isTranslation,
+      },
+      { modelId: 'gemini-4-carbon-high', isTranslation: true },
+    );
+    assert.equal(
+      fallbackClassifyCycle('Stage 3B audit\nRun Stage 3B source confrontation for chapter 4').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Etapa 3A\nExecutar etapa 3a na cena 12').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Abertura literária\nRevisar abertura literária do capítulo 1').modelId,
+      'gemini-4-neon-high',
+    );
+    assert.equal(
+      fallbackClassifyCycle('Cross-scene voice review\nRun cross-scene voice review for act 2').modelId,
       'gemini-4-neon-high',
     );
     assert.throws(
@@ -2092,10 +2119,18 @@ test('12. Pareto 5-model frontier mapping, fallbackClassifyCycle, CLI --no-anali
     assert.equal(
       resolveCycleExecutorModel({
         executor: 'auto',
-        title: 'Cenas-chave e poemas',
-        plan: 'Traduzir as cenas-chave do clímax, poemas e trocadilhos kakekotoba da abertura literária.',
+        title: 'Cenas-chave e Passo 4',
+        plan: 'Traduzir as cenas-chave do clímax, revisão cross-scene e desempate do Passo 4 da abertura literária.',
       }),
       'gemini-4-neon-high',
+    );
+    assert.equal(
+      resolveCycleExecutorModel({
+        executor: 'auto',
+        title: 'Poemas e trocadilhos',
+        plan: 'Traduzir poemas, piadas e trocadilhos kakekotoba na localização literária.',
+      }),
+      'gemini-4-carbon-high',
     );
     assert.equal(
       resolveCycleExecutorModel({
@@ -4733,6 +4768,35 @@ test('23. Translation-exclusive Opus/Sonnet routing guard and automatic Claude q
   assert.equal(isTranslationCycle({ title: 'ZH -> EN batch', plan: 'Translate scenes with gametrans' }), true);
   assert.equal(isTranslationCycle({ title: 'Atualizar Bíblia de Localização', plan: 'Consolidar glossário da série' }), true);
   assert.equal(isTranslationCycle({ title: 'Scene 04', plan: 'Passo 1 fidelidade e Passo 2 localizador' }), true);
+  for (const marker of [
+    '/revisar-traducao',
+    'revisão de traduções',
+    'revisar tradução',
+    'translation revision',
+    'legacy translation',
+    'legacy localization',
+    'legacy script',
+    'align_legacy',
+    'triage_legacy',
+    'polish_existing',
+    'voice_blind_audit',
+    'wrap_syntactic_dp',
+    'blind A/B',
+    'spoken table-read',
+    'Stage 3A',
+    'Stage 3B',
+    'Etapa 3A',
+    'etapa 3b',
+    'abertura literária',
+    'cross-scene voice review',
+    'Translate poems, jokes, and puns',
+  ]) {
+    assert.equal(
+      isTranslationCycle({ title: 'Batch task', plan: marker }),
+      true,
+      `Expected isTranslationCycle to match isolated marker "${marker}"`,
+    );
+  }
   assert.equal(isTranslationCycle({ title: 'Implement D3D11 presenter and x86 VWF hook', plan: 'Hook DrawText in Win32' }), false);
   assert.equal(isTranslationCycle({ title: 'Fix SPU2 DMA deadlock', plan: 'Synchronize ring buffer in Rust' }), false);
 
@@ -5631,6 +5695,10 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
     family: 'helium_family',
     mode: PROMPT_PROFILE_MODES.HELIUM,
   });
+  assert.deepEqual(resolvePromptProfile('gemini-helium-high'), {
+    family: 'literary_l10n',
+    mode: PROMPT_PROFILE_MODES.L10N,
+  });
   assert.deepEqual(resolvePromptProfile('gemini-4-hydrogen-high'), {
     family: 'hydrogen_family',
     mode: PROMPT_PROFILE_MODES.HYDROGEN,
@@ -5643,6 +5711,80 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
     family: 'neon_family',
     mode: PROMPT_PROFILE_MODES.NEON,
   });
+  assert.deepEqual(
+    resolvePromptProfile('gemini-4-neon-xhigh', {
+      title: 'Fix renderer bug',
+      plan: '1. Inspect caller.',
+      verificationProfile: 'game_l10n',
+    }),
+    {
+      family: 'neon_family',
+      mode: PROMPT_PROFILE_MODES.NEON,
+    },
+  );
+  assert.deepEqual(
+    resolvePromptProfile('gemini-4-neon-xhigh', {
+      title: 'Legacy translation revision',
+      plan: 'Run /revisar-traducao with blind A/B and Stage 3A',
+    }),
+    {
+      family: 'literary_l10n',
+      mode: PROMPT_PROFILE_MODES.L10N,
+    },
+  );
+  assert.deepEqual(
+    resolvePromptProfile('gemini-4-carbon-high', {
+      title: 'Chapter 3 poems & kakekotoba',
+      plan: 'Adapt poems, jokes, and kakekotoba wordplay for chapter 3.',
+      verificationProfile: 'game_l10n',
+    }),
+    {
+      family: 'literary_l10n',
+      mode: PROMPT_PROFILE_MODES.L10N,
+    },
+  );
+  assert.deepEqual(
+    resolvePromptProfile('gemini-4-carbon-high', {
+      title: 'Refactor store compaction',
+      plan: 'Optimize JSONL compaction.',
+      verificationProfile: 'headless_core',
+    }),
+    {
+      family: 'neon_family',
+      mode: PROMPT_PROFILE_MODES.NEON,
+    },
+  );
+  assert.deepEqual(
+    resolvePromptProfile('gemini-4-neon-high', {
+      title: 'Optimize SPU2 DMA hot-path',
+      plan: 'Profile ring buffer in Rust',
+    }),
+    {
+      family: 'neon_family',
+      mode: PROMPT_PROFILE_MODES.NEON,
+    },
+  );
+  assert.deepEqual(
+    resolvePromptProfile('gemini-4-neon-high', {
+      title: 'Polish key scenes',
+      plan: 'Run /revisar-traducao and polish_existing for chapter 2',
+    }),
+    {
+      family: 'literary_l10n',
+      mode: PROMPT_PROFILE_MODES.L10N,
+    },
+  );
+  assert.deepEqual(
+    resolvePromptProfile('gemini-pro-orchestrator-neon-high', {
+      title: 'Chapter 3 voice audit',
+      plan: 'Audit dialogue pacing',
+      verificationProfile: 'game_l10n',
+    }),
+    {
+      family: 'literary_l10n',
+      mode: PROMPT_PROFILE_MODES.L10N,
+    },
+  );
   assert.deepEqual(resolvePromptProfile('gemini-pro-orchestrator-neon'), {
     family: 'neon_family',
     mode: PROMPT_PROFILE_MODES.NEON,
@@ -5747,6 +5889,62 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
   assert.match(l10nPrompt, /Localization Bible & Living Glossary/);
   assert.match(l10nPrompt, /L10N_BOX_OVERFLOW_CLIP/);
   assert.match(l10nPrompt, /L10N_SUBTITLE_UNDUB_SYNC/);
+  assert.match(l10nPrompt, /BLAST-RADIUS LOCK/);
+  assert.match(l10nPrompt, /Immutable \/ Untouchable Paths/);
+  assert.match(l10nPrompt, /Parallel Subagent Fan-Out/);
+  assert.match(l10nPrompt, /scratch\/l10n_shards\/shard_<NN>\.json/);
+  assert.match(l10nPrompt, /Stage 3A Blind Spoken Table-Read/);
+  assert.match(l10nPrompt, /Monotonic Blind A\/B judging/);
+
+  const heliumL10nPrompt = buildImplementPrompt(
+    {
+      ...baseCycle,
+      executorModel: 'gemini-helium-high',
+      title: 'Legacy translation revision wave 1',
+      plan: 'Run /revisar-traducao with align_legacy, triage_legacy, and Stage 3A across 12 scenes.',
+      verificationProfile: 'game_l10n',
+    },
+    { autoAnalise: true },
+  );
+  assert.match(heliumL10nPrompt, /literary_l10n/);
+  assert.match(heliumL10nPrompt, /Parallel Subagent Fan-Out/);
+  assert.match(heliumL10nPrompt, /4 to 8 concurrent subagents per wave/);
+  assert.match(heliumL10nPrompt, /scratch\/l10n_shards\/shard_<NN>\.json/);
+  assert.match(heliumL10nPrompt, /Immutable \/ Untouchable Paths/);
+  assert.match(heliumL10nPrompt, /never restricts parallel shard or blind-judge subagents during `\/traducao` or `\/revisar-traducao`/);
+
+  const neonL10nBlock = buildModelDirectiveBlock('gemini-4-neon-high', {
+    title: 'Key scene translation revision',
+    plan: 'Run /revisar-traducao polish_existing with voice_blind_audit and blind A/B',
+    immutableFiles: ['bible.md'],
+    verificationProfile: 'game_l10n',
+  });
+  assert.match(neonL10nBlock, /literary_l10n/);
+  assert.match(neonL10nBlock, /BLAST-RADIUS LOCK/);
+  assert.match(neonL10nBlock, /Immutable \/ Untouchable Paths \(DO NOT MODIFY\): bible\.md/);
+  assert.match(neonL10nBlock, /Parallel Subagent Fan-Out/);
+
+  const hydrogenL10nBlock = buildModelDirectiveBlock('gemini-4-hydrogen-high', {
+    title: 'Legacy revision pipeline',
+    plan: 'Run align_legacy and wrap_syntactic_dp across 8 scenes',
+    immutableFiles: ['src/abi.h'],
+    verificationProfile: 'game_l10n',
+  });
+  assert.match(hydrogenL10nBlock, /structured_workhorse/);
+  assert.match(hydrogenL10nBlock, /BLAST-RADIUS LOCK/);
+  assert.match(hydrogenL10nBlock, /Parallel Subagent Fan-Out/);
+  assert.match(hydrogenL10nBlock, /scratch\/l10n_shards\/shard_<NN>\.json/);
+
+  const pureCodeBlock = buildModelDirectiveBlock('gemini-4-hydrogen-high', {
+    title: 'Refactor Rust SPU2 ring buffer',
+    plan: 'Update crates/spu2/src/dma.rs and run cargo test',
+    verificationProfile: 'recomp_gfx',
+  });
+  assert.match(pureCodeBlock, /structured_workhorse/);
+  assert.doesNotMatch(pureCodeBlock, /Parallel Subagent Fan-Out/);
+  assert.doesNotMatch(pureCodeBlock, /scratch\/l10n_shards/);
+  assert.doesNotMatch(neonPrompt, /Parallel Subagent Fan-Out/);
+  assert.doesNotMatch(heliumPrompt, /Parallel Subagent Fan-Out/);
 
   const neonFix = buildFixPrompt(baseCycle, { verdict: 'changes_requested', summary: 'Fix UV', feedback: 'Check edge' }, false, {
     autoAnalise: true,
@@ -5788,6 +5986,9 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
     ['hydrogenPrompt', hydrogenPrompt],
     ['neonPrompt', neonPrompt],
     ['l10nPrompt', l10nPrompt],
+    ['heliumL10nPrompt', heliumL10nPrompt],
+    ['neonL10nBlock', neonL10nBlock],
+    ['hydrogenL10nBlock', hydrogenL10nBlock],
     ['neonFix', neonFix],
     ['analisePrompt', analisePrompt],
     ['analiseFixPrompt', analiseFixPrompt],
@@ -5902,8 +6103,9 @@ test('25. Prompt Shaper tailors Helium/Hydrogen/Neon/L10N directives, keeps outb
     );
     assert.match(captured[1].text, /literary_l10n/);
     assert.match(captured[2].text, /literary_l10n/);
-    assert.match(captured[3].text, /goal_guardrailed/);
-    assert.equal(store.getCycle(fallbackCycle.id).promptProfile, 'goal_guardrailed');
+    assert.match(captured[3].text, /literary_l10n/);
+    assert.match(captured[3].text, /Parallel Subagent Fan-Out/);
+    assert.equal(store.getCycle(fallbackCycle.id).promptProfile, 'literary_l10n');
   } finally {
     await executor.shutdown();
     await new Promise((r) => mockLs.close(r));
@@ -5979,6 +6181,14 @@ test('26. Verification profile auto-detection, validation, MCP schema, and guide
     for (const mode of Object.values(PROMPT_PROFILE_MODES)) {
       assert.ok(guide.prompt_shaping_policy.includes(mode), `prompt_shaping_policy must document ${mode}`);
     }
+    assert.match(guide.prompt_shaping_policy, /Parallel Subagent Fan-Out/i);
+    assert.match(guide.prompt_shaping_policy, /\/traducao.*\/revisar-traducao/i);
+    assert.match(guide.analise_policy, /never restricts parallel shard or blind-judge subagents during \/traducao or \/revisar-traducao/i);
+    assert.match(guide.translation_executors.parallel_fan_out_policy, /4-8 concurrent subagents/i);
+    const listToolsRes = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} });
+    const startCycleTool = listToolsRes.result.tools.find((t) => t.name === 'start_cycle');
+    assert.match(startCycleTool.description, /Parallel Subagent Fan-Out/i);
+    assert.match(startCycleTool.description, /\/revisar-traducao/i);
     assert.ok(guide.verification_profiles_policy);
     assert.ok(guide.evidence_gate_policy);
     assert.equal(guide.auto_evidence_gate_default, false);
@@ -6003,6 +6213,32 @@ test('26. Verification profile auto-detection, validation, MCP schema, and guide
     const listRes = (await mcp.callTool('list_cycles', {})).structuredContent;
     assert.equal(listRes.cycles[0].verification_profile, 'game_l10n');
     assert.equal(listRes.cycles[0].prompt_profile, 'structured_workhorse');
+
+    const startedNeonL10n = (
+      await mcp.callTool('start_cycle', {
+        title: 'Chapter 4 pacing audit',
+        repo: path.basename(repo),
+        plan: 'Audit dialogue pacing in chapter 4',
+        executor: 'neon-high',
+        verification_profile: 'game_l10n',
+        auto_start: false,
+      })
+    ).structuredContent;
+    assert.equal(startedNeonL10n.verification_profile, 'game_l10n');
+    assert.equal(startedNeonL10n.prompt_profile, 'literary_l10n');
+
+    const startedNeonHeadless = (
+      await mcp.callTool('start_cycle', {
+        title: 'Optimize parser memory',
+        repo: path.basename(repo),
+        plan: 'Reduce buffer allocations',
+        executor: 'neon-high',
+        verification_profile: 'headless_core',
+        auto_start: false,
+      })
+    ).structuredContent;
+    assert.equal(startedNeonHeadless.verification_profile, 'headless_core');
+    assert.equal(startedNeonHeadless.prompt_profile, 'goal_guardrailed');
 
     const bad = await mcp.callTool('start_cycle', {
       title: 'Bad profile',
